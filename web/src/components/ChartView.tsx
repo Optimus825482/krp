@@ -50,6 +50,7 @@ function calcEma(candles: KlineCandleDto[], period: number) {
 export function ChartView() {
   const symbol = useAppStore((s) => s.selectedSymbol);
   const snapshot = useAppStore((s) => s.snapshot);
+  const theme = useAppStore((s) => s.theme);
   const openChart = useAppStore((s) => s.openChart);
   const setTab = useAppStore((s) => s.setTab);
   const [interval, setInterval] = useState<(typeof INTERVALS)[number]>('5m');
@@ -100,19 +101,20 @@ export function ChartView() {
     const el = containerRef.current;
     if (!el || candles.length === 0) return;
 
+    const isLight = theme === 'light';
     const chart = createChart(el, {
       layout: {
-        background: { type: ColorType.Solid, color: '#0B0E11' },
-        textColor: '#848E9C',
+        background: { type: ColorType.Solid, color: isLight ? '#FFFFFF' : '#0B0E11' },
+        textColor: isLight ? '#5E6673' : '#848E9C',
       },
       grid: {
-        vertLines: { color: '#171C24' },
-        horzLines: { color: '#171C24' },
+        vertLines: { color: isLight ? '#EEF1F6' : '#171C24' },
+        horzLines: { color: isLight ? '#EEF1F6' : '#171C24' },
       },
       width: el.clientWidth,
       height: window.innerWidth < 640 ? 300 : 410,
-      timeScale: { timeVisible: true, borderColor: '#232A35' },
-      rightPriceScale: { borderColor: '#232A35' },
+      timeScale: { timeVisible: true, borderColor: isLight ? '#DCE1E8' : '#232A35' },
+      rightPriceScale: { borderColor: isLight ? '#DCE1E8' : '#232A35' },
     });
 
     const candleSeries = chart.addSeries(CandlestickSeries, {
@@ -159,7 +161,7 @@ export function ChartView() {
       ro.disconnect();
       chart.remove();
     };
-  }, [candles]);
+  }, [candles, theme]);
 
   async function quickRotate() {
     setActionMsg('Rotasyon emri gönderiliyor...');
@@ -174,12 +176,12 @@ export function ChartView() {
 
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#232A35] bg-[#12161C] p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
         <div className="flex items-center gap-2">
           <select
             value={symbol}
             onChange={(e) => openChart(e.target.value)}
-            className="rounded-md border border-[#232A35] bg-[#0B0E11] px-2.5 py-1.5 text-sm font-semibold text-[#EAECEF]"
+            className="rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm font-semibold text-[var(--text)]"
           >
             {(snapshot?.rows ?? [{ symbol }]).slice(0, 60).map((r) => (
               <option key={r.symbol} value={r.symbol}>
@@ -188,7 +190,7 @@ export function ChartView() {
             ))}
           </select>
           {row && (
-            <span className="font-mono text-sm font-semibold text-[#EAECEF]">
+            <span className="font-mono text-sm font-semibold text-[var(--text)]">
               {row.last_price.toFixed(row.last_price >= 1 ? 4 : 6)}
             </span>
           )}
@@ -202,7 +204,7 @@ export function ChartView() {
               className={`touch-target rounded px-2.5 py-1 text-xs font-medium ${
                 interval === iv
                   ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
-                  : 'bg-[#171C24] text-[#848E9C]'
+                  : 'bg-[var(--subbar)] text-[var(--muted)]'
               }`}
             >
               {iv}
@@ -217,16 +219,16 @@ export function ChartView() {
           </button>
           <button
             onClick={() => setTab('tr_ai')}
-            className="touch-target rounded border border-[#232A35] bg-[#171C24] px-2.5 py-1 text-xs text-[#EAECEF] flex items-center gap-1"
+            className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs text-[var(--text)] flex items-center gap-1"
           >
-            <Bot className="w-3.5 h-3.5 text-[#F0B90B]" />
+            <Bot className="w-3.5 h-3.5 text-[var(--gold)]" />
             AI Sor
           </button>
         </div>
       </div>
 
       {actionMsg && (
-        <div className="rounded-lg border border-[#F0B90B]/40 bg-[#F0B90B]/10 px-3 py-2 text-xs text-[#EAECEF]">
+        <div className="rounded-lg border border-[#F0B90B]/40 bg-[#F0B90B]/10 px-3 py-2 text-xs text-[var(--text)]">
           {actionMsg}
         </div>
       )}
@@ -256,14 +258,14 @@ export function ChartView() {
         </div>
       )}
 
-      <div className="rounded-lg border border-[#232A35] bg-[#0B0E11] p-2">
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2">
         {loading && candles.length === 0 && (
-          <div className="h-[300px] flex items-center justify-center text-xs text-[#848E9C]">
+          <div className="h-[300px] flex items-center justify-center text-xs text-[var(--muted)]">
             Grafik yükleniyor...
           </div>
         )}
         {err && (
-          <div className="h-[300px] flex items-center justify-center text-xs text-[#F6465D]">{err}</div>
+          <div className="h-[300px] flex items-center justify-center text-xs text-[var(--red)]">{err}</div>
         )}
         <div ref={containerRef} className={candles.length === 0 ? 'hidden' : 'w-full'} />
       </div>
@@ -271,8 +273,8 @@ export function ChartView() {
       {/* Teknik Analiz & Orderbook Duvarları */}
       {taData?.ta && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-          <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-3">
-            <div className="text-xs font-bold text-[#EAECEF] mb-2">
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+            <div className="text-xs font-bold text-[var(--text)] mb-2">
               TEKNİK ANALİZ ({interval})
             </div>
             <div className="grid grid-cols-3 gap-2 text-xs">
@@ -286,30 +288,30 @@ export function ChartView() {
           </div>
 
           {taData.orderbook && (
-            <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-3">
-              <div className="flex items-center justify-between text-xs font-bold text-[#EAECEF] mb-2">
+            <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+              <div className="flex items-center justify-between text-xs font-bold text-[var(--text)] mb-2">
                 <span>EMİR DEFTERİ DUVARLARI</span>
-                <span className={taData.orderbook.imbalance_pct >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}>
+                <span className={taData.orderbook.imbalance_pct >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'}>
                   Denge {taData.orderbook.imbalance_pct >= 0 ? '+' : ''}
                   {taData.orderbook.imbalance_pct.toFixed(1)}% · Spread %{taData.orderbook.spread_pct.toFixed(2)}
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
                 <div className="space-y-1">
-                  <div className="text-[#0ECB81] font-sans font-semibold">En Büyük Bidler</div>
+                  <div className="text-[var(--green)] font-sans font-semibold">En Büyük Bidler</div>
                   {taData.orderbook.top_bids.map((b, i) => (
-                    <div key={i} className="flex justify-between text-[#EAECEF]">
+                    <div key={i} className="flex justify-between text-[var(--text)]">
                       <span>{b.price.toFixed(4)}</span>
-                      <span className="text-[#848E9C]">{Math.round(b.notional_try).toLocaleString('tr-TR')}</span>
+                      <span className="text-[var(--muted)]">{Math.round(b.notional_try).toLocaleString('tr-TR')}</span>
                     </div>
                   ))}
                 </div>
                 <div className="space-y-1">
-                  <div className="text-[#F6465D] font-sans font-semibold">En Büyük Asklar</div>
+                  <div className="text-[var(--red)] font-sans font-semibold">En Büyük Asklar</div>
                   {taData.orderbook.top_asks.map((a, i) => (
-                    <div key={i} className="flex justify-between text-[#EAECEF]">
+                    <div key={i} className="flex justify-between text-[var(--text)]">
                       <span>{a.price.toFixed(4)}</span>
-                      <span className="text-[#848E9C]">{Math.round(a.notional_try).toLocaleString('tr-TR')}</span>
+                      <span className="text-[var(--muted)]">{Math.round(a.notional_try).toLocaleString('tr-TR')}</span>
                     </div>
                   ))}
                 </div>
@@ -325,15 +327,15 @@ export function ChartView() {
 function MiniStat({ label, val, tone }: { label: string; val: string; tone: 'green' | 'red' | 'gold' | 'neutral' }) {
   const cls =
     tone === 'green'
-      ? 'text-[#0ECB81]'
+      ? 'text-[var(--green)]'
       : tone === 'red'
-        ? 'text-[#F6465D]'
+        ? 'text-[var(--red)]'
         : tone === 'gold'
-          ? 'text-[#F0B90B]'
-          : 'text-[#EAECEF]';
+          ? 'text-[var(--gold)]'
+          : 'text-[var(--text)]';
   return (
-    <div className="rounded-lg border border-[#232A35] bg-[#0B0E11] p-2">
-      <div className="text-[10px] text-[#848E9C]">{label}</div>
+    <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2">
+      <div className="text-[10px] text-[var(--muted)]">{label}</div>
       <div className={`mt-0.5 font-mono text-xs font-semibold ${cls}`}>{val}</div>
     </div>
   );

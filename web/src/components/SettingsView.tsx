@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Bell, CheckCircle2, KeyRound, Sparkles, Trash2 } from 'lucide-react';
+import { Bell, CheckCircle2, KeyRound, Moon, Sparkles, Sun, Trash2 } from 'lucide-react';
+import { useAppStore } from '../store';
 
 interface SettingsDto {
   binance_tr_configured: boolean;
@@ -26,6 +27,8 @@ const PRESETS: Record<string, { label: string; url: string; model: string }> = {
 };
 
 export function SettingsView() {
+  const theme = useAppStore((s) => s.theme);
+  const setTheme = useAppStore((s) => s.setTheme);
   const [dto, setDto] = useState<SettingsDto | null>(null);
   const [trKey, setTrKey] = useState('');
   const [trSecret, setTrSecret] = useState('');
@@ -125,19 +128,55 @@ export function SettingsView() {
 
   return (
     <form onSubmit={save} className="space-y-3 max-w-4xl mx-auto">
+      {/* Görünüm / Tema */}
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xs font-bold text-[var(--text)]">GÖRÜNÜM / TEMA</h2>
+          <p className="text-[11px] text-[var(--muted)]">
+            Koyu (Dark) veya Açık (Light) arayüz temasını seçin.
+          </p>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setTheme('dark')}
+            className={`touch-target rounded-md px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5 ${
+              theme === 'dark'
+                ? 'bg-[#F0B90B] text-[#0B0E11]'
+                : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]'
+            }`}
+          >
+            <Moon className="w-3.5 h-3.5" />
+            Koyu Tema
+          </button>
+          <button
+            type="button"
+            onClick={() => setTheme('light')}
+            className={`touch-target rounded-md px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5 ${
+              theme === 'light'
+                ? 'bg-[#F0B90B] text-[#0B0E11]'
+                : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]'
+            }`}
+          >
+            <Sun className="w-3.5 h-3.5" />
+            Açık Tema
+          </button>
+        </div>
+      </div>
+
       {/* Binance TR API */}
-      <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-4 space-y-3">
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-bold text-[#EAECEF] flex items-center gap-1.5">
-            <KeyRound className="w-4 h-4 text-[#F0B90B]" />
+          <h2 className="text-xs font-bold text-[var(--text)] flex items-center gap-1.5">
+            <KeyRound className="w-4 h-4 text-[var(--gold)]" />
             BİNANCE TR API ANAHTARLARI
           </h2>
           <div className="flex items-center gap-2">
             <span
               className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
                 dto?.binance_tr_configured
-                  ? 'bg-[#0ECB81]/15 text-[#0ECB81]'
-                  : 'bg-[#171C24] text-[#848E9C]'
+                  ? 'bg-[#0ECB81]/15 text-[var(--green)]'
+                  : 'bg-[var(--subbar)] text-[var(--muted)]'
               }`}
             >
               {dto?.binance_tr_configured
@@ -148,7 +187,7 @@ export function SettingsView() {
               <button
                 type="button"
                 onClick={() => clearSecret('tr')}
-                className="text-[#F6465D] p-1"
+                className="text-[var(--red)] p-1"
                 title="Binance TR anahtarlarını sil"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -159,41 +198,41 @@ export function SettingsView() {
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <div>
-            <label className="block text-[11px] text-[#848E9C] mb-1">API Key</label>
+            <label className="block text-[11px] text-[var(--muted)] mb-1">API Key</label>
             <input
               type="password"
               value={trKey}
               onChange={(e) => setTrKey(e.target.value)}
               placeholder={dto?.binance_tr_api_key_masked || 'Yeni API Key girin'}
-              className="w-full rounded-md border border-[#232A35] bg-[#0B0E11] px-3 py-2 text-sm text-[#EAECEF] outline-none focus:border-[#F0B90B]"
+              className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
             />
           </div>
           <div>
-            <label className="block text-[11px] text-[#848E9C] mb-1">API Secret</label>
+            <label className="block text-[11px] text-[var(--muted)] mb-1">API Secret</label>
             <input
               type="password"
               value={trSecret}
               onChange={(e) => setTrSecret(e.target.value)}
               placeholder={dto?.binance_tr_api_secret_masked || 'Yeni API Secret girin'}
-              className="w-full rounded-md border border-[#232A35] bg-[#0B0E11] px-3 py-2 text-sm text-[#EAECEF] outline-none focus:border-[#F0B90B]"
+              className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
             />
           </div>
         </div>
       </div>
 
       {/* LLM Provider & Model */}
-      <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-4 space-y-3">
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-bold text-[#EAECEF] flex items-center gap-1.5">
-            <Sparkles className="w-4 h-4 text-[#F0B90B]" />
+          <h2 className="text-xs font-bold text-[var(--text)] flex items-center gap-1.5">
+            <Sparkles className="w-4 h-4 text-[var(--gold)]" />
             LLM SAĞLAYICI, BASE URL & MODEL
           </h2>
           <div className="flex items-center gap-2">
             <span
               className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
                 dto?.llm_api_key_configured
-                  ? 'bg-[#0ECB81]/15 text-[#0ECB81]'
-                  : 'bg-[#171C24] text-[#848E9C]'
+                  ? 'bg-[#0ECB81]/15 text-[var(--green)]'
+                  : 'bg-[var(--subbar)] text-[var(--muted)]'
               }`}
             >
               {dto?.llm_api_key_configured ? `Key: ${dto.llm_api_key_masked}` : 'Key yok'}
@@ -202,7 +241,7 @@ export function SettingsView() {
               <button
                 type="button"
                 onClick={() => clearSecret('llm')}
-                className="text-[#F6465D] p-1"
+                className="text-[var(--red)] p-1"
                 title="LLM API Key sil"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -220,7 +259,7 @@ export function SettingsView() {
               className={`rounded-md px-2.5 py-1 text-xs ${
                 provider === k
                   ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
-                  : 'border border-[#232A35] bg-[#171C24] text-[#848E9C]'
+                  : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]'
               }`}
             >
               {p.label}
@@ -230,33 +269,33 @@ export function SettingsView() {
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           <div className="sm:col-span-2">
-            <label className="block text-[11px] text-[#848E9C] mb-1">Base URL</label>
+            <label className="block text-[11px] text-[var(--muted)] mb-1">Base URL</label>
             <input
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
               placeholder="https://api.openai.com/v1"
-              className="w-full rounded-md border border-[#232A35] bg-[#0B0E11] px-3 py-2 text-sm text-[#EAECEF] outline-none focus:border-[#F0B90B]"
+              className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
             />
           </div>
           <div>
-            <label className="block text-[11px] text-[#848E9C] mb-1">Model</label>
+            <label className="block text-[11px] text-[var(--muted)] mb-1">Model</label>
             <input
               value={model}
               onChange={(e) => setModel(e.target.value)}
               placeholder="gpt-4o-mini"
-              className="w-full rounded-md border border-[#232A35] bg-[#0B0E11] px-3 py-2 text-sm text-[#EAECEF] outline-none focus:border-[#F0B90B]"
+              className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
             />
           </div>
         </div>
 
         <div>
-          <label className="block text-[11px] text-[#848E9C] mb-1">LLM API Key</label>
+          <label className="block text-[11px] text-[var(--muted)] mb-1">LLM API Key</label>
           <input
             type="password"
             value={llmKey}
             onChange={(e) => setLlmKey(e.target.value)}
             placeholder={dto?.llm_api_key_masked || 'sk-...'}
-            className="w-full rounded-md border border-[#232A35] bg-[#0B0E11] px-3 py-2 text-sm text-[#EAECEF] outline-none focus:border-[#F0B90B]"
+            className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
           />
         </div>
 
@@ -264,14 +303,14 @@ export function SettingsView() {
           <button
             type="button"
             onClick={testLlm}
-            className="touch-target rounded-md border border-[#232A35] bg-[#171C24] px-3 py-1.5 text-xs font-medium text-[#EAECEF]"
+            className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)]"
           >
             LLM Bağlantısını Test Et
           </button>
           {testResult && (
             <span
               className={`text-xs font-medium ${
-                testResult.ok ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                testResult.ok ? 'text-[var(--green)]' : 'text-[var(--red)]'
               }`}
             >
               {testResult.msg}
@@ -281,18 +320,18 @@ export function SettingsView() {
       </div>
 
       {/* PWA Bildirimler */}
-      <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-4 flex flex-wrap items-center justify-between gap-3">
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <Bell className="w-4 h-4 text-[#F0B90B]" />
+          <Bell className="w-4 h-4 text-[var(--gold)]" />
           <div>
-            <div className="text-xs font-bold text-[#EAECEF]">ELİT Fırsat Bildirimleri</div>
-            <div className="text-[11px] text-[#848E9C]">
+            <div className="text-xs font-bold text-[var(--text)]">ELİT Fırsat Bildirimleri</div>
+            <div className="text-[11px] text-[var(--muted)]">
               Yeni ELİT fırsat çıktığında uygulama içi şerit ve tarayıcı bildirimi göster.
             </div>
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <label className="flex items-center gap-1.5 text-xs text-[#EAECEF] cursor-pointer">
+          <label className="flex items-center gap-1.5 text-xs text-[var(--text)] cursor-pointer">
             <input
               type="checkbox"
               checked={eliteAlerts}
@@ -304,7 +343,7 @@ export function SettingsView() {
             <button
               type="button"
               onClick={requestNotif}
-              className="rounded-md border border-[#232A35] bg-[#171C24] px-2.5 py-1 text-xs text-[#F0B90B]"
+              className="rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs text-[var(--gold)]"
             >
               Bildirim İzni Ver
             </button>
@@ -314,7 +353,7 @@ export function SettingsView() {
 
       <div className="flex items-center justify-between">
         {statusMsg ? (
-          <span className="text-xs text-[#0ECB81] flex items-center gap-1">
+          <span className="text-xs text-[var(--green)] flex items-center gap-1">
             <CheckCircle2 className="w-3.5 h-3.5" />
             {statusMsg}
           </span>

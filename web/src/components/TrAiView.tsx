@@ -175,19 +175,19 @@ export function TrAiView() {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
       {/* BİNANCE TR CANLI HESAP & EMİR */}
-      <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-3 space-y-3">
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 space-y-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-bold text-[#EAECEF] flex items-center gap-1.5">
-            <Wallet className="w-4 h-4 text-[#F0B90B]" />
+          <h2 className="text-xs font-bold text-[var(--text)] flex items-center gap-1.5">
+            <Wallet className="w-4 h-4 text-[var(--gold)]" />
             BİNANCE TR CANLI HESAP & İŞLEM
           </h2>
-          <button onClick={refreshTr} className="text-[#848E9C] hover:text-[#EAECEF] p-1">
+          <button onClick={refreshTr} className="text-[var(--muted)] hover:text-[var(--text)] p-1">
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
         </div>
 
         {!tr?.configured ? (
-          <div className="rounded-md border border-[#232A35] bg-[#0B0E11] p-3 text-xs text-[#848E9C] flex items-center justify-between gap-2">
+          <div className="rounded-md border border-[var(--border)] bg-[var(--bg)] p-3 text-xs text-[var(--muted)] flex items-center justify-between gap-2">
             <span>API anahtarı tanımlı değil. Ayarlar sekmesinden ekleyebilirsiniz.</span>
             <button
               onClick={() => setTab('settings')}
@@ -197,15 +197,15 @@ export function TrAiView() {
             </button>
           </div>
         ) : tr.error ? (
-          <p className="text-xs text-[#F6465D]">{tr.error}</p>
+          <p className="text-xs text-[var(--red)]">{tr.error}</p>
         ) : (
           <>
-            <div className="flex items-center justify-between rounded-md bg-[#0B0E11] border border-[#232A35] px-3 py-2 text-xs">
-              <span className="text-[#848E9C]">
-                Serbest TRY: <strong className="text-[#0ECB81] font-mono">{tr.free_try.toFixed(2)}</strong>
+            <div className="flex items-center justify-between rounded-md bg-[var(--bg)] border border-[var(--border)] px-3 py-2 text-xs">
+              <span className="text-[var(--muted)]">
+                Serbest TRY: <strong className="text-[var(--green)] font-mono">{tr.free_try.toFixed(2)}</strong>
               </span>
-              <span className="text-[#848E9C]">
-                Toplam Tahmini: <strong className="text-[#EAECEF] font-mono">{tr.total_try_estimate.toFixed(2)} TL</strong>
+              <span className="text-[var(--muted)]">
+                Toplam Tahmini: <strong className="text-[var(--text)] font-mono">{tr.total_try_estimate.toFixed(2)} TL</strong>
               </span>
             </div>
 
@@ -214,7 +214,7 @@ export function TrAiView() {
                 type="number"
                 value={buyTry}
                 onChange={(e) => setBuyTry(e.target.value)}
-                className="w-24 rounded border border-[#232A35] bg-[#0B0E11] px-2.5 py-1.5 text-sm font-mono text-[#EAECEF]"
+                className="w-24 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm font-mono text-[var(--text)]"
               />
               <button
                 type="submit"
@@ -232,20 +232,20 @@ export function TrAiView() {
               </button>
             </form>
 
-            {trMsg && <p className="text-xs text-[#F0B90B]">{trMsg}</p>}
+            {trMsg && <p className="text-xs text-[var(--gold)]">{trMsg}</p>}
 
             <div className="space-y-1.5 max-h-56 overflow-y-auto">
               {tr.balances.map((b) => (
                 <div
                   key={b.asset}
-                  className="flex items-center justify-between rounded border border-[#232A35] bg-[#0B0E11] px-2.5 py-1.5 text-xs"
+                  className="flex items-center justify-between rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
                 >
                   <div>
-                    <span className="font-semibold text-[#EAECEF]">{b.asset}</span>
-                    <span className="ml-2 font-mono text-[#848E9C]">{b.free.toFixed(4)}</span>
+                    <span className="font-semibold text-[var(--text)]">{b.asset}</span>
+                    <span className="ml-2 font-mono text-[var(--muted)]">{b.free.toFixed(4)}</span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="font-mono text-[#EAECEF]">{b.try_value.toFixed(0)} TL</span>
+                    <span className="font-mono text-[var(--text)]">{b.try_value.toFixed(0)} TL</span>
                     {b.asset !== 'TRY' && b.free > 0 && (
                       <button
                         onClick={() => marketSell(b.asset, b.free)}
@@ -261,18 +261,18 @@ export function TrAiView() {
 
             {tr.open_orders.length > 0 && (
               <div className="space-y-1">
-                <div className="text-[11px] font-semibold text-[#848E9C]">Açık Emirler</div>
+                <div className="text-[11px] font-semibold text-[var(--muted)]">Açık Emirler</div>
                 {tr.open_orders.map((o) => (
                   <div
                     key={o.order_id}
-                    className="flex items-center justify-between rounded border border-[#232A35] bg-[#0B0E11] px-2.5 py-1 text-[11px]"
+                    className="flex items-center justify-between rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[11px]"
                   >
                     <span>
                       {o.symbol} {o.side} · {o.price} ({o.orig_qty})
                     </span>
                     <button
                       onClick={() => cancelOrder(o.symbol, o.order_id)}
-                      className="text-[#F6465D] font-semibold"
+                      className="text-[var(--red)] font-semibold"
                     >
                       İptal
                     </button>
@@ -285,7 +285,7 @@ export function TrAiView() {
       </div>
 
       {/* SCANNER AI + KATMANLI VEKTÖREL HAFIZA */}
-      <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-3 flex flex-col h-[500px]">
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-col h-[500px]">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
           <div className="flex items-center gap-1">
             {(
@@ -299,7 +299,7 @@ export function TrAiView() {
                 key={k}
                 onClick={() => setAiSubTab(k)}
                 className={`rounded px-2.5 py-1 text-xs font-medium ${
-                  aiSubTab === k ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold' : 'bg-[#171C24] text-[#848E9C]'
+                  aiSubTab === k ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold' : 'bg-[var(--subbar)] text-[var(--muted)]'
                 }`}
               >
                 {lbl}
@@ -309,7 +309,7 @@ export function TrAiView() {
           <button
             onClick={reflectNow}
             disabled={sending}
-            className="rounded border border-[#232A35] bg-[#171C24] px-2 py-1 text-[11px] text-[#F0B90B] flex items-center gap-1"
+            className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[11px] text-[var(--gold)] flex items-center gap-1"
           >
             <Brain className="w-3.5 h-3.5" />
             Kendini Geliştir
@@ -321,13 +321,13 @@ export function TrAiView() {
             <div className="flex flex-wrap gap-1.5 mb-2">
               <button
                 onClick={() => sendQuestion(`${selectedSymbol} için anlık kısa durum ve çıkış riski nedir?`, selectedSymbol)}
-                className="rounded border border-[#232A35] bg-[#171C24] px-2 py-1 text-[11px] text-[#EAECEF]"
+                className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[11px] text-[var(--text)]"
               >
                 ⚡ Anlık Analiz ({selectedSymbol})
               </button>
               <button
                 onClick={() => sendQuestion('Şu an en hızlı yükselme potansiyeli taşıyan top fırsatları kısaca özetle.')}
-                className="rounded border border-[#232A35] bg-[#171C24] px-2 py-1 text-[11px] text-[#EAECEF]"
+                className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[11px] text-[var(--text)]"
               >
                 🔎 Fırsat Tara
               </button>
@@ -338,8 +338,8 @@ export function TrAiView() {
                   key={idx}
                   className={`rounded-lg px-3 py-2 text-xs whitespace-pre-wrap ${
                     m.role === 'user'
-                      ? 'bg-[#F0B90B]/15 text-[#EAECEF] ml-6'
-                      : 'bg-[#171C24] text-[#EAECEF] mr-6 border border-[#232A35]'
+                      ? 'bg-[#F0B90B]/15 text-[var(--text)] ml-6'
+                      : 'bg-[var(--subbar)] text-[var(--text)] mr-6 border border-[var(--border)]'
                   }`}
                 >
                   {m.content}
@@ -359,7 +359,7 @@ export function TrAiView() {
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
                 placeholder="Kısa analiz sor..."
-                className="flex-1 rounded-md border border-[#232A35] bg-[#0B0E11] px-3 py-2 text-sm text-[#EAECEF] outline-none focus:border-[#F0B90B]"
+                className="flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
               />
               <button
                 type="submit"
@@ -380,9 +380,9 @@ export function TrAiView() {
                 value={memQuery}
                 onChange={(e) => setMemQuery(e.target.value)}
                 placeholder="Vektör hafızada ara..."
-                className="flex-1 rounded border border-[#232A35] bg-[#0B0E11] px-2.5 py-1.5 text-sm text-[#EAECEF]"
+                className="flex-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm text-[var(--text)]"
               />
-              <button onClick={refreshAi} className="rounded bg-[#171C24] border border-[#232A35] px-2.5 text-xs">
+              <button onClick={refreshAi} className="rounded bg-[var(--subbar)] border border-[var(--border)] px-2.5 text-xs">
                 Ara
               </button>
             </div>
@@ -390,19 +390,19 @@ export function TrAiView() {
               {memories.map((m) => (
                 <div
                   key={m.id}
-                  className="rounded border border-[#232A35] bg-[#0B0E11] p-2 text-xs flex items-start justify-between gap-2"
+                  className="rounded border border-[var(--border)] bg-[var(--bg)] p-2 text-xs flex items-start justify-between gap-2"
                 >
                   <div>
                     <div className="flex items-center gap-1.5 text-[10px]">
-                      <span className="rounded bg-[#F0B90B]/15 px-1.5 py-0.5 font-semibold text-[#F0B90B]">
+                      <span className="rounded bg-[#F0B90B]/15 px-1.5 py-0.5 font-semibold text-[var(--gold)]">
                         {m.layer}
                       </span>
-                      <span className="text-[#848E9C]">{m.kind}</span>
-                      {m.symbol && <span className="text-[#0ECB81] font-semibold">{m.symbol}</span>}
+                      <span className="text-[var(--muted)]">{m.kind}</span>
+                      {m.symbol && <span className="text-[var(--green)] font-semibold">{m.symbol}</span>}
                     </div>
-                    <div className="mt-1 text-[#EAECEF]">{m.content}</div>
+                    <div className="mt-1 text-[var(--text)]">{m.content}</div>
                   </div>
-                  <button onClick={() => deleteMem(m.id)} className="text-[#848E9C] hover:text-[#F6465D] p-1">
+                  <button onClick={() => deleteMem(m.id)} className="text-[var(--muted)] hover:text-[var(--red)] p-1">
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
@@ -413,7 +413,7 @@ export function TrAiView() {
                 value={newLesson}
                 onChange={(e) => setNewLesson(e.target.value)}
                 placeholder={`${selectedSymbol} için kalıcı ders ekle...`}
-                className="flex-1 rounded border border-[#232A35] bg-[#0B0E11] px-2.5 py-1.5 text-sm text-[#EAECEF]"
+                className="flex-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm text-[var(--text)]"
               />
               <button type="submit" className="rounded bg-[#0ECB81] px-3 text-xs font-semibold text-[#0B0E11]">
                 Ekle
@@ -427,13 +427,13 @@ export function TrAiView() {
             {preds.map((p) => (
               <div
                 key={p.id}
-                className="flex items-center justify-between rounded border border-[#232A35] bg-[#0B0E11] px-2.5 py-1.5 text-xs"
+                className="flex items-center justify-between rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
               >
                 <div>
-                  <span className="font-semibold text-[#EAECEF]">{p.symbol}</span>
-                  <span className="ml-2 text-[#848E9C]">{p.direction} ({p.pred_pct >= 0 ? '+' : ''}{p.pred_pct.toFixed(2)}%)</span>
+                  <span className="font-semibold text-[var(--text)]">{p.symbol}</span>
+                  <span className="ml-2 text-[var(--muted)]">{p.direction} ({p.pred_pct >= 0 ? '+' : ''}{p.pred_pct.toFixed(2)}%)</span>
                 </div>
-                <span className={p.hit == null ? 'text-[#848E9C]' : p.hit ? 'text-[#0ECB81] font-semibold' : 'text-[#F6465D] font-semibold'}>
+                <span className={p.hit == null ? 'text-[var(--muted)]' : p.hit ? 'text-[var(--green)] font-semibold' : 'text-[var(--red)] font-semibold'}>
                   {p.hit == null ? 'Bekliyor' : p.hit ? 'İSABET' : 'KAÇTI'}
                 </span>
               </div>

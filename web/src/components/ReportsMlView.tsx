@@ -60,19 +60,19 @@ export function ReportsMlView() {
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between rounded-lg border border-[#232A35] bg-[#12161C] p-3">
+      <div className="flex items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
         <div>
-          <h2 className="text-sm font-bold text-[#EAECEF]">Hibrit Master ML & 24 Saat Raporu</h2>
-          <p className="text-xs text-[#848E9C]">
+          <h2 className="text-sm font-bold text-[var(--text)]">Hibrit Master ML & 24 Saat Raporu</h2>
+          <p className="text-xs text-[var(--muted)]">
             Son 24s PostgreSQL Tarama Kaydı: {scans24h.toLocaleString('tr-TR')} · 15dk Canlı İsabet: %
             {(ml?.hit_rate_pct ?? 0).toFixed(1)} ({ml?.matured_hits ?? 0}/{ml?.matured_total ?? 0})
           </p>
         </div>
         <button
           onClick={exportPaperCsv}
-          className="touch-target rounded-md border border-[#232A35] bg-[#171C24] px-3 py-1.5 text-xs font-medium text-[#EAECEF] flex items-center gap-1.5"
+          className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)] flex items-center gap-1.5"
         >
-          <Download className="w-3.5 h-3.5 text-[#F0B90B]" />
+          <Download className="w-3.5 h-3.5 text-[var(--gold)]" />
           CSV İndir
         </button>
       </div>
@@ -87,13 +87,13 @@ export function ReportsMlView() {
         </div>
       )}
 
-      <div className="overflow-x-auto rounded-lg border border-[#232A35] bg-[#12161C]">
-        <div className="border-b border-[#232A35] bg-[#171C24] px-3 py-2 text-xs font-semibold text-[#EAECEF]">
+      <div className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
+        <div className="border-b border-[var(--border)] bg-[var(--subbar)] px-3 py-2 text-xs font-semibold text-[var(--text)]">
           SON 15 DK ML TAHMİNLERİ
         </div>
         <table className="w-full text-left border-collapse text-xs">
           <thead>
-            <tr className="border-b border-[#232A35] text-[#848E9C]">
+            <tr className="border-b border-[var(--border)] text-[var(--muted)]">
               <th className="py-2 px-3">Saat</th>
               <th className="py-2 px-2">Sembol</th>
               <th className="py-2 px-2 text-right">Tahmin</th>
@@ -103,29 +103,29 @@ export function ReportsMlView() {
           </thead>
           <tbody>
             {(ml?.recent_forecasts ?? []).map((f, idx) => (
-              <tr key={idx} className="border-b border-[#232A35]/60 last:border-0">
-                <td className="py-2 px-3 font-mono text-[#848E9C]">{f.created_at}</td>
-                <td className="py-2 px-2 font-semibold text-[#EAECEF]">{f.symbol}</td>
+              <tr key={idx} className="border-b border-[var(--border)]/60 last:border-0">
+                <td className="py-2 px-3 font-mono text-[var(--muted)]">{f.created_at}</td>
+                <td className="py-2 px-2 font-semibold text-[var(--text)]">{f.symbol}</td>
                 <td
                   className={`py-2 px-2 text-right font-mono ${
-                    f.pred_15m_pct >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                    f.pred_15m_pct >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'
                   }`}
                 >
                   {f.pred_15m_pct >= 0 ? '+' : ''}
                   {f.pred_15m_pct.toFixed(2)}%
                 </td>
-                <td className="py-2 px-2 text-right font-mono text-[#EAECEF]">
+                <td className="py-2 px-2 text-right font-mono text-[var(--text)]">
                   {f.actual_pct == null
                     ? 'Bekliyor'
                     : `${f.actual_pct >= 0 ? '+' : ''}${f.actual_pct.toFixed(2)}%`}
                 </td>
                 <td className="py-2 px-3 text-right">
                   {f.hit == null ? (
-                    <span className="text-[#848E9C]">—</span>
+                    <span className="text-[var(--muted)]">—</span>
                   ) : f.hit ? (
-                    <span className="text-[#0ECB81] font-semibold">İSABET</span>
+                    <span className="text-[var(--green)] font-semibold">İSABET</span>
                   ) : (
-                    <span className="text-[#F6465D] font-semibold">KAÇTI</span>
+                    <span className="text-[var(--red)] font-semibold">KAÇTI</span>
                   )}
                 </td>
               </tr>
@@ -139,9 +139,9 @@ export function ReportsMlView() {
 
 function ModelCard({ name, metric }: { name: string; metric: string }) {
   return (
-    <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-2.5">
-      <div className="text-[10px] text-[#848E9C]">{name}</div>
-      <div className="mt-0.5 font-mono text-xs font-bold text-[#0ECB81]">{metric}</div>
+    <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2.5">
+      <div className="text-[10px] text-[var(--muted)]">{name}</div>
+      <div className="mt-0.5 font-mono text-xs font-bold text-[var(--green)]">{metric}</div>
     </div>
   );
 }

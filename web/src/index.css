@@ -11,7 +11,24 @@
   --green: #0ecb81;
   --red: #f6465d;
   --gold: #f0b90b;
+  --hover-row: rgba(255, 255, 255, 0.04);
+  --header-bg: rgba(18, 22, 28, 0.95);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+:root.light {
+  color-scheme: light;
+  --bg: #f5f7fa;
+  --surface: #ffffff;
+  --subbar: #eef1f6;
+  --border: #dce1e8;
+  --text: #181a20;
+  --muted: #5e6673;
+  --green: #0a9e64;
+  --red: #d9304f;
+  --gold: #b88600;
+  --hover-row: rgba(15, 23, 42, 0.04);
+  --header-bg: rgba(255, 255, 255, 0.94);
 }
 
 html,
@@ -48,7 +65,7 @@ button:active,
 
 @media (hover: hover) and (pointer: fine) {
   .hover-row:hover {
-    background-color: rgba(255, 255, 255, 0.04);
+    background-color: var(--hover-row);
   }
 }
 

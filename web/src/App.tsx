@@ -136,7 +136,7 @@ export function App() {
 
   if (authenticated === null) {
     return (
-      <div className="app-shell flex items-center justify-center bg-[#0B0E11] text-xs text-[#848E9C]">
+      <div className="app-shell flex items-center justify-center bg-[var(--bg)] text-xs text-[var(--muted)]">
         Bağlanıyor...
       </div>
     );
@@ -150,15 +150,15 @@ export function App() {
   const pnl = snapshot?.paper.total_pnl_try ?? 0;
 
   return (
-    <div className="app-shell flex flex-col bg-[#0B0E11] text-[#EAECEF]">
+    <div className="app-shell flex flex-col bg-[var(--bg)] text-[var(--text)]">
       {/* Üst Başlık */}
-      <header className="sticky top-0 z-20 border-b border-[#232A35] bg-[#12161C]/95 backdrop-blur px-3 py-2">
+      <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--header-bg)] backdrop-blur px-3 py-2">
         <div className="max-w-7xl mx-auto flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <img src="/icon-192.png" alt="Logo" className="w-7 h-7 rounded-md" />
             <div>
-              <div className="text-xs font-bold tracking-wide text-[#EAECEF]">CRYPTO SCANNER PRO</div>
-              <div className="text-[10px] text-[#848E9C]">
+              <div className="text-xs font-bold tracking-wide text-[var(--text)]">CRYPTO SCANNER PRO</div>
+              <div className="text-[10px] text-[var(--muted)]">
                 {snapshot?.scanned_at_wall ?? '--:--:--'} · {snapshot?.total_symbols ?? 0} parite · Liq $
                 {Math.round(snapshot?.total_short_liq_usdt ?? 0).toLocaleString('tr-TR')}
               </div>
@@ -173,7 +173,7 @@ export function App() {
                 className={`rounded-md px-3 py-1.5 text-xs font-medium flex items-center gap-1.5 ${
                   tab === key
                     ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
-                    : 'text-[#848E9C] hover:text-[#EAECEF]'
+                    : 'text-[var(--muted)] hover:text-[var(--text)]'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5" />
@@ -184,8 +184,8 @@ export function App() {
 
           <div className="flex items-center gap-2">
             <div className="hidden sm:block text-right text-[11px] font-mono">
-              <div className="text-[#EAECEF]">{equity.toFixed(0)} TL</div>
-              <div className={pnl >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}>
+              <div className="text-[var(--text)]">{equity.toFixed(0)} TL</div>
+              <div className={pnl >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'}>
                 {pnl >= 0 ? '+' : ''}
                 {pnl.toFixed(2)} TL
               </div>
@@ -193,7 +193,7 @@ export function App() {
             <span
               title={wsConnected ? 'Canlı WS bağlı' : 'Yeniden bağlanıyor'}
               className={`rounded-full p-1.5 ${
-                wsConnected ? 'bg-[#0ECB81]/15 text-[#0ECB81]' : 'bg-[#F6465D]/15 text-[#F6465D]'
+                wsConnected ? 'bg-[#0ECB81]/15 text-[var(--green)]' : 'bg-[#F6465D]/15 text-[var(--red)]'
               }`}
             >
               {wsConnected ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
@@ -201,7 +201,7 @@ export function App() {
             <button
               onClick={logout}
               title="Çıkış"
-              className="rounded-md border border-[#232A35] bg-[#171C24] p-1.5 text-[#848E9C] hover:text-[#EAECEF]"
+              className="rounded-md border border-[var(--border)] bg-[var(--subbar)] p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
             >
               <LogOut className="w-3.5 h-3.5" />
             </button>
@@ -217,8 +217,8 @@ export function App() {
 
       {eliteAlert && (
         <div className="mx-3 mt-2 rounded-lg border border-[#F0B90B] bg-[#F0B90B]/15 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2 text-[#EAECEF]">
-            <Flame className="w-4 h-4 text-[#F0B90B] shrink-0" />
+          <div className="flex items-center gap-2 text-[var(--text)]">
+            <Flame className="w-4 h-4 text-[var(--gold)] shrink-0" />
             <span>
               <strong>ELİT FIRSAT: {eliteAlert.symbol}</strong> · Skor {eliteAlert.final_score.toFixed(0)} · ML15{' '}
               {eliteAlert.pred_15m_pct >= 0 ? '+' : ''}
@@ -231,7 +231,7 @@ export function App() {
                 openChart(eliteAlert.symbol);
                 setEliteAlert(null);
               }}
-              className="rounded bg-[#171C24] border border-[#232A35] px-2.5 py-1 text-xs text-[#EAECEF]"
+              className="rounded bg-[var(--subbar)] border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--text)]"
             >
               Grafik
             </button>
@@ -241,7 +241,7 @@ export function App() {
             >
               Hızlı Al
             </button>
-            <button onClick={() => setEliteAlert(null)} className="p-1 text-[#848E9C]">
+            <button onClick={() => setEliteAlert(null)} className="p-1 text-[var(--muted)]">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -262,7 +262,7 @@ export function App() {
 
       {/* Mobil Alt Navigasyon Barı */}
       <nav
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[#232A35] bg-[#12161C]/95 backdrop-blur grid grid-cols-6"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border)] bg-[var(--header-bg)] backdrop-blur grid grid-cols-6"
         style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
       >
         {TABS.map(({ key, label, icon: Icon }) => (
@@ -270,7 +270,7 @@ export function App() {
             key={key}
             onClick={() => setTab(key)}
             className={`touch-target flex flex-col items-center justify-center py-2 text-[10px] ${
-              tab === key ? 'text-[#F0B90B] font-semibold' : 'text-[#848E9C]'
+              tab === key ? 'text-[var(--gold)] font-semibold' : 'text-[var(--muted)]'
             }`}
           >
             <Icon className="w-4 h-4 mb-0.5" />

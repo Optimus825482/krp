@@ -40,8 +40,8 @@ export function PwaInstallBanner() {
 
   return (
     <div className="mx-3 mt-2 rounded-lg border border-[#F0B90B]/35 bg-[#F0B90B]/10 px-3 py-2 flex items-center justify-between gap-2 text-xs">
-      <div className="flex items-center gap-2 text-[#EAECEF]">
-        <Download className="w-4 h-4 text-[#F0B90B] shrink-0" />
+      <div className="flex items-center gap-2 text-[var(--text)]">
+        <Download className="w-4 h-4 text-[var(--gold)] shrink-0" />
         {deferred ? (
           <span>Uygulamayı ana ekrana kurarak tam ekran ve anlık bildirimle kullanabilirsiniz.</span>
         ) : (
@@ -62,7 +62,7 @@ export function PwaInstallBanner() {
         <button
           onClick={() => setDismissed(true)}
           aria-label="Kapat"
-          className="p-1 text-[#848E9C] hover:text-[#EAECEF]"
+          className="p-1 text-[var(--muted)] hover:text-[var(--text)]"
         >
           <X className="w-4 h-4" />
         </button>

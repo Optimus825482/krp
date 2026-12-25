@@ -37,7 +37,7 @@ export function OpportunityView() {
       {/* Üst Özet Kartları */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
         {top3.length === 0 ? (
-          <div className="sm:col-span-3 rounded-lg border border-[#232A35] bg-[#12161C] p-4 text-xs text-[#848E9C]">
+          <div className="sm:col-span-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 text-xs text-[var(--muted)]">
             İlk tarama turu bekleniyor... (15 saniyede bir güncellenir)
           </div>
         ) : (
@@ -46,7 +46,7 @@ export function OpportunityView() {
       </div>
 
       {/* Filtre & Arama */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#232A35] bg-[#12161C] p-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2.5">
         <div className="flex items-center gap-1.5">
           {(
             [
@@ -61,7 +61,7 @@ export function OpportunityView() {
               className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-medium ${
                 filter === key
                   ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
-                  : 'bg-[#171C24] text-[#848E9C] border border-[#232A35]'
+                  : 'bg-[var(--subbar)] text-[var(--muted)] border border-[var(--border)]'
               }`}
             >
               {label}
@@ -69,23 +69,23 @@ export function OpportunityView() {
           ))}
         </div>
 
-        <div className="flex items-center gap-2 flex-1 sm:flex-initial sm:w-56 rounded-md border border-[#232A35] bg-[#0B0E11] px-2.5 py-1.5">
-          <Search className="w-3.5 h-3.5 text-[#848E9C]" />
+        <div className="flex items-center gap-2 flex-1 sm:flex-initial sm:w-56 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5">
+          <Search className="w-3.5 h-3.5 text-[var(--muted)]" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Sembol ara (HOME, STRK...)"
             enterKeyHint="search"
-            className="w-full bg-transparent text-sm text-[#EAECEF] outline-none placeholder:text-[#848E9C]"
+            className="w-full bg-transparent text-sm text-[var(--text)] outline-none placeholder:text-[var(--muted)]"
           />
         </div>
       </div>
 
       {/* Tablo */}
-      <div className="overflow-x-auto rounded-lg border border-[#232A35] bg-[#12161C]">
+      <div className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
         <table className="w-full text-left border-collapse text-xs">
           <thead>
-            <tr className="border-b border-[#232A35] bg-[#171C24] text-[#848E9C]">
+            <tr className="border-b border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]">
               <th className="py-2.5 px-3 font-medium">Sembol</th>
               <th className="py-2.5 px-2 text-right font-medium">Fiyat</th>
               <th className="py-2.5 px-2 text-right font-medium">1dk / 5dk</th>
@@ -101,46 +101,46 @@ export function OpportunityView() {
               const ch1 = r.chg_1m ?? 0;
               const tierCls =
                 r.tier === 'ELİT'
-                  ? 'bg-[#F0B90B]/15 text-[#F0B90B]'
+                  ? 'bg-[#F0B90B]/15 text-[var(--gold)]'
                   : r.tier === 'HIZLI'
-                    ? 'bg-[#0ECB81]/15 text-[#0ECB81]'
-                    : 'bg-[#171C24] text-[#848E9C]';
+                    ? 'bg-[#0ECB81]/15 text-[var(--green)]'
+                    : 'bg-[var(--subbar)] text-[var(--muted)]';
               return (
                 <tr
                   key={r.symbol}
                   onClick={() => openChart(r.symbol)}
-                  className="hover-row cursor-pointer border-b border-[#232A35]/60 last:border-0"
+                  className="hover-row cursor-pointer border-b border-[var(--border)]/60 last:border-0"
                 >
-                  <td className="py-2.5 px-3 font-semibold text-[#EAECEF]">
+                  <td className="py-2.5 px-3 font-semibold text-[var(--text)]">
                     <div>{r.symbol}</div>
-                    <div className="text-[10px] font-normal text-[#848E9C]">{r.eta_label}</div>
+                    <div className="text-[10px] font-normal text-[var(--muted)]">{r.eta_label}</div>
                   </td>
-                  <td className="py-2.5 px-2 text-right font-mono text-[#EAECEF]">
+                  <td className="py-2.5 px-2 text-right font-mono text-[var(--text)]">
                     {formatPrice(r.last_price)}
                   </td>
                   <td className="py-2.5 px-2 text-right font-mono">
-                    <span className={ch1 >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}>
+                    <span className={ch1 >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'}>
                       {ch1 >= 0 ? '+' : ''}
                       {ch1.toFixed(2)}%
                     </span>
-                    <span className="text-[#848E9C]"> / </span>
-                    <span className={ch5 >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}>
+                    <span className="text-[var(--muted)]"> / </span>
+                    <span className={ch5 >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'}>
                       {ch5 >= 0 ? '+' : ''}
                       {ch5.toFixed(2)}%
                     </span>
                   </td>
-                  <td className="py-2.5 px-2 text-right font-mono font-semibold text-[#F0B90B]">
+                  <td className="py-2.5 px-2 text-right font-mono font-semibold text-[var(--gold)]">
                     {r.final_score.toFixed(0)}
                   </td>
                   <td
                     className={`py-2.5 px-2 text-right font-mono ${
-                      r.pred_15m_pct >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                      r.pred_15m_pct >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'
                     }`}
                   >
                     {r.pred_15m_pct >= 0 ? '+' : ''}
                     {r.pred_15m_pct.toFixed(2)}%
                   </td>
-                  <td className="py-2.5 px-2 text-right font-mono text-[#F0B90B]">
+                  <td className="py-2.5 px-2 text-right font-mono text-[var(--gold)]">
                     {r.short_liq_usdt > 0 ? `$${Math.round(r.short_liq_usdt).toLocaleString('tr-TR')}` : '—'}
                   </td>
                   <td className="py-2.5 px-3 text-right">
@@ -163,31 +163,31 @@ function TopCard({ rank, row, onClick }: { rank: number; row: OpportunityRow; on
   return (
     <button
       onClick={onClick}
-      className={`text-left rounded-lg border p-3 bg-[#12161C] ${
-        isElite ? 'border-[#F0B90B]/50' : 'border-[#232A35]'
+      className={`text-left rounded-lg border p-3 bg-[var(--surface)] ${
+        isElite ? 'border-[#F0B90B]/50' : 'border-[var(--border)]'
       }`}
     >
       <div className="flex items-center justify-between">
-        <span className="text-xs font-bold text-[#EAECEF] flex items-center gap-1.5">
-          {isElite ? <Flame className="w-3.5 h-3.5 text-[#F0B90B]" /> : <TrendingUp className="w-3.5 h-3.5 text-[#0ECB81]" />}
+        <span className="text-xs font-bold text-[var(--text)] flex items-center gap-1.5">
+          {isElite ? <Flame className="w-3.5 h-3.5 text-[var(--gold)]" /> : <TrendingUp className="w-3.5 h-3.5 text-[var(--green)]" />}
           #{rank} {row.symbol}
         </span>
         <span
           className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-            isElite ? 'bg-[#F0B90B]/15 text-[#F0B90B]' : 'bg-[#0ECB81]/15 text-[#0ECB81]'
+            isElite ? 'bg-[#F0B90B]/15 text-[var(--gold)]' : 'bg-[#0ECB81]/15 text-[var(--green)]'
           }`}
         >
           {row.tier} · {row.final_score.toFixed(0)}/100
         </span>
       </div>
       <div className="mt-2 flex items-baseline justify-between text-xs">
-        <span className="font-mono text-[#EAECEF]">{formatPrice(row.last_price)}</span>
-        <span className={row.pred_15m_pct >= 0 ? 'text-[#0ECB81] font-mono' : 'text-[#F6465D] font-mono'}>
+        <span className="font-mono text-[var(--text)]">{formatPrice(row.last_price)}</span>
+        <span className={row.pred_15m_pct >= 0 ? 'text-[var(--green)] font-mono' : 'text-[var(--red)] font-mono'}>
           ML15 {row.pred_15m_pct >= 0 ? '+' : ''}
           {row.pred_15m_pct.toFixed(2)}%
         </span>
       </div>
-      <div className="mt-1 flex items-center justify-between text-[11px] text-[#848E9C]">
+      <div className="mt-1 flex items-center justify-between text-[11px] text-[var(--muted)]">
         <span>5dk {(row.chg_5m ?? 0) >= 0 ? '+' : ''}{(row.chg_5m ?? 0).toFixed(2)}%</span>
         <span>{row.short_liq_usdt > 0 ? `Liq $${Math.round(row.short_liq_usdt)}` : row.eta_label}</span>
       </div>
