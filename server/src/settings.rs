@@ -14,6 +14,7 @@ pub struct RuntimeSettings {
     pub llm_base_url: String,
     pub llm_api_key: String,
     pub llm_model: String,
+    pub llm_models: Vec<String>,
     pub elite_alerts_enabled: bool,
 }
 
@@ -29,6 +30,7 @@ impl RuntimeSettings {
                 .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
             llm_api_key: cfg.llm_api_key.clone().unwrap_or_default(),
             llm_model: cfg.llm_model.clone(),
+            llm_models: vec![cfg.llm_model.clone()],
             elite_alerts_enabled: true,
         }
     }
@@ -56,9 +58,17 @@ impl RuntimeSettings {
                 "llm_base_url" => s.llm_base_url = val,
                 "llm_api_key" => s.llm_api_key = val,
                 "llm_model" => s.llm_model = val,
+                "llm_models" => {
+                    if let Ok(list) = serde_json::from_str::<Vec<String>>(&val) {
+                        s.llm_models = list;
+                    }
+                }
                 "elite_alerts_enabled" => s.elite_alerts_enabled = val != "false",
                 _ => {}
             }
+        }
+        if !s.llm_model.trim().is_empty() && !s.llm_models.iter().any(|m| m == &s.llm_model) {
+            s.llm_models.insert(0, s.llm_model.clone());
         }
         s
     }
@@ -67,6 +77,7 @@ impl RuntimeSettings {
         let Some(p) = pool else {
             return Ok(());
         };
+        let models_json = serde_json::to_string(&self.llm_models).unwrap_or_else(|_| "[]".to_string());
         let pairs = [
             ("binance_tr_api_key", self.binance_tr_api_key.as_str()),
             ("binance_tr_api_secret", self.binance_tr_api_secret.as_str()),
@@ -74,6 +85,7 @@ impl RuntimeSettings {
             ("llm_base_url", self.llm_base_url.as_str()),
             ("llm_api_key", self.llm_api_key.as_str()),
             ("llm_model", self.llm_model.as_str()),
+            ("llm_models", models_json.as_str()),
             (
                 "elite_alerts_enabled",
                 if self.elite_alerts_enabled { "true" } else { "false" },
@@ -106,6 +118,7 @@ impl RuntimeSettings {
             llm_api_key_configured: !self.llm_api_key.trim().is_empty(),
             llm_api_key_masked: mask_secret(&self.llm_api_key),
             llm_model: self.llm_model.clone(),
+            llm_models: self.llm_models.clone(),
             elite_alerts_enabled: self.elite_alerts_enabled,
         }
     }
@@ -121,6 +134,7 @@ pub struct SettingsPublicDto {
     pub llm_api_key_configured: bool,
     pub llm_api_key_masked: String,
     pub llm_model: String,
+    pub llm_models: Vec<String>,
     pub elite_alerts_enabled: bool,
 }
 
@@ -132,6 +146,7 @@ pub struct SettingsUpdateReq {
     pub llm_base_url: Option<String>,
     pub llm_api_key: Option<String>,
     pub llm_model: Option<String>,
+    pub llm_models: Option<Vec<String>>,
     pub elite_alerts_enabled: Option<bool>,
     pub clear_binance_tr: Option<bool>,
     pub clear_llm_key: Option<bool>,

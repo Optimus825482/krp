@@ -52,6 +52,8 @@ export function TrAiView() {
   const [newLesson, setNewLesson] = useState('');
   const [question, setQuestion] = useState('');
   const [sending, setSending] = useState(false);
+  const [llmModels, setLlmModels] = useState<string[]>([]);
+  const [activeModel, setActiveModel] = useState('');
 
   async function refreshTr() {
     const res = await fetch('/api/tr/account');
@@ -72,7 +74,23 @@ export function TrAiView() {
   useEffect(() => {
     refreshTr();
     refreshAi();
+    fetch('/api/settings')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!d) return;
+        if (Array.isArray(d.llm_models)) setLlmModels(d.llm_models);
+        if (d.llm_model) setActiveModel(d.llm_model);
+      });
   }, [selectedSymbol]);
+
+  async function switchActiveModel(m: string) {
+    setActiveModel(m);
+    await fetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ llm_model: m }),
+    });
+  }
 
   async function marketBuy(e: FormEvent) {
     e.preventDefault();
@@ -306,14 +324,30 @@ export function TrAiView() {
               </button>
             ))}
           </div>
-          <button
-            onClick={reflectNow}
-            disabled={sending}
-            className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[11px] text-[var(--gold)] flex items-center gap-1"
-          >
-            <Brain className="w-3.5 h-3.5" />
-            Kendini Geliştir
-          </button>
+          <div className="flex items-center gap-1.5">
+            {llmModels.length > 1 && (
+              <select
+                value={activeModel}
+                onChange={(e) => switchActiveModel(e.target.value)}
+                className="rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] text-[var(--text)]"
+                title="Aktif LLM Modeli"
+              >
+                {llmModels.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              onClick={reflectNow}
+              disabled={sending}
+              className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[11px] text-[var(--gold)] flex items-center gap-1"
+            >
+              <Brain className="w-3.5 h-3.5" />
+              Kendini Geliştir
+            </button>
+          </div>
         </div>
 
         {aiSubTab === 'chat' && (

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Bell, CheckCircle2, KeyRound, Moon, Sparkles, Sun, Trash2 } from 'lucide-react';
+import { Bell, CheckCircle2, KeyRound, Moon, Plus, Sparkles, Sun, Trash2, X } from 'lucide-react';
 import { useAppStore } from '../store';
 
 interface SettingsDto {
@@ -11,6 +11,7 @@ interface SettingsDto {
   llm_api_key_configured: boolean;
   llm_api_key_masked: string;
   llm_model: string;
+  llm_models: string[];
   elite_alerts_enabled: boolean;
 }
 
@@ -36,9 +37,12 @@ export function SettingsView() {
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
   const [llmKey, setLlmKey] = useState('');
   const [model, setModel] = useState('gpt-4o-mini');
+  const [models, setModels] = useState<string[]>(['gpt-4o-mini']);
+  const [newModel, setNewModel] = useState('');
   const [eliteAlerts, setEliteAlerts] = useState(true);
 
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [notifPerm, setNotifPerm] = useState<string>(
@@ -54,6 +58,8 @@ export function SettingsView() {
         setProvider(d.llm_provider || 'openai');
         setBaseUrl(d.llm_base_url || 'https://api.openai.com/v1');
         setModel(d.llm_model || 'gpt-4o-mini');
+        const list = Array.isArray(d.llm_models) && d.llm_models.length > 0 ? d.llm_models : [d.llm_model || 'gpt-4o-mini'];
+        setModels(list);
         setEliteAlerts(d.elite_alerts_enabled);
       });
   }, []);
@@ -64,7 +70,25 @@ export function SettingsView() {
     if (p) {
       setBaseUrl(p.url);
       setModel(p.model);
+      setModels((prev) => (prev.includes(p.model) ? prev : [p.model, ...prev]));
     }
+  }
+
+  function addModelToList() {
+    const m = newModel.trim();
+    if (!m) return;
+    setModels((prev) => (prev.includes(m) ? prev : [...prev, m]));
+    setModel(m);
+    setNewModel('');
+  }
+
+  function removeModel(m: string) {
+    setModels((prev) => {
+      const next = prev.filter((x) => x !== m);
+      if (next.length === 0) return prev;
+      if (model === m) setModel(next[0]);
+      return next;
+    });
   }
 
   async function save(e: FormEvent) {
@@ -72,6 +96,8 @@ export function SettingsView() {
     if (saving) return;
     setSaving(true);
     setStatusMsg(null);
+    const activeModel = model.trim() || models[0] || 'gpt-4o-mini';
+    const nextModels = models.includes(activeModel) ? models : [activeModel, ...models];
     try {
       const res = await fetch('/api/settings', {
         method: 'PUT',
@@ -82,13 +108,15 @@ export function SettingsView() {
           llm_provider: provider,
           llm_base_url: baseUrl.trim(),
           llm_api_key: llmKey.trim() || undefined,
-          llm_model: model.trim(),
+          llm_model: activeModel,
+          llm_models: nextModels,
           elite_alerts_enabled: eliteAlerts,
         }),
       });
       if (res.ok) {
         const updated: SettingsDto = await res.json();
         setDto(updated);
+        setModels(updated.llm_models);
         setTrKey('');
         setTrSecret('');
         setLlmKey('');
@@ -114,10 +142,24 @@ export function SettingsView() {
   }
 
   async function testLlm() {
+    if (testing) return;
+    setTesting(true);
     setTestResult(null);
-    const res = await fetch('/api/settings/test-llm', { method: 'POST' });
-    const data = await res.json().catch(() => ({ ok: false, message: 'Hata' }));
-    setTestResult({ ok: Boolean(data.ok), msg: data.message ?? 'Bilinmeyen sonuç' });
+    try {
+      const res = await fetch('/api/settings/test-llm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          llm_base_url: baseUrl.trim(),
+          llm_api_key: llmKey.trim() || undefined,
+          llm_model: model.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, message: 'Hata' }));
+      setTestResult({ ok: Boolean(data.ok), msg: data.message ?? 'Bilinmeyen sonuç' });
+    } finally {
+      setTesting(false);
+    }
   }
 
   async function requestNotif() {
@@ -278,13 +320,68 @@ export function SettingsView() {
             />
           </div>
           <div>
-            <label className="block text-[11px] text-[var(--muted)] mb-1">Model</label>
+            <label className="block text-[11px] text-[var(--muted)] mb-1">Aktif Model</label>
             <input
               value={model}
               onChange={(e) => setModel(e.target.value)}
               placeholder="gpt-4o-mini"
               className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
             />
+          </div>
+        </div>
+
+        {/* Kayıtlı Modeller Listesi + Yeni Model Ekleme */}
+        <div className="space-y-2">
+          <div className="text-[11px] text-[var(--muted)]">
+            Sağlayıcı Modelleri (tıklayarak aktif modeli seçin)
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {models.map((m) => (
+              <div
+                key={m}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs ${
+                  model === m
+                    ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
+                    : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--text)]'
+                }`}
+              >
+                <button type="button" onClick={() => setModel(m)} className="text-left">
+                  {m}
+                </button>
+                {models.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => removeModel(m)}
+                    className="opacity-70 hover:opacity-100"
+                    aria-label={`${m} sil`}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+          <div className="flex gap-2">
+            <input
+              value={newModel}
+              onChange={(e) => setNewModel(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  addModelToList();
+                }
+              }}
+              placeholder="Yeni model adı ekle (ör. deepseek-r1, claude-sonnet-4)"
+              className="flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
+            />
+            <button
+              type="button"
+              onClick={addModelToList}
+              className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)] flex items-center gap-1"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Ekle
+            </button>
           </div>
         </div>
 
@@ -303,9 +400,10 @@ export function SettingsView() {
           <button
             type="button"
             onClick={testLlm}
-            className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)]"
+            disabled={testing}
+            className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)] disabled:opacity-50"
           >
-            LLM Bağlantısını Test Et
+            {testing ? 'Test ediliyor...' : 'LLM Bağlantısını Test Et'}
           </button>
           {testResult && (
             <span

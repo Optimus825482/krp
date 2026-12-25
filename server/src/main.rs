@@ -401,6 +401,22 @@ async fn api_settings_put(
                 s.llm_model = m.trim().to_string();
             }
         }
+        if let Some(models) = req.llm_models {
+            let mut clean: Vec<String> = Vec::new();
+            for m in models {
+                let t = m.trim().to_string();
+                if !t.is_empty() && !clean.contains(&t) {
+                    clean.push(t);
+                }
+            }
+            if !clean.is_empty() {
+                s.llm_models = clean;
+            }
+        }
+        if !s.llm_model.trim().is_empty() && !s.llm_models.contains(&s.llm_model) {
+            let active = s.llm_model.clone();
+            s.llm_models.insert(0, active);
+        }
         if let Some(ea) = req.elite_alerts_enabled {
             s.elite_alerts_enabled = ea;
         }
@@ -416,8 +432,29 @@ async fn api_settings_put(
     Json(dto).into_response()
 }
 
-async fn api_settings_test_llm(State(st): State<ServerState>) -> impl IntoResponse {
-    let s = st.rt.settings.read().await.clone();
+#[derive(Deserialize)]
+struct TestLlmReq {
+    llm_base_url: Option<String>,
+    llm_api_key: Option<String>,
+    llm_model: Option<String>,
+}
+
+async fn api_settings_test_llm(
+    State(st): State<ServerState>,
+    body: Option<Json<TestLlmReq>>,
+) -> impl IntoResponse {
+    let mut s = st.rt.settings.read().await.clone();
+    if let Some(Json(req)) = body {
+        if let Some(u) = req.llm_base_url.filter(|v| !v.trim().is_empty()) {
+            s.llm_base_url = u.trim().to_string();
+        }
+        if let Some(k) = req.llm_api_key.filter(|v| !v.trim().is_empty()) {
+            s.llm_api_key = k.trim().to_string();
+        }
+        if let Some(m) = req.llm_model.filter(|v| !v.trim().is_empty()) {
+            s.llm_model = m.trim().to_string();
+        }
+    }
     match ai::test_llm_connection(&st.rt.client, &s).await {
         Ok(msg) => Json(serde_json::json!({ "ok": true, "message": msg })).into_response(),
         Err(e) => (
