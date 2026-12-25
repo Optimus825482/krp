@@ -1,9 +1,12 @@
+use crate::config::AppConfig;
 use crate::liquidation::{self, SharedLiqState, ShortLiqSummary};
 use crate::ml::{self, LiveFeatureInput};
 use crate::paper::{OpportunityRow, PaperPortfolio, PaperSummaryDto};
+use crate::settings::RuntimeSettings;
+use crate::vector_memory::{self, MemoryItem};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
@@ -24,6 +27,13 @@ pub struct WsBroadcastMsg {
     #[serde(rename = "type")]
     pub kind: String,
     pub snapshot: MarketSnapshotDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WsEliteAlertMsg {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub row: OpportunityRow,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,18 +73,27 @@ struct BookTicker {
 pub struct AppRuntime {
     pub latest: RwLock<MarketSnapshotDto>,
     pub paper: RwLock<PaperPortfolio>,
+    pub settings: RwLock<RuntimeSettings>,
+    pub mem_cache: RwLock<Vec<MemoryItem>>,
     pub tx: broadcast::Sender<String>,
     pub pool: Option<PgPool>,
     pub client: reqwest::Client,
     pub liq_state: SharedLiqState,
     mom_hist: RwLock<HashMap<String, VecDeque<(i64, f64)>>>,
     last_forecast_ts: RwLock<HashMap<String, i64>>,
+    prev_elites: RwLock<HashSet<String>>,
 }
 
 impl AppRuntime {
-    pub async fn new(pool: Option<PgPool>, liq_state: SharedLiqState) -> Arc<Self> {
+    pub async fn new(
+        pool: Option<PgPool>,
+        liq_state: SharedLiqState,
+        cfg: &AppConfig,
+    ) -> Arc<Self> {
         let paper = PaperPortfolio::load_from_db(pool.as_ref()).await;
         let paper_dto = paper.summary();
+        let settings = RuntimeSettings::load_from_db(pool.as_ref(), cfg).await;
+        let mem_cache = vector_memory::load_cache_from_db(pool.as_ref()).await;
         let (tx, _) = broadcast::channel(64);
         let init_snap = MarketSnapshotDto {
             scanned_at_wall: "--:--:--".to_string(),
@@ -93,12 +112,15 @@ impl AppRuntime {
         Arc::new(Self {
             latest: RwLock::new(init_snap),
             paper: RwLock::new(paper),
+            settings: RwLock::new(settings),
+            mem_cache: RwLock::new(mem_cache),
             tx,
             pool,
             client,
             liq_state,
             mom_hist: RwLock::new(HashMap::new()),
             last_forecast_ts: RwLock::new(HashMap::new()),
+            prev_elites: RwLock::new(HashSet::new()),
         })
     }
 }
@@ -167,7 +189,6 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         50.0
     };
 
-    // Momentum geçmişini güncelle
     {
         let mut mh = rt.mom_hist.write().await;
         for t in &try_tickers {
@@ -254,7 +275,13 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
             },
         );
 
-        let stop_risk_prob = (fc.dna.stop15_rate * 0.55 + if spread_pct.unwrap_or(0.15) > 0.35 { 0.14 } else { 0.03 }).clamp(0.02, 0.45);
+        let stop_risk_prob = (fc.dna.stop15_rate * 0.55
+            + if spread_pct.unwrap_or(0.15) > 0.35 {
+                0.14
+            } else {
+                0.03
+            })
+        .clamp(0.02, 0.45);
         let v6_allow = stop_risk_prob <= 0.30 && spread_pct.unwrap_or(0.15) <= 0.45;
         let final_score = (raw_score * 0.55 + fc.p_fast_riser * 100.0 * 0.45).clamp(1.0, 99.0);
 
@@ -306,7 +333,6 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
 
     rows.sort_by(|a, b| b.final_score.partial_cmp(&a.final_score).unwrap());
 
-    // Paper portföyünü çalıştır ve DB'ye kaydet
     let (paper_dto, closed_batch) = {
         let mut pf = rt.paper.write().await;
         let closed = pf.tick(&rows, now_sec, &wall);
@@ -321,7 +347,9 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         }
     }
 
-    // PostgreSQL'e ilk 25 taramayı + 15dk tahminleri kaydet ve olgunlaşanları ölç
+    let price_map: HashMap<String, f64> = rows.iter().map(|r| (r.symbol.clone(), r.last_price)).collect();
+    vector_memory::evaluate_due_predictions(rt.pool.as_ref(), &price_map).await;
+
     if let Some(pool) = &rt.pool {
         for r in rows.iter().take(25) {
             let _ = sqlx::query(
@@ -365,8 +393,6 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         }
         drop(f_guard);
 
-        // Süresi dolan 15dk tahminleri güncelle
-        let price_map: HashMap<String, f64> = rows.iter().map(|r| (r.symbol.clone(), r.last_price)).collect();
         if let Ok(pending) = sqlx::query_as::<_, (i64, String, f64, f64)>(
             "SELECT id, symbol, entry_price, pred_15m_pct FROM ml_forecasts_15m WHERE actual_price IS NULL AND target_at <= NOW() LIMIT 40",
         )
@@ -377,7 +403,8 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
                 if let Some(&ap) = price_map.get(&sym) {
                     if ep > 0.0 {
                         let actual_pct = (ap - ep) / ep * 100.0;
-                        let hit = (pred_pct >= 0.0 && actual_pct >= 0.0) || (pred_pct < 0.0 && actual_pct < 0.0);
+                        let hit = (pred_pct >= 0.0 && actual_pct >= 0.0)
+                            || (pred_pct < 0.0 && actual_pct < 0.0);
                         let _ = sqlx::query(
                             "UPDATE ml_forecasts_15m SET actual_price = $1, actual_pct = $2, hit = $3 WHERE id = $4",
                         )
@@ -391,6 +418,28 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
                 }
             }
         }
+    }
+
+    // Yeni ELİT fırsat bildirimi
+    let alerts_on = rt.settings.read().await.elite_alerts_enabled;
+    let cur_elites: HashSet<String> = rows
+        .iter()
+        .filter(|r| r.tier == "ELİT")
+        .map(|r| r.symbol.clone())
+        .collect();
+    {
+        let mut prev = rt.prev_elites.write().await;
+        if alerts_on && !prev.is_empty() {
+            for r in rows.iter().filter(|r| r.tier == "ELİT" && !prev.contains(&r.symbol)) {
+                if let Ok(alert_json) = serde_json::to_string(&WsEliteAlertMsg {
+                    kind: "elite_alert".to_string(),
+                    row: r.clone(),
+                }) {
+                    let _ = rt.tx.send(alert_json);
+                }
+            }
+        }
+        *prev = cur_elites;
     }
 
     let elite_count = rows.iter().filter(|r| r.tier == "ELİT").count();

@@ -7,22 +7,27 @@ mod liquidation;
 mod market;
 mod ml;
 mod paper;
+mod settings;
+mod ta;
+mod vector_memory;
 
 use auth::{require_auth, AuthState, AuthStatusResp, LoginReq, SESSION_COOKIE_NAME};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, Query, State,
+        ConnectInfo, Path, Query, State,
     },
     http::{header, StatusCode},
     middleware,
     response::IntoResponse,
-    routing::{get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
 use market::AppRuntime;
 use serde::{Deserialize, Serialize};
+use settings::SettingsUpdateReq;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::{
@@ -52,7 +57,7 @@ async fn main() {
     let cfg = config::AppConfig::from_env();
     let pool = db::connect_and_migrate(cfg.database_url.as_deref()).await;
     let liq_state = liquidation::spawn_liquidation_listener();
-    let rt = AppRuntime::new(pool, liq_state).await;
+    let rt = AppRuntime::new(pool, liq_state, &cfg).await;
     market::spawn_scanner_loop(rt.clone());
 
     let auth = AuthState::new(cfg.app_pin.clone(), cfg.session_secret.clone());
@@ -65,15 +70,26 @@ async fn main() {
     let protected_api = Router::new()
         .route("/api/opportunities", get(api_opportunities))
         .route("/api/klines", get(api_klines))
+        .route("/api/ta", get(api_ta))
         .route("/api/paper", get(api_paper))
         .route("/api/paper/toggle", post(api_paper_toggle))
         .route("/api/paper/reset", post(api_paper_reset))
         .route("/api/paper/close", post(api_paper_close))
         .route("/api/ml/status", get(api_ml_status))
         .route("/api/reports", get(api_reports))
+        .route("/api/settings", get(api_settings_get).put(api_settings_put))
+        .route("/api/settings/test-llm", post(api_settings_test_llm))
         .route("/api/tr/account", get(api_tr_account))
+        .route("/api/tr/buy", post(api_tr_buy))
+        .route("/api/tr/sell", post(api_tr_sell))
+        .route("/api/tr/cancel", post(api_tr_cancel))
+        .route("/api/tr/rotate", post(api_tr_rotate))
         .route("/api/ai/messages", get(api_ai_messages))
         .route("/api/ai/ask", post(api_ai_ask))
+        .route("/api/ai/reflect", post(api_ai_reflect))
+        .route("/api/memory", get(api_memory_list).post(api_memory_add))
+        .route("/api/memory/{id}", delete(api_memory_delete))
+        .route("/api/predictions", get(api_predictions_list))
         .route("/ws", get(ws_handler))
         .layer(middleware::from_fn_with_state(auth.clone(), require_auth));
 
@@ -182,9 +198,31 @@ async fn api_klines(
     let iv = q.interval.as_deref().unwrap_or("5m");
     let lim = q.limit.unwrap_or(150);
     match market::fetch_klines(&st.rt.client, &q.symbol, iv, lim).await {
-        Ok(candles) => Json(serde_json::json!({ "symbol": q.symbol, "interval": iv, "candles": candles })).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e }))).into_response(),
+        Ok(candles) => Json(
+            serde_json::json!({ "symbol": q.symbol, "interval": iv, "candles": candles }),
+        )
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
     }
+}
+
+async fn api_ta(State(st): State<ServerState>, Query(q): Query<KlineQuery>) -> impl IntoResponse {
+    let iv = q.interval.as_deref().unwrap_or("5m");
+    let candles = market::fetch_klines(&st.rt.client, &q.symbol, iv, 120)
+        .await
+        .unwrap_or_default();
+    let ta = ta::compute_ta(&candles);
+    let book = ta::fetch_orderbook_walls(&st.rt.client, &q.symbol).await;
+    Json(serde_json::json!({
+        "symbol": q.symbol,
+        "interval": iv,
+        "ta": ta,
+        "orderbook": book,
+    }))
 }
 
 async fn api_paper(State(st): State<ServerState>) -> Json<paper::PaperSummaryDto> {
@@ -320,15 +358,198 @@ async fn api_reports(State(st): State<ServerState>) -> Json<serde_json::Value> {
     }))
 }
 
+async fn api_settings_get(State(st): State<ServerState>) -> Json<settings::SettingsPublicDto> {
+    Json(st.rt.settings.read().await.to_public_dto())
+}
+
+async fn api_settings_put(
+    State(st): State<ServerState>,
+    Json(req): Json<SettingsUpdateReq>,
+) -> impl IntoResponse {
+    let dto = {
+        let mut s = st.rt.settings.write().await;
+        if req.clear_binance_tr.unwrap_or(false) {
+            s.binance_tr_api_key.clear();
+            s.binance_tr_api_secret.clear();
+        } else {
+            if let Some(k) = req.binance_tr_api_key {
+                if !k.trim().is_empty() {
+                    s.binance_tr_api_key = k.trim().to_string();
+                }
+            }
+            if let Some(sec) = req.binance_tr_api_secret {
+                if !sec.trim().is_empty() {
+                    s.binance_tr_api_secret = sec.trim().to_string();
+                }
+            }
+        }
+        if req.clear_llm_key.unwrap_or(false) {
+            s.llm_api_key.clear();
+        } else if let Some(k) = req.llm_api_key {
+            if !k.trim().is_empty() {
+                s.llm_api_key = k.trim().to_string();
+            }
+        }
+        if let Some(p) = req.llm_provider {
+            s.llm_provider = p.trim().to_string();
+        }
+        if let Some(u) = req.llm_base_url {
+            s.llm_base_url = u.trim().to_string();
+        }
+        if let Some(m) = req.llm_model {
+            if !m.trim().is_empty() {
+                s.llm_model = m.trim().to_string();
+            }
+        }
+        if let Some(ea) = req.elite_alerts_enabled {
+            s.elite_alerts_enabled = ea;
+        }
+        if let Err(e) = s.save_to_db(st.rt.pool.as_ref(), &st.cfg.session_secret).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response();
+        }
+        s.to_public_dto()
+    };
+    Json(dto).into_response()
+}
+
+async fn api_settings_test_llm(State(st): State<ServerState>) -> impl IntoResponse {
+    let s = st.rt.settings.read().await.clone();
+    match ai::test_llm_connection(&st.rt.client, &s).await {
+        Ok(msg) => Json(serde_json::json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "message": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn live_price_map(rt: &AppRuntime) -> HashMap<String, f64> {
+    rt.latest
+        .read()
+        .await
+        .rows
+        .iter()
+        .map(|r| (r.symbol.clone(), r.last_price))
+        .collect()
+}
+
 async fn api_tr_account(State(st): State<ServerState>) -> Json<binance_tr::TrAccountSummary> {
+    let s = st.rt.settings.read().await.clone();
+    let prices = live_price_map(&st.rt).await;
     Json(
         binance_tr::fetch_account_summary(
             &st.rt.client,
-            st.cfg.binance_tr_api_key.as_deref(),
-            st.cfg.binance_tr_api_secret.as_deref(),
+            &s.binance_tr_api_key,
+            &s.binance_tr_api_secret,
+            &prices,
         )
         .await,
     )
+}
+
+#[derive(Deserialize)]
+struct TrBuyReq {
+    symbol: String,
+    try_amount: f64,
+}
+
+async fn api_tr_buy(
+    State(st): State<ServerState>,
+    Json(req): Json<TrBuyReq>,
+) -> impl IntoResponse {
+    let s = st.rt.settings.read().await.clone();
+    match binance_tr::market_buy(
+        &st.rt.client,
+        &s.binance_tr_api_key,
+        &s.binance_tr_api_secret,
+        &req.symbol,
+        req.try_amount,
+    )
+    .await
+    {
+        Ok(v) => Json(serde_json::json!({ "ok": true, "data": v })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TrSellReq {
+    symbol: String,
+    quantity: f64,
+}
+
+async fn api_tr_sell(
+    State(st): State<ServerState>,
+    Json(req): Json<TrSellReq>,
+) -> impl IntoResponse {
+    let s = st.rt.settings.read().await.clone();
+    match binance_tr::market_sell(
+        &st.rt.client,
+        &s.binance_tr_api_key,
+        &s.binance_tr_api_secret,
+        &req.symbol,
+        req.quantity,
+    )
+    .await
+    {
+        Ok(v) => Json(serde_json::json!({ "ok": true, "data": v })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TrCancelReq {
+    symbol: String,
+    order_id: String,
+}
+
+async fn api_tr_cancel(
+    State(st): State<ServerState>,
+    Json(req): Json<TrCancelReq>,
+) -> impl IntoResponse {
+    let s = st.rt.settings.read().await.clone();
+    match binance_tr::cancel_order(
+        &st.rt.client,
+        &s.binance_tr_api_key,
+        &s.binance_tr_api_secret,
+        &req.symbol,
+        &req.order_id,
+    )
+    .await
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TrRotateReq {
+    symbol: String,
+}
+
+async fn api_tr_rotate(
+    State(st): State<ServerState>,
+    Json(req): Json<TrRotateReq>,
+) -> impl IntoResponse {
+    let s = st.rt.settings.read().await.clone();
+    let prices = live_price_map(&st.rt).await;
+    match binance_tr::quick_rotate_buy(
+        &st.rt.client,
+        &s.binance_tr_api_key,
+        &s.binance_tr_api_secret,
+        &req.symbol,
+        &prices,
+    )
+    .await
+    {
+        Ok(msg) => Json(serde_json::json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
+    }
 }
 
 async fn api_ai_messages(State(st): State<ServerState>) -> Json<Vec<ai::AiMessageItem>> {
@@ -346,12 +567,53 @@ async fn api_ai_ask(
     Json(req): Json<AiAskReq>,
 ) -> Json<serde_json::Value> {
     let snap = st.rt.latest.read().await.clone();
-    let top_lines: Vec<String> = snap
-        .rows
-        .iter()
-        .take(5)
-        .map(|r| {
-            format!(
+    let s = st.rt.settings.read().await.clone();
+    let sym_row = req
+        .symbol
+        .as_deref()
+        .and_then(|sym| snap.rows.iter().find(|r| r.symbol.eq_ignore_ascii_case(sym)));
+
+    let mut ctx_parts = vec![format!(
+        "Tarama {} | {} parite | ELİT:{} HIZLI:{} | Toplam ShortLiq:${:.0}",
+        snap.scanned_at_wall,
+        snap.total_symbols,
+        snap.elite_count,
+        snap.fast_count,
+        snap.total_short_liq_usdt
+    )];
+
+    if let Some(r) = sym_row {
+        ctx_parts.push(format!(
+            "Seçili {}: Fiyat:{:.4} 1dk:{:+.2}% 5dk:{:+.2}% Skor:{:.0} ({}) ML15:{:+.2}% (Up:%{:.0}/Dn:%{:.0}/Rev:%{:.0}) Liq:${:.0}",
+            r.symbol,
+            r.last_price,
+            r.chg_1m.unwrap_or(0.0),
+            r.chg_5m.unwrap_or(0.0),
+            r.final_score,
+            r.tier,
+            r.pred_15m_pct,
+            r.pred_15m_up * 100.0,
+            r.pred_15m_dn * 100.0,
+            r.pred_15m_rev * 100.0,
+            r.short_liq_usdt
+        ));
+        if let Ok(candles) = market::fetch_klines(&st.rt.client, &r.symbol, "5m", 60).await {
+            if let Some(ta_s) = ta::compute_ta(&candles) {
+                ctx_parts.push(format!(
+                    "TA(5m): RSI:{:.1} ADX:{:.1} Ribbon:{} BB:{:.2} distVWAP:{:+.2}% ATR:{:.2}%",
+                    ta_s.rsi14, ta_s.adx14, ta_s.ribbon, ta_s.bb_pos, ta_s.dist_vwap_pct, ta_s.atr14_pct
+                ));
+            }
+        }
+        if let Some(ob) = ta::fetch_orderbook_walls(&st.rt.client, &r.symbol).await {
+            ctx_parts.push(format!(
+                "Defter: Spread:{:.3}% Dengesizlik:{:+.1}% BidTop:{:.0}TL AskTop:{:.0}TL",
+                ob.spread_pct, ob.imbalance_pct, ob.bid_total_try, ob.ask_total_try
+            ));
+        }
+    } else {
+        for r in snap.rows.iter().take(5) {
+            ctx_parts.push(format!(
                 "{} ({}) Skor:{:.0} 5dk:{:+.2}% ML15:{:+.2}% Liq:${:.0}",
                 r.symbol,
                 r.tier,
@@ -359,35 +621,97 @@ async fn api_ai_ask(
                 r.chg_5m.unwrap_or(0.0),
                 r.pred_15m_pct,
                 r.short_liq_usdt
-            )
-        })
-        .collect();
-    let ctx = format!(
-        "Tarama {} | {} sembol | ELİT:{} HIZLI:{}\nTop 5:\n{}",
-        snap.scanned_at_wall,
-        snap.total_symbols,
-        snap.elite_count,
-        snap.fast_count,
-        top_lines.join("\n")
-    );
+            ));
+        }
+    }
+
+    let entry_px = sym_row.map(|r| r.last_price).unwrap_or(0.0);
+    let pred_pct = sym_row.map(|r| r.pred_15m_pct).unwrap_or(0.0);
     let reply = ai::ask_scanner_ai(
         &st.rt.client,
         st.rt.pool.as_ref(),
-        st.cfg.llm_api_url.as_deref(),
-        st.cfg.llm_api_key.as_deref(),
-        &st.cfg.llm_model,
+        &st.rt.mem_cache,
+        &s,
         req.symbol.as_deref(),
+        entry_px,
+        pred_pct,
         &req.question,
-        &ctx,
+        &ctx_parts.join("\n"),
     )
     .await;
     Json(serde_json::json!({ "reply": reply }))
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
+async fn api_ai_reflect(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    let s = st.rt.settings.read().await.clone();
+    let rule = ai::run_self_reflection(&st.rt.client, st.rt.pool.as_ref(), &st.rt.mem_cache, &s).await;
+    Json(serde_json::json!({ "rule": rule }))
+}
+
+#[derive(Deserialize)]
+struct MemoryQuery {
+    q: Option<String>,
+    symbol: Option<String>,
+}
+
+async fn api_memory_list(
     State(st): State<ServerState>,
-) -> impl IntoResponse {
+    Query(q): Query<MemoryQuery>,
+) -> Json<Vec<vector_memory::MemoryItem>> {
+    if let Some(query) = q.q.as_deref().filter(|s| !s.trim().is_empty()) {
+        Json(
+            vector_memory::recall_layered(
+                &st.rt.mem_cache,
+                query,
+                q.symbol.as_deref(),
+                30,
+            )
+            .await,
+        )
+    } else {
+        Json(st.rt.mem_cache.read().await.iter().take(60).cloned().collect())
+    }
+}
+
+#[derive(Deserialize)]
+struct MemoryAddReq {
+    layer: Option<String>,
+    kind: Option<String>,
+    symbol: Option<String>,
+    content: String,
+    importance: Option<f64>,
+}
+
+async fn api_memory_add(
+    State(st): State<ServerState>,
+    Json(req): Json<MemoryAddReq>,
+) -> Json<serde_json::Value> {
+    let item = vector_memory::remember(
+        st.rt.pool.as_ref(),
+        &st.rt.mem_cache,
+        req.layer.as_deref().unwrap_or("semantic"),
+        req.kind.as_deref().unwrap_or("lesson"),
+        req.symbol.as_deref(),
+        &req.content,
+        req.importance.unwrap_or(0.8),
+    )
+    .await;
+    Json(serde_json::json!({ "added": item.is_some(), "item": item }))
+}
+
+async fn api_memory_delete(
+    State(st): State<ServerState>,
+    Path(id): Path<i64>,
+) -> Json<serde_json::Value> {
+    vector_memory::delete_memory(st.rt.pool.as_ref(), &st.rt.mem_cache, id).await;
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn api_predictions_list(State(st): State<ServerState>) -> Json<Vec<vector_memory::PredictionItem>> {
+    Json(vector_memory::list_predictions(st.rt.pool.as_ref()).await)
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(st): State<ServerState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws(socket, st))
 }
 

@@ -5,12 +5,15 @@ import {
   Bot,
   Briefcase,
   CandlestickChart,
+  Flame,
   LogOut,
+  Settings,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { useAppStore } from './store';
-import type { MarketSnapshotDto, TabKey } from './types';
+import type { MarketSnapshotDto, OpportunityRow, TabKey } from './types';
 import { LoginGate } from './components/LoginGate';
 import { PwaInstallBanner } from './components/PwaInstallBanner';
 import { OpportunityView } from './components/OpportunityView';
@@ -18,6 +21,7 @@ import { ChartView } from './components/ChartView';
 import { PaperView } from './components/PaperView';
 import { ReportsMlView } from './components/ReportsMlView';
 import { TrAiView } from './components/TrAiView';
+import { SettingsView } from './components/SettingsView';
 
 const TABS: Array<{ key: TabKey; label: string; icon: typeof Activity }> = [
   { key: 'opp', label: 'Fırsatlar', icon: Activity },
@@ -25,6 +29,7 @@ const TABS: Array<{ key: TabKey; label: string; icon: typeof Activity }> = [
   { key: 'paper', label: 'Paper 10K', icon: Briefcase },
   { key: 'ml', label: 'ML / Rapor', icon: BarChart3 },
   { key: 'tr_ai', label: 'TR & AI', icon: Bot },
+  { key: 'settings', label: 'Ayarlar', icon: Settings },
 ];
 
 export function App() {
@@ -34,11 +39,14 @@ export function App() {
     offline,
     tab,
     snapshot,
+    eliteAlert,
     setAuthenticated,
     setWsConnected,
     setOffline,
     setTab,
+    openChart,
     setSnapshot,
+    setEliteAlert,
   } = useAppStore();
 
   useEffect(() => {
@@ -81,6 +89,15 @@ export function App() {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'snapshot' && msg.snapshot) {
             setSnapshot(msg.snapshot);
+          } else if (msg.type === 'elite_alert' && msg.row) {
+            const row = msg.row as OpportunityRow;
+            setEliteAlert(row);
+            if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+              new Notification(`ELİT FIRSAT: ${row.symbol}`, {
+                body: `Skor ${row.final_score.toFixed(0)} · ML15 ${row.pred_15m_pct >= 0 ? '+' : ''}${row.pred_15m_pct.toFixed(2)}% · Liq $${Math.round(row.short_liq_usdt)}`,
+                icon: '/icon-192.png',
+              });
+            }
           }
         } catch {
           // ignore malformed ws frame
@@ -100,11 +117,21 @@ export function App() {
       if (timer) window.clearTimeout(timer);
       ws?.close();
     };
-  }, [authenticated, setSnapshot, setWsConnected]);
+  }, [authenticated, setSnapshot, setWsConnected, setEliteAlert]);
 
   async function logout() {
     await fetch('/api/auth/logout', { method: 'POST' });
     setAuthenticated(false);
+  }
+
+  async function quickRotateFromAlert(symbol: string) {
+    setEliteAlert(null);
+    await fetch('/api/tr/rotate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol }),
+    });
+    setTab('tr_ai');
   }
 
   if (authenticated === null) {
@@ -188,6 +215,39 @@ export function App() {
         </div>
       )}
 
+      {eliteAlert && (
+        <div className="mx-3 mt-2 rounded-lg border border-[#F0B90B] bg-[#F0B90B]/15 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 text-[#EAECEF]">
+            <Flame className="w-4 h-4 text-[#F0B90B] shrink-0" />
+            <span>
+              <strong>ELİT FIRSAT: {eliteAlert.symbol}</strong> · Skor {eliteAlert.final_score.toFixed(0)} · ML15{' '}
+              {eliteAlert.pred_15m_pct >= 0 ? '+' : ''}
+              {eliteAlert.pred_15m_pct.toFixed(2)}% · Liq ${Math.round(eliteAlert.short_liq_usdt)}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => {
+                openChart(eliteAlert.symbol);
+                setEliteAlert(null);
+              }}
+              className="rounded bg-[#171C24] border border-[#232A35] px-2.5 py-1 text-xs text-[#EAECEF]"
+            >
+              Grafik
+            </button>
+            <button
+              onClick={() => quickRotateFromAlert(eliteAlert.symbol)}
+              className="rounded bg-[#0ECB81] px-2.5 py-1 text-xs font-semibold text-[#0B0E11]"
+            >
+              Hızlı Al
+            </button>
+            <button onClick={() => setEliteAlert(null)} className="p-1 text-[#848E9C]">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       <PwaInstallBanner />
 
       {/* Ana İçerik */}
@@ -197,11 +257,12 @@ export function App() {
         {tab === 'paper' && <PaperView />}
         {tab === 'ml' && <ReportsMlView />}
         {tab === 'tr_ai' && <TrAiView />}
+        {tab === 'settings' && <SettingsView />}
       </main>
 
       {/* Mobil Alt Navigasyon Barı */}
       <nav
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[#232A35] bg-[#12161C]/95 backdrop-blur grid grid-cols-5"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[#232A35] bg-[#12161C]/95 backdrop-blur grid grid-cols-6"
         style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
       >
         {TABS.map(({ key, label, icon: Icon }) => (

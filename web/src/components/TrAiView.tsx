@@ -1,11 +1,13 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Send, Wallet } from 'lucide-react';
+import { Brain, RefreshCw, Send, Trash2, Wallet, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
 
 interface TrAccountDto {
   configured: boolean;
   free_try: number;
-  balances: Array<{ asset: string; free: number; locked: number }>;
+  total_try_estimate: number;
+  balances: Array<{ asset: string; free: number; locked: number; try_value: number }>;
+  open_orders: Array<{ order_id: string; symbol: string; side: string; price: number; orig_qty: number }>;
   error: string | null;
 }
 
@@ -16,43 +18,155 @@ interface AiMsg {
   created_at: string;
 }
 
+interface MemoryItem {
+  id: number;
+  created_at: string;
+  layer: string;
+  kind: string;
+  symbol: string | null;
+  content: string;
+}
+
+interface PredictionItem {
+  id: number;
+  created_at: string;
+  symbol: string;
+  pred_pct: number;
+  direction: string;
+  actual_pct: number | null;
+  hit: boolean | null;
+}
+
 export function TrAiView() {
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
+  const setTab = useAppStore((s) => s.setTab);
   const [tr, setTr] = useState<TrAccountDto | null>(null);
+  const [buyTry, setBuyTry] = useState('250');
+  const [trMsg, setTrMsg] = useState<string | null>(null);
+
+  const [aiSubTab, setAiSubTab] = useState<'chat' | 'memory' | 'preds'>('chat');
   const [msgs, setMsgs] = useState<AiMsg[]>([]);
+  const [memories, setMemories] = useState<MemoryItem[]>([]);
+  const [preds, setPreds] = useState<PredictionItem[]>([]);
+  const [memQuery, setMemQuery] = useState('');
+  const [newLesson, setNewLesson] = useState('');
   const [question, setQuestion] = useState('');
   const [sending, setSending] = useState(false);
 
-  useEffect(() => {
-    fetch('/api/tr/account')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setTr(d));
-    fetch('/api/ai/messages')
-      .then((r) => (r.ok ? r.json() : []))
-      .then((d) => Array.isArray(d) && setMsgs(d));
-  }, []);
+  async function refreshTr() {
+    const res = await fetch('/api/tr/account');
+    if (res.ok) setTr(await res.json());
+  }
 
-  async function askAi(e: FormEvent) {
-    e.preventDefault();
-    if (!question.trim() || sending) return;
-    setSending(true);
-    const q = question.trim();
-    setQuestion('');
-    setMsgs((prev) => [
-      ...prev,
-      { role: 'user', symbol: selectedSymbol, content: q, created_at: 'şimdi' },
+  async function refreshAi() {
+    const [mRes, memRes, pRes] = await Promise.all([
+      fetch('/api/ai/messages'),
+      fetch(`/api/memory?q=${encodeURIComponent(memQuery)}&symbol=${encodeURIComponent(selectedSymbol)}`),
+      fetch('/api/predictions'),
     ]);
+    if (mRes.ok) setMsgs(await mRes.json());
+    if (memRes.ok) setMemories(await memRes.json());
+    if (pRes.ok) setPreds(await pRes.json());
+  }
+
+  useEffect(() => {
+    refreshTr();
+    refreshAi();
+  }, [selectedSymbol]);
+
+  async function marketBuy(e: FormEvent) {
+    e.preventDefault();
+    setTrMsg(null);
+    const res = await fetch('/api/tr/buy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: selectedSymbol, try_amount: Number(buyTry) || 0 }),
+    });
+    const d = await res.json();
+    setTrMsg(d.ok ? `${selectedSymbol} için ${buyTry} TL alım gönderildi.` : d.error);
+    refreshTr();
+  }
+
+  async function rotateBuy() {
+    setTrMsg('Rotasyon alımı yapılıyor...');
+    const res = await fetch('/api/tr/rotate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: selectedSymbol }),
+    });
+    const d = await res.json();
+    setTrMsg(d.ok ? d.message : d.error);
+    refreshTr();
+  }
+
+  async function marketSell(asset: string, qty: number) {
+    const res = await fetch('/api/tr/sell', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: asset, quantity: qty }),
+    });
+    const d = await res.json();
+    setTrMsg(d.ok ? `${asset} satışı gönderildi.` : d.error);
+    refreshTr();
+  }
+
+  async function cancelOrder(symbol: string, order_id: string) {
+    await fetch('/api/tr/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol, order_id }),
+    });
+    refreshTr();
+  }
+
+  async function sendQuestion(qText: string, sym?: string) {
+    if (!qText.trim() || sending) return;
+    setSending(true);
+    setMsgs((prev) => [...prev, { role: 'user', symbol: sym ?? null, content: qText, created_at: 'şimdi' }]);
     try {
       const res = await fetch('/api/ai/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ symbol: selectedSymbol, question: q }),
+        body: JSON.stringify({ symbol: sym ?? selectedSymbol, question: qText }),
       });
       const data = await res.json();
       setMsgs((prev) => [
         ...prev,
-        { role: 'assistant', symbol: selectedSymbol, content: data.reply ?? 'Yanıt yok', created_at: 'şimdi' },
+        { role: 'assistant', symbol: sym ?? null, content: data.reply ?? 'Yanıt yok', created_at: 'şimdi' },
       ]);
+      refreshAi();
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function addLesson(e: FormEvent) {
+    e.preventDefault();
+    if (!newLesson.trim()) return;
+    await fetch('/api/memory', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ layer: 'semantic', kind: 'lesson', symbol: selectedSymbol, content: newLesson.trim() }),
+    });
+    setNewLesson('');
+    refreshAi();
+  }
+
+  async function deleteMem(id: number) {
+    await fetch(`/api/memory/${id}`, { method: 'DELETE' });
+    refreshAi();
+  }
+
+  async function reflectNow() {
+    setSending(true);
+    try {
+      const res = await fetch('/api/ai/reflect', { method: 'POST' });
+      const d = await res.json();
+      setMsgs((prev) => [
+        ...prev,
+        { role: 'assistant', symbol: null, content: `🧠 Öz-Yansıtma Kuralı: ${d.rule}`, created_at: 'şimdi' },
+      ]);
+      refreshAi();
     } finally {
       setSending(false);
     }
@@ -60,84 +174,272 @@ export function TrAiView() {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-      {/* Binance TR Bakiye */}
-      <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-3">
-        <div className="flex items-center justify-between mb-2">
+      {/* BİNANCE TR CANLI HESAP & EMİR */}
+      <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-3 space-y-3">
+        <div className="flex items-center justify-between">
           <h2 className="text-xs font-bold text-[#EAECEF] flex items-center gap-1.5">
             <Wallet className="w-4 h-4 text-[#F0B90B]" />
-            BİNANCE TR HESAP
+            BİNANCE TR CANLI HESAP & İŞLEM
           </h2>
-          {tr?.configured && (
-            <span className="font-mono text-xs font-semibold text-[#0ECB81]">
-              Serbest TRY: {tr.free_try.toFixed(2)}
-            </span>
-          )}
+          <button onClick={refreshTr} className="text-[#848E9C] hover:text-[#EAECEF] p-1">
+            <RefreshCw className="w-3.5 h-3.5" />
+          </button>
         </div>
+
         {!tr?.configured ? (
-          <p className="text-xs text-[#848E9C]">
-            Canlı Binance TR bakiyesi için <code>.env</code> içine <code>BINANCE_TR_API_KEY</code> ve{' '}
-            <code>BINANCE_TR_API_SECRET</code> ekleyin.
-          </p>
+          <div className="rounded-md border border-[#232A35] bg-[#0B0E11] p-3 text-xs text-[#848E9C] flex items-center justify-between gap-2">
+            <span>API anahtarı tanımlı değil. Ayarlar sekmesinden ekleyebilirsiniz.</span>
+            <button
+              onClick={() => setTab('settings')}
+              className="rounded bg-[#F0B90B] px-2.5 py-1 text-xs font-semibold text-[#0B0E11]"
+            >
+              Ayarlar
+            </button>
+          </div>
         ) : tr.error ? (
           <p className="text-xs text-[#F6465D]">{tr.error}</p>
         ) : (
-          <div className="space-y-1.5 max-h-72 overflow-y-auto">
-            {tr.balances.map((b) => (
+          <>
+            <div className="flex items-center justify-between rounded-md bg-[#0B0E11] border border-[#232A35] px-3 py-2 text-xs">
+              <span className="text-[#848E9C]">
+                Serbest TRY: <strong className="text-[#0ECB81] font-mono">{tr.free_try.toFixed(2)}</strong>
+              </span>
+              <span className="text-[#848E9C]">
+                Toplam Tahmini: <strong className="text-[#EAECEF] font-mono">{tr.total_try_estimate.toFixed(2)} TL</strong>
+              </span>
+            </div>
+
+            <form onSubmit={marketBuy} className="flex flex-wrap items-center gap-2">
+              <input
+                type="number"
+                value={buyTry}
+                onChange={(e) => setBuyTry(e.target.value)}
+                className="w-24 rounded border border-[#232A35] bg-[#0B0E11] px-2.5 py-1.5 text-sm font-mono text-[#EAECEF]"
+              />
+              <button
+                type="submit"
+                className="touch-target rounded bg-[#0ECB81] px-3 py-1.5 text-xs font-semibold text-[#0B0E11]"
+              >
+                {selectedSymbol} Al (TL)
+              </button>
+              <button
+                type="button"
+                onClick={rotateBuy}
+                className="touch-target rounded bg-[#F0B90B] px-3 py-1.5 text-xs font-semibold text-[#0B0E11] flex items-center gap-1"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                Tümüyle Rotasyon Al
+              </button>
+            </form>
+
+            {trMsg && <p className="text-xs text-[#F0B90B]">{trMsg}</p>}
+
+            <div className="space-y-1.5 max-h-56 overflow-y-auto">
+              {tr.balances.map((b) => (
+                <div
+                  key={b.asset}
+                  className="flex items-center justify-between rounded border border-[#232A35] bg-[#0B0E11] px-2.5 py-1.5 text-xs"
+                >
+                  <div>
+                    <span className="font-semibold text-[#EAECEF]">{b.asset}</span>
+                    <span className="ml-2 font-mono text-[#848E9C]">{b.free.toFixed(4)}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[#EAECEF]">{b.try_value.toFixed(0)} TL</span>
+                    {b.asset !== 'TRY' && b.free > 0 && (
+                      <button
+                        onClick={() => marketSell(b.asset, b.free)}
+                        className="rounded bg-[#F6465D] px-2 py-0.5 text-[10px] font-semibold text-white"
+                      >
+                        SAT
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {tr.open_orders.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[11px] font-semibold text-[#848E9C]">Açık Emirler</div>
+                {tr.open_orders.map((o) => (
+                  <div
+                    key={o.order_id}
+                    className="flex items-center justify-between rounded border border-[#232A35] bg-[#0B0E11] px-2.5 py-1 text-[11px]"
+                  >
+                    <span>
+                      {o.symbol} {o.side} · {o.price} ({o.orig_qty})
+                    </span>
+                    <button
+                      onClick={() => cancelOrder(o.symbol, o.order_id)}
+                      className="text-[#F6465D] font-semibold"
+                    >
+                      İptal
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* SCANNER AI + KATMANLI VEKTÖREL HAFIZA */}
+      <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-3 flex flex-col h-[500px]">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <div className="flex items-center gap-1">
+            {(
+              [
+                ['chat', 'Sohbet'],
+                ['memory', `Vektörel Hafıza (${memories.length})`],
+                ['preds', `Tahminler (${preds.length})`],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                onClick={() => setAiSubTab(k)}
+                className={`rounded px-2.5 py-1 text-xs font-medium ${
+                  aiSubTab === k ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold' : 'bg-[#171C24] text-[#848E9C]'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <button
+            onClick={reflectNow}
+            disabled={sending}
+            className="rounded border border-[#232A35] bg-[#171C24] px-2 py-1 text-[11px] text-[#F0B90B] flex items-center gap-1"
+          >
+            <Brain className="w-3.5 h-3.5" />
+            Kendini Geliştir
+          </button>
+        </div>
+
+        {aiSubTab === 'chat' && (
+          <>
+            <div className="flex flex-wrap gap-1.5 mb-2">
+              <button
+                onClick={() => sendQuestion(`${selectedSymbol} için anlık kısa durum ve çıkış riski nedir?`, selectedSymbol)}
+                className="rounded border border-[#232A35] bg-[#171C24] px-2 py-1 text-[11px] text-[#EAECEF]"
+              >
+                ⚡ Anlık Analiz ({selectedSymbol})
+              </button>
+              <button
+                onClick={() => sendQuestion('Şu an en hızlı yükselme potansiyeli taşıyan top fırsatları kısaca özetle.')}
+                className="rounded border border-[#232A35] bg-[#171C24] px-2 py-1 text-[11px] text-[#EAECEF]"
+              >
+                🔎 Fırsat Tara
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+              {msgs.map((m, idx) => (
+                <div
+                  key={idx}
+                  className={`rounded-lg px-3 py-2 text-xs whitespace-pre-wrap ${
+                    m.role === 'user'
+                      ? 'bg-[#F0B90B]/15 text-[#EAECEF] ml-6'
+                      : 'bg-[#171C24] text-[#EAECEF] mr-6 border border-[#232A35]'
+                  }`}
+                >
+                  {m.content}
+                </div>
+              ))}
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const q = question;
+                setQuestion('');
+                sendQuestion(q, selectedSymbol);
+              }}
+              className="mt-2 flex items-center gap-2"
+            >
+              <input
+                value={question}
+                onChange={(e) => setQuestion(e.target.value)}
+                placeholder="Kısa analiz sor..."
+                className="flex-1 rounded-md border border-[#232A35] bg-[#0B0E11] px-3 py-2 text-sm text-[#EAECEF] outline-none focus:border-[#F0B90B]"
+              />
+              <button
+                type="submit"
+                disabled={sending}
+                className="touch-target rounded-md bg-[#F0B90B] px-3 py-2 text-xs font-semibold text-[#0B0E11] flex items-center gap-1"
+              >
+                <Send className="w-3.5 h-3.5" />
+                Sor
+              </button>
+            </form>
+          </>
+        )}
+
+        {aiSubTab === 'memory' && (
+          <div className="flex-1 flex flex-col gap-2 overflow-hidden">
+            <div className="flex gap-1.5">
+              <input
+                value={memQuery}
+                onChange={(e) => setMemQuery(e.target.value)}
+                placeholder="Vektör hafızada ara..."
+                className="flex-1 rounded border border-[#232A35] bg-[#0B0E11] px-2.5 py-1.5 text-sm text-[#EAECEF]"
+              />
+              <button onClick={refreshAi} className="rounded bg-[#171C24] border border-[#232A35] px-2.5 text-xs">
+                Ara
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto space-y-1.5">
+              {memories.map((m) => (
+                <div
+                  key={m.id}
+                  className="rounded border border-[#232A35] bg-[#0B0E11] p-2 text-xs flex items-start justify-between gap-2"
+                >
+                  <div>
+                    <div className="flex items-center gap-1.5 text-[10px]">
+                      <span className="rounded bg-[#F0B90B]/15 px-1.5 py-0.5 font-semibold text-[#F0B90B]">
+                        {m.layer}
+                      </span>
+                      <span className="text-[#848E9C]">{m.kind}</span>
+                      {m.symbol && <span className="text-[#0ECB81] font-semibold">{m.symbol}</span>}
+                    </div>
+                    <div className="mt-1 text-[#EAECEF]">{m.content}</div>
+                  </div>
+                  <button onClick={() => deleteMem(m.id)} className="text-[#848E9C] hover:text-[#F6465D] p-1">
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <form onSubmit={addLesson} className="flex gap-1.5">
+              <input
+                value={newLesson}
+                onChange={(e) => setNewLesson(e.target.value)}
+                placeholder={`${selectedSymbol} için kalıcı ders ekle...`}
+                className="flex-1 rounded border border-[#232A35] bg-[#0B0E11] px-2.5 py-1.5 text-sm text-[#EAECEF]"
+              />
+              <button type="submit" className="rounded bg-[#0ECB81] px-3 text-xs font-semibold text-[#0B0E11]">
+                Ekle
+              </button>
+            </form>
+          </div>
+        )}
+
+        {aiSubTab === 'preds' && (
+          <div className="flex-1 overflow-y-auto space-y-1.5">
+            {preds.map((p) => (
               <div
-                key={b.asset}
+                key={p.id}
                 className="flex items-center justify-between rounded border border-[#232A35] bg-[#0B0E11] px-2.5 py-1.5 text-xs"
               >
-                <span className="font-semibold text-[#EAECEF]">{b.asset}</span>
-                <span className="font-mono text-[#848E9C]">
-                  {b.free.toFixed(4)} {b.locked > 0 ? `(Kilitli: ${b.locked.toFixed(4)})` : ''}
+                <div>
+                  <span className="font-semibold text-[#EAECEF]">{p.symbol}</span>
+                  <span className="ml-2 text-[#848E9C]">{p.direction} ({p.pred_pct >= 0 ? '+' : ''}{p.pred_pct.toFixed(2)}%)</span>
+                </div>
+                <span className={p.hit == null ? 'text-[#848E9C]' : p.hit ? 'text-[#0ECB81] font-semibold' : 'text-[#F6465D] font-semibold'}>
+                  {p.hit == null ? 'Bekliyor' : p.hit ? 'İSABET' : 'KAÇTI'}
                 </span>
               </div>
             ))}
           </div>
         )}
-      </div>
-
-      {/* Scanner AI */}
-      <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-3 flex flex-col h-[420px]">
-        <div className="text-xs font-bold text-[#EAECEF] mb-2">
-          SCANNER AI — Kısa Piyasa Özeti ({selectedSymbol})
-        </div>
-        <div className="flex-1 overflow-y-auto space-y-2 pr-1">
-          {msgs.length === 0 && (
-            <p className="text-xs text-[#848E9C]">
-              Anlık top fırsatlar veya seçili sembol hakkında kısa ve net durum sorabilirsiniz.
-            </p>
-          )}
-          {msgs.map((m, idx) => (
-            <div
-              key={idx}
-              className={`rounded-lg px-3 py-2 text-xs whitespace-pre-wrap ${
-                m.role === 'user'
-                  ? 'bg-[#F0B90B]/15 text-[#EAECEF] ml-6'
-                  : 'bg-[#171C24] text-[#EAECEF] mr-6 border border-[#232A35]'
-              }`}
-            >
-              {m.content}
-            </div>
-          ))}
-        </div>
-        <form onSubmit={askAi} className="mt-2 flex items-center gap-2">
-          <input
-            value={question}
-            onChange={(e) => setQuestion(e.target.value)}
-            placeholder="Kısa analiz sor..."
-            enterKeyHint="send"
-            className="flex-1 rounded-md border border-[#232A35] bg-[#0B0E11] px-3 py-2 text-sm text-[#EAECEF] outline-none focus:border-[#F0B90B]"
-          />
-          <button
-            type="submit"
-            disabled={sending}
-            className="touch-target rounded-md bg-[#F0B90B] px-3 py-2 text-xs font-semibold text-[#0B0E11] flex items-center gap-1"
-          >
-            <Send className="w-3.5 h-3.5" />
-            Sor
-          </button>
-        </form>
       </div>
     </div>
   );

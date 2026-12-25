@@ -106,4 +106,4 @@ export interface KlineCandleDto {
   volume: number;
 }
 
-export type TabKey = 'opp' | 'chart' | 'paper' | 'ml' | 'tr_ai';
+export type TabKey = 'opp' | 'chart' | 'paper' | 'ml' | 'tr_ai' | 'settings';
