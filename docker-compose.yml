@@ -15,11 +15,15 @@ services:
       retries: 10
 
   app:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
+    expose:
+      - "8080"
     environment:
       PORT: 8080
       WEB_DIST_DIR: /app/web/dist
@@ -30,24 +34,13 @@ services:
       BINANCE_TR_API_SECRET: ${BINANCE_TR_API_SECRET:-}
       LLM_API_URL: ${LLM_API_URL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-}
-    ports:
-      - "8080:8080"
-
-  caddy:
-    image: caddy:2-alpine
-    restart: unless-stopped
-    depends_on:
-      - app
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
 volumes:
   pgdata:
-  caddy_data:
-  caddy_config:
