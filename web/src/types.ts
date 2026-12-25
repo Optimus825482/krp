@@ -1,0 +1,109 @@
+export interface OpportunityRow {
+  symbol: string;
+  base: string;
+  last_price: number;
+  chg_1m: number | null;
+  chg_5m: number | null;
+  ch24: number;
+  final_score: number;
+  tier: string;
+  short_liq_usdt: number;
+  short_liq_count: number;
+  spread_pct: number | null;
+  quote_vol_try: number;
+  atr14_pct: number;
+  stop_risk_prob: number;
+  v6_allow: boolean;
+  eta_label: string;
+  pred_15m_pct: number;
+  pred_15m_price: number;
+  pred_15m_up: number;
+  pred_15m_dn: number;
+  pred_15m_fast: number;
+  pred_15m_rev: number;
+  dna_hit1_rate: number;
+  dna_samples: number;
+}
+
+export interface OpenOppPosition {
+  id: number;
+  symbol: string;
+  entry_ts: number;
+  entry_wall: string;
+  entry_price: number;
+  live_price: number;
+  peak_price: number;
+  peak_ts: number;
+  qty: number;
+  invested_try: number;
+  entry_fee_try: number;
+  initial_equity_pct: number;
+  entry_score: number;
+  entry_tier: string;
+  short_liq_usdt: number;
+  hard_stop_pct: number;
+  partial_tp_done: boolean;
+  be_floor_price: number;
+  entry_reason: string;
+  size_reason: string;
+  last_exit_score: number;
+  last_exit_label: string;
+}
+
+export interface ClosedOppTrade {
+  id: number;
+  symbol: string;
+  entry_wall: string;
+  exit_wall: string;
+  exit_ts: number;
+  entry_price: number;
+  exit_price: number;
+  qty_try: number;
+  net_pnl_try: number;
+  net_pnl_pct: number;
+  hold_sec: number;
+  is_partial: boolean;
+  entry_reason: string;
+  size_reason: string;
+  exit_reason: string;
+  exit_score: number;
+}
+
+export interface PaperSummaryDto {
+  enabled: boolean;
+  initial_capital_try: number;
+  cash_try: number;
+  open_value_try: number;
+  total_equity_try: number;
+  total_pnl_try: number;
+  total_pnl_pct: number;
+  daily_pnl_pct: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  profit_factor: number;
+  open_positions: OpenOppPosition[];
+  closed_trades: ClosedOppTrade[];
+}
+
+export interface MarketSnapshotDto {
+  scanned_at_wall: string;
+  total_symbols: number;
+  elite_count: number;
+  fast_count: number;
+  total_short_liq_usdt: number;
+  total_short_liq_count: number;
+  rows: OpportunityRow[];
+  paper: PaperSummaryDto;
+}
+
+export interface KlineCandleDto {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export type TabKey = 'opp' | 'chart' | 'paper' | 'ml' | 'tr_ai';

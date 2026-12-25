@@ -1,0 +1,12 @@
+{
+  "trained_at": "2026-12-25 18:44:26",
+  "raw_rows": 414949,
+  "episodes": 107163,
+  "symbols": 268,
+  "oos_auc_fast_riser": 0.7725,
+  "oos_auc_exit_reversal": 0.8622,
+  "oos_auc_15m_up": 0.6473,
+  "oos_auc_15m_dn": 0.707,
+  "oos_rmse_15m_ret": 1.3312,
+  "oos_corr_15m_ret": 0.0846
+}

@@ -1,0 +1,245 @@
+import { useState } from 'react';
+import { Power, RotateCcw } from 'lucide-react';
+import { useAppStore } from '../store';
+
+export function PaperView() {
+  const snapshot = useAppStore((s) => s.snapshot);
+  const setSnapshot = useAppStore((s) => s.setSnapshot);
+  const openChart = useAppStore((s) => s.openChart);
+  const [busy, setBusy] = useState(false);
+
+  const paper = snapshot?.paper;
+  if (!paper) {
+    return (
+      <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-4 text-xs text-[#848E9C]">
+        Paper portföy verisi bekleniyor...
+      </div>
+    );
+  }
+
+  async function postAction(path: string, body?: unknown) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (res.ok && snapshot) {
+        const nextPaper = await res.json();
+        setSnapshot({ ...snapshot, paper: nextPaper });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="space-y-3">
+      {/* 4 KPI Kartı */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-3">
+          <div className="text-[10px] font-semibold text-[#848E9C]">TOPLAM PORTFÖY BAKİYESİ</div>
+          <div className="mt-1 font-mono text-lg font-bold text-[#EAECEF]">
+            {paper.total_equity_try.toFixed(2)} TL
+          </div>
+          <div className="mt-1 text-[11px] text-[#848E9C]">
+            Serbest: {paper.cash_try.toFixed(2)} TL · Açık: {paper.open_value_try.toFixed(2)} TL (
+            {paper.open_positions.length}/3)
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-3">
+          <div className="text-[10px] font-semibold text-[#848E9C]">NET KÂR / ZARAR</div>
+          <div
+            className={`mt-1 font-mono text-lg font-bold ${
+              paper.total_pnl_try >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+            }`}
+          >
+            {paper.total_pnl_try >= 0 ? '+' : ''}
+            {paper.total_pnl_try.toFixed(2)} TL ({paper.total_pnl_pct >= 0 ? '+' : ''}
+            {paper.total_pnl_pct.toFixed(2)}%)
+          </div>
+          <div className="mt-1 text-[11px] text-[#848E9C]">
+            Günlük: {paper.daily_pnl_pct >= 0 ? '+' : ''}
+            {paper.daily_pnl_pct.toFixed(2)}%
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-3">
+          <div className="text-[10px] font-semibold text-[#848E9C]">BAŞARI & PROFIT FACTOR</div>
+          <div className="mt-1 font-mono text-lg font-bold text-[#F0B90B]">
+            %{paper.win_rate_pct.toFixed(1)} · PF {paper.profit_factor.toFixed(2)}
+          </div>
+          <div className="mt-1 text-[11px] text-[#848E9C]">
+            Başarılı: {paper.wins} · Başarısız: {paper.losses}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[#232A35] bg-[#12161C] p-3 flex flex-col justify-between">
+          <div className="text-[10px] font-semibold text-[#848E9C]">OTONOM YÖNETİCİ</div>
+          <div className="mt-2 flex items-center gap-2">
+            <button
+              onClick={() => postAction('/api/paper/toggle')}
+              disabled={busy}
+              className={`touch-target flex-1 rounded-md px-3 py-1.5 text-xs font-semibold flex items-center justify-center gap-1.5 ${
+                paper.enabled
+                  ? 'bg-[#0ECB81] text-[#0B0E11]'
+                  : 'bg-[#171C24] text-[#EAECEF] border border-[#232A35]'
+              }`}
+            >
+              <Power className="w-3.5 h-3.5" />
+              {paper.enabled ? 'AÇIK' : 'DURAKLATILDI'}
+            </button>
+            <button
+              onClick={() => postAction('/api/paper/reset')}
+              disabled={busy}
+              className="touch-target rounded-md border border-[#232A35] bg-[#171C24] px-2.5 py-1.5 text-xs text-[#EAECEF] flex items-center gap-1"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              10K Sıfırla
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Açık Pozisyonlar (Binance TR Tablosu) */}
+      <div className="overflow-x-auto rounded-lg border border-[#232A35] bg-[#12161C]">
+        <div className="border-b border-[#232A35] bg-[#171C24] px-3 py-2 text-xs font-semibold text-[#EAECEF]">
+          AÇIK POZİSYONLAR ({paper.open_positions.length}/3)
+        </div>
+        {paper.open_positions.length === 0 ? (
+          <div className="p-4 text-xs text-[#848E9C]">
+            Açık pozisyon yok. Pozitif ML15 + katalizör şartlarını sağlayan fırsat görüldüğünde otonom alım yapılır.
+          </div>
+        ) : (
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-[#232A35] text-[#848E9C]">
+                <th className="py-2 px-3">VARLIK</th>
+                <th className="py-2 px-2 text-right">MİKTAR</th>
+                <th className="py-2 px-2 text-right">ORT. MALİYET</th>
+                <th className="py-2 px-2 text-right">ANLIK</th>
+                <th className="py-2 px-2 text-right">DEĞER (TRY)</th>
+                <th className="py-2 px-2 text-right">KÂR / ZARAR</th>
+                <th className="py-2 px-2">ÇIKIŞ SİNYALİ</th>
+                <th className="py-2 px-3 text-right">İŞLEM</th>
+              </tr>
+            </thead>
+            <tbody>
+              {paper.open_positions.map((pos) => {
+                const valNet = pos.qty * pos.live_price * 0.999;
+                const pnl = valNet - pos.invested_try;
+                const pnlPct = pos.invested_try > 0 ? (pnl / pos.invested_try) * 100 : 0;
+                return (
+                  <tr key={pos.id} className="hover-row border-b border-[#232A35]/60 last:border-0">
+                    <td
+                      onClick={() => openChart(pos.symbol)}
+                      className="py-2.5 px-3 font-semibold text-[#EAECEF] cursor-pointer"
+                    >
+                      {pos.symbol}
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono text-[#848E9C]">
+                      {pos.qty.toFixed(2)}
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono text-[#848E9C]">
+                      {pos.entry_price.toFixed(4)}
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono text-[#EAECEF]">
+                      {pos.live_price.toFixed(4)}
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono text-[#EAECEF]">
+                      {valNet.toFixed(2)}
+                    </td>
+                    <td
+                      className={`py-2.5 px-2 text-right font-mono font-semibold ${
+                        pnl >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                      }`}
+                    >
+                      {pnl >= 0 ? '+' : ''}
+                      {pnl.toFixed(2)} ({pnlPct >= 0 ? '+' : ''}
+                      {pnlPct.toFixed(2)}%)
+                    </td>
+                    <td className="py-2.5 px-2">
+                      <span
+                        className={`inline-block rounded px-2 py-0.5 text-[11px] font-medium ${
+                          pos.last_exit_score >= 64
+                            ? 'bg-[#F6465D]/15 text-[#F6465D]'
+                            : pos.last_exit_score >= 45
+                              ? 'bg-[#F0B90B]/15 text-[#F0B90B]'
+                              : 'bg-[#0ECB81]/15 text-[#0ECB81]'
+                        }`}
+                      >
+                        {pos.last_exit_label}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 text-right">
+                      <button
+                        onClick={() => postAction('/api/paper/close', { id: pos.id })}
+                        disabled={busy}
+                        className="rounded bg-[#F6465D] px-2.5 py-1 text-[11px] font-semibold text-white"
+                      >
+                        SAT
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {/* Kapanan İşlemler */}
+      <div className="overflow-x-auto rounded-lg border border-[#232A35] bg-[#12161C]">
+        <div className="border-b border-[#232A35] bg-[#171C24] px-3 py-2 text-xs font-semibold text-[#EAECEF]">
+          KAPANAN İŞLEMLER ({paper.closed_trades.length})
+        </div>
+        {paper.closed_trades.length === 0 ? (
+          <div className="p-4 text-xs text-[#848E9C]">Henüz kapanan işlem yok.</div>
+        ) : (
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-[#232A35] text-[#848E9C]">
+                <th className="py-2 px-3">Saat</th>
+                <th className="py-2 px-2">Sembol</th>
+                <th className="py-2 px-2 text-right">Tutar</th>
+                <th className="py-2 px-2 text-right">Net Kâr/Zarar</th>
+                <th className="py-2 px-3">Çıkış Nedeni</th>
+              </tr>
+            </thead>
+            <tbody>
+              {paper.closed_trades.slice(0, 40).map((t, i) => (
+                <tr key={`${t.id}-${t.exit_ts}-${i}`} className="border-b border-[#232A35]/60 last:border-0">
+                  <td className="py-2 px-3 font-mono text-[#848E9C]">
+                    {t.entry_wall}→{t.exit_wall}
+                  </td>
+                  <td
+                    onClick={() => openChart(t.symbol)}
+                    className="py-2 px-2 font-semibold text-[#EAECEF] cursor-pointer"
+                  >
+                    {t.symbol}
+                  </td>
+                  <td className="py-2 px-2 text-right font-mono text-[#848E9C]">
+                    {t.qty_try.toFixed(0)} TL
+                  </td>
+                  <td
+                    className={`py-2 px-2 text-right font-mono font-semibold ${
+                      t.net_pnl_try >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                    }`}
+                  >
+                    {t.net_pnl_try >= 0 ? '+' : ''}
+                    {t.net_pnl_try.toFixed(2)} TL ({t.net_pnl_pct >= 0 ? '+' : ''}
+                    {t.net_pnl_pct.toFixed(2)}%)
+                  </td>
+                  <td className="py-2 px-3 text-[#848E9C]">{t.exit_reason}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,415 @@
+mod ai;
+mod auth;
+mod binance_tr;
+mod config;
+mod db;
+mod liquidation;
+mod market;
+mod ml;
+mod paper;
+
+use auth::{require_auth, AuthState, AuthStatusResp, LoginReq, SESSION_COOKIE_NAME};
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        ConnectInfo, Query, State,
+    },
+    http::{header, StatusCode},
+    middleware,
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+use futures_util::{SinkExt, StreamExt};
+use market::AppRuntime;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tower_http::{
+    compression::CompressionLayer,
+    cors::CorsLayer,
+    services::{ServeDir, ServeFile},
+    trace::TraceLayer,
+};
+
+#[derive(Clone)]
+struct ServerState {
+    cfg: config::AppConfig,
+    auth: AuthState,
+    rt: Arc<AppRuntime>,
+}
+
+#[tokio::main]
+async fn main() {
+    let _ = dotenvy::dotenv();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "crypto_scanner_server=info,tower_http=warn".into()),
+        )
+        .init();
+
+    let cfg = config::AppConfig::from_env();
+    let pool = db::connect_and_migrate(cfg.database_url.as_deref()).await;
+    let liq_state = liquidation::spawn_liquidation_listener();
+    let rt = AppRuntime::new(pool, liq_state).await;
+    market::spawn_scanner_loop(rt.clone());
+
+    let auth = AuthState::new(cfg.app_pin.clone(), cfg.session_secret.clone());
+    let state = ServerState {
+        cfg: cfg.clone(),
+        auth: auth.clone(),
+        rt,
+    };
+
+    let protected_api = Router::new()
+        .route("/api/opportunities", get(api_opportunities))
+        .route("/api/klines", get(api_klines))
+        .route("/api/paper", get(api_paper))
+        .route("/api/paper/toggle", post(api_paper_toggle))
+        .route("/api/paper/reset", post(api_paper_reset))
+        .route("/api/paper/close", post(api_paper_close))
+        .route("/api/ml/status", get(api_ml_status))
+        .route("/api/reports", get(api_reports))
+        .route("/api/tr/account", get(api_tr_account))
+        .route("/api/ai/messages", get(api_ai_messages))
+        .route("/api/ai/ask", post(api_ai_ask))
+        .route("/ws", get(ws_handler))
+        .layer(middleware::from_fn_with_state(auth.clone(), require_auth));
+
+    let index_path = format!("{}/index.html", cfg.web_dist_dir);
+    let spa_service =
+        ServeDir::new(&cfg.web_dist_dir).not_found_service(ServeFile::new(index_path));
+
+    let app = Router::new()
+        .route("/api/health", get(api_health))
+        .route("/api/auth/status", get(api_auth_status))
+        .route("/api/auth/login", post(api_auth_login))
+        .route("/api/auth/logout", post(api_auth_logout))
+        .merge(protected_api)
+        .fallback_service(spa_service)
+        .layer(CompressionLayer::new())
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state);
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
+    tracing::info!("Crypto Scanner Pro Web sunucusu dinliyor: http://{addr}");
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("serve");
+}
+
+async fn api_health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": true, "service": "crypto-scanner-pro-web" }))
+}
+
+async fn api_auth_status(
+    State(st): State<ServerState>,
+    req: axum::extract::Request,
+) -> Json<AuthStatusResp> {
+    let now_sec = chrono::Utc::now().timestamp();
+    let authenticated = auth::extract_cookie(&req, SESSION_COOKIE_NAME)
+        .map(|t| st.auth.verify_token(&t, now_sec))
+        .unwrap_or(false);
+    Json(AuthStatusResp { authenticated })
+}
+
+async fn api_auth_login(
+    State(st): State<ServerState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<LoginReq>,
+) -> impl IntoResponse {
+    let ip = addr.ip().to_string();
+    if !st.auth.check_rate_limit(&ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "Çok fazla hatalı deneme, 5 dk bekleyin" })),
+        )
+            .into_response();
+    }
+    if body.pin.trim() != st.auth.app_pin {
+        st.auth.record_failure(&ip);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Geçersiz PIN" })),
+        )
+            .into_response();
+    }
+    st.auth.clear_failures(&ip);
+    let now_sec = chrono::Utc::now().timestamp();
+    let tok = st.auth.issue_token(now_sec);
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={tok}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
+        7 * 24 * 3600
+    );
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({ "authenticated": true })),
+    )
+        .into_response()
+}
+
+async fn api_auth_logout() -> impl IntoResponse {
+    let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({ "authenticated": false })),
+    )
+}
+
+async fn api_opportunities(State(st): State<ServerState>) -> Json<market::MarketSnapshotDto> {
+    Json(st.rt.latest.read().await.clone())
+}
+
+#[derive(Deserialize)]
+struct KlineQuery {
+    symbol: String,
+    interval: Option<String>,
+    limit: Option<u16>,
+}
+
+async fn api_klines(
+    State(st): State<ServerState>,
+    Query(q): Query<KlineQuery>,
+) -> impl IntoResponse {
+    let iv = q.interval.as_deref().unwrap_or("5m");
+    let lim = q.limit.unwrap_or(150);
+    match market::fetch_klines(&st.rt.client, &q.symbol, iv, lim).await {
+        Ok(candles) => Json(serde_json::json!({ "symbol": q.symbol, "interval": iv, "candles": candles })).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_paper(State(st): State<ServerState>) -> Json<paper::PaperSummaryDto> {
+    Json(st.rt.paper.read().await.summary())
+}
+
+async fn api_paper_toggle(State(st): State<ServerState>) -> Json<paper::PaperSummaryDto> {
+    let dto = {
+        let mut pf = st.rt.paper.write().await;
+        pf.enabled = !pf.enabled;
+        pf.persist_state(st.rt.pool.as_ref()).await;
+        pf.summary()
+    };
+    Json(dto)
+}
+
+async fn api_paper_reset(State(st): State<ServerState>) -> Json<paper::PaperSummaryDto> {
+    let dto = {
+        let mut pf = st.rt.paper.write().await;
+        pf.reset_10k();
+        pf.persist_state(st.rt.pool.as_ref()).await;
+        pf.summary()
+    };
+    Json(dto)
+}
+
+#[derive(Deserialize)]
+struct CloseReq {
+    id: i64,
+}
+
+async fn api_paper_close(
+    State(st): State<ServerState>,
+    Json(req): Json<CloseReq>,
+) -> Json<paper::PaperSummaryDto> {
+    let now_sec = chrono::Utc::now().timestamp();
+    let wall = chrono::Utc::now()
+        .with_timezone(&chrono::FixedOffset::east_opt(3 * 3600).unwrap())
+        .format("%H:%M:%S")
+        .to_string();
+    let dto = {
+        let mut pf = st.rt.paper.write().await;
+        if let Some(idx) = pf.open_positions.iter().position(|p| p.id == req.id) {
+            let sc = pf.open_positions[idx].last_exit_score;
+            if let Some(closed) = pf.close_position_idx(idx, now_sec, &wall, "Manuel Satış", sc, 0.12) {
+                paper::PaperPortfolio::persist_closed_trade(st.rt.pool.as_ref(), &closed).await;
+            }
+            pf.persist_state(st.rt.pool.as_ref()).await;
+        }
+        pf.summary()
+    };
+    Json(dto)
+}
+
+#[derive(Serialize)]
+struct ForecastRowDto {
+    symbol: String,
+    pred_15m_pct: f64,
+    actual_pct: Option<f64>,
+    hit: Option<bool>,
+    created_at: String,
+}
+
+async fn api_ml_status(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    let meta = &ml::bundle().meta;
+    let mut recent_forecasts = Vec::new();
+    let mut matured_total = 0i64;
+    let mut matured_hits = 0i64;
+
+    if let Some(pool) = &st.rt.pool {
+        if let Ok((tot, hits)) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN hit THEN 1 ELSE 0 END), 0) FROM ml_forecasts_15m WHERE hit IS NOT NULL AND created_at >= NOW() - INTERVAL '24 hours'",
+        )
+        .fetch_one(pool)
+        .await
+        {
+            matured_total = tot;
+            matured_hits = hits;
+        }
+
+        if let Ok(rows) = sqlx::query_as::<_, (String, f64, Option<f64>, Option<bool>, chrono::DateTime<chrono::Utc>)>(
+            "SELECT symbol, pred_15m_pct, actual_pct, hit, created_at FROM ml_forecasts_15m ORDER BY id DESC LIMIT 20",
+        )
+        .fetch_all(pool)
+        .await
+        {
+            recent_forecasts = rows
+                .into_iter()
+                .map(|(symbol, pred_15m_pct, actual_pct, hit, created_at)| ForecastRowDto {
+                    symbol,
+                    pred_15m_pct,
+                    actual_pct,
+                    hit,
+                    created_at: created_at.format("%H:%M:%S").to_string(),
+                })
+                .collect();
+        }
+    }
+
+    let hit_rate = if matured_total > 0 {
+        matured_hits as f64 / matured_total as f64 * 100.0
+    } else {
+        0.0
+    };
+
+    Json(serde_json::json!({
+        "meta": meta,
+        "matured_total": matured_total,
+        "matured_hits": matured_hits,
+        "hit_rate_pct": hit_rate,
+        "recent_forecasts": recent_forecasts,
+    }))
+}
+
+async fn api_reports(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    let paper = st.rt.paper.read().await.summary();
+    let snap = st.rt.latest.read().await.clone();
+    let mut scans_24h = 0i64;
+    if let Some(pool) = &st.rt.pool {
+        scans_24h = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM opportunity_scans WHERE scanned_at >= NOW() - INTERVAL '24 hours'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+    }
+    Json(serde_json::json!({
+        "scans_24h": scans_24h,
+        "live_symbols": snap.total_symbols,
+        "elite_now": snap.elite_count,
+        "fast_now": snap.fast_count,
+        "paper": paper,
+    }))
+}
+
+async fn api_tr_account(State(st): State<ServerState>) -> Json<binance_tr::TrAccountSummary> {
+    Json(
+        binance_tr::fetch_account_summary(
+            &st.rt.client,
+            st.cfg.binance_tr_api_key.as_deref(),
+            st.cfg.binance_tr_api_secret.as_deref(),
+        )
+        .await,
+    )
+}
+
+async fn api_ai_messages(State(st): State<ServerState>) -> Json<Vec<ai::AiMessageItem>> {
+    Json(ai::load_recent_messages(st.rt.pool.as_ref()).await)
+}
+
+#[derive(Deserialize)]
+struct AiAskReq {
+    symbol: Option<String>,
+    question: String,
+}
+
+async fn api_ai_ask(
+    State(st): State<ServerState>,
+    Json(req): Json<AiAskReq>,
+) -> Json<serde_json::Value> {
+    let snap = st.rt.latest.read().await.clone();
+    let top_lines: Vec<String> = snap
+        .rows
+        .iter()
+        .take(5)
+        .map(|r| {
+            format!(
+                "{} ({}) Skor:{:.0} 5dk:{:+.2}% ML15:{:+.2}% Liq:${:.0}",
+                r.symbol,
+                r.tier,
+                r.final_score,
+                r.chg_5m.unwrap_or(0.0),
+                r.pred_15m_pct,
+                r.short_liq_usdt
+            )
+        })
+        .collect();
+    let ctx = format!(
+        "Tarama {} | {} sembol | ELİT:{} HIZLI:{}\nTop 5:\n{}",
+        snap.scanned_at_wall,
+        snap.total_symbols,
+        snap.elite_count,
+        snap.fast_count,
+        top_lines.join("\n")
+    );
+    let reply = ai::ask_scanner_ai(
+        &st.rt.client,
+        st.rt.pool.as_ref(),
+        st.cfg.llm_api_url.as_deref(),
+        st.cfg.llm_api_key.as_deref(),
+        &st.cfg.llm_model,
+        req.symbol.as_deref(),
+        &req.question,
+        &ctx,
+    )
+    .await;
+    Json(serde_json::json!({ "reply": reply }))
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(st): State<ServerState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, st))
+}
+
+async fn handle_ws(socket: WebSocket, st: ServerState) {
+    let (mut sender, mut receiver) = socket.split();
+    let initial = st.rt.latest.read().await.clone();
+    if let Ok(msg) = serde_json::to_string(&market::WsBroadcastMsg {
+        kind: "snapshot".to_string(),
+        snapshot: initial,
+    }) {
+        let _ = sender.send(Message::Text(msg.into())).await;
+    }
+
+    let mut rx = st.rt.tx.subscribe();
+    let send_task = tokio::spawn(async move {
+        while let Ok(txt) = rx.recv().await {
+            if sender.send(Message::Text(txt.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(_)) = receiver.next().await {}
+    send_task.abort();
+}

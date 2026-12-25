@@ -1,0 +1,485 @@
+use crate::liquidation::{self, SharedLiqState, ShortLiqSummary};
+use crate::ml::{self, LiveFeatureInput};
+use crate::paper::{OpportunityRow, PaperPortfolio, PaperSummaryDto};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use tokio::sync::{broadcast, RwLock};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MarketSnapshotDto {
+    pub scanned_at_wall: String,
+    pub total_symbols: usize,
+    pub elite_count: usize,
+    pub fast_count: usize,
+    pub total_short_liq_usdt: f64,
+    pub total_short_liq_count: usize,
+    pub rows: Vec<OpportunityRow>,
+    pub paper: PaperSummaryDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WsBroadcastMsg {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub snapshot: MarketSnapshotDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KlineCandleDto {
+    pub time: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+}
+
+#[derive(Deserialize)]
+struct Ticker24h {
+    symbol: String,
+    #[serde(rename = "lastPrice")]
+    last_price: String,
+    #[serde(rename = "priceChangePercent")]
+    price_change_percent: String,
+    #[serde(rename = "highPrice")]
+    high_price: String,
+    #[serde(rename = "lowPrice")]
+    low_price: String,
+    #[serde(rename = "quoteVolume")]
+    quote_volume: String,
+}
+
+#[derive(Deserialize)]
+struct BookTicker {
+    symbol: String,
+    #[serde(rename = "bidPrice")]
+    bid_price: String,
+    #[serde(rename = "askPrice")]
+    ask_price: String,
+}
+
+pub struct AppRuntime {
+    pub latest: RwLock<MarketSnapshotDto>,
+    pub paper: RwLock<PaperPortfolio>,
+    pub tx: broadcast::Sender<String>,
+    pub pool: Option<PgPool>,
+    pub client: reqwest::Client,
+    pub liq_state: SharedLiqState,
+    mom_hist: RwLock<HashMap<String, VecDeque<(i64, f64)>>>,
+    last_forecast_ts: RwLock<HashMap<String, i64>>,
+}
+
+impl AppRuntime {
+    pub async fn new(pool: Option<PgPool>, liq_state: SharedLiqState) -> Arc<Self> {
+        let paper = PaperPortfolio::load_from_db(pool.as_ref()).await;
+        let paper_dto = paper.summary();
+        let (tx, _) = broadcast::channel(64);
+        let init_snap = MarketSnapshotDto {
+            scanned_at_wall: "--:--:--".to_string(),
+            total_symbols: 0,
+            elite_count: 0,
+            fast_count: 0,
+            total_short_liq_usdt: 0.0,
+            total_short_liq_count: 0,
+            rows: Vec::new(),
+            paper: paper_dto,
+        };
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .build()
+            .expect("reqwest client");
+        Arc::new(Self {
+            latest: RwLock::new(init_snap),
+            paper: RwLock::new(paper),
+            tx,
+            pool,
+            client,
+            liq_state,
+            mom_hist: RwLock::new(HashMap::new()),
+            last_forecast_ts: RwLock::new(HashMap::new()),
+        })
+    }
+}
+
+pub fn spawn_scanner_loop(rt: Arc<AppRuntime>) {
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = scan_once(&rt).await {
+                tracing::warn!("Piyasa tarama turu hatası: {e}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        }
+    });
+}
+
+async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
+    let tickers: Vec<Ticker24h> = rt
+        .client
+        .get("https://api.binance.com/api/v3/ticker/24hr")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let books: Vec<BookTicker> = rt
+        .client
+        .get("https://api.binance.com/api/v3/ticker/bookTicker")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let book_map: HashMap<String, (f64, f64)> = books
+        .into_iter()
+        .filter(|b| b.symbol.ends_with("TRY"))
+        .filter_map(|b| {
+            let bid: f64 = b.bid_price.parse().ok()?;
+            let ask: f64 = b.ask_price.parse().ok()?;
+            Some((b.symbol, (bid, ask)))
+        })
+        .collect();
+
+    let now_sec = chrono::Utc::now().timestamp();
+    let wall = chrono::Utc::now()
+        .with_timezone(&chrono::FixedOffset::east_opt(3 * 3600).unwrap())
+        .format("%H:%M:%S")
+        .to_string();
+
+    let try_tickers: Vec<&Ticker24h> = tickers
+        .iter()
+        .filter(|t| t.symbol.ends_with("TRY"))
+        .filter(|t| t.quote_volume.parse::<f64>().unwrap_or(0.0) >= 1_000_000.0)
+        .collect();
+
+    let up_count = try_tickers
+        .iter()
+        .filter(|t| t.price_change_percent.parse::<f64>().unwrap_or(0.0) > 0.0)
+        .count();
+    let breadth = if !try_tickers.is_empty() {
+        up_count as f64 / try_tickers.len() as f64 * 100.0
+    } else {
+        50.0
+    };
+
+    // Momentum geçmişini güncelle
+    {
+        let mut mh = rt.mom_hist.write().await;
+        for t in &try_tickers {
+            let px: f64 = t.last_price.parse().unwrap_or(0.0);
+            if px > 0.0 && px.is_finite() {
+                let dq = mh.entry(t.symbol.clone()).or_default();
+                dq.push_back((now_sec, px));
+                while matches!(dq.front(), Some((ts, _)) if now_sec - *ts > 420) {
+                    dq.pop_front();
+                }
+            }
+        }
+    }
+
+    let liq_summary: ShortLiqSummary = liquidation::snapshot_5m(&rt.liq_state);
+    let mh_guard = rt.mom_hist.read().await;
+    let ml_bundle = ml::bundle();
+    let mut rows = Vec::with_capacity(try_tickers.len());
+
+    for t in try_tickers {
+        let last_price: f64 = t.last_price.parse().unwrap_or(0.0);
+        if last_price <= 0.0 {
+            continue;
+        }
+        let ch24: f64 = t.price_change_percent.parse().unwrap_or(0.0);
+        let high: f64 = t.high_price.parse().unwrap_or(last_price);
+        let low: f64 = t.low_price.parse().unwrap_or(last_price);
+        let qvol: f64 = t.quote_volume.parse().unwrap_or(0.0);
+
+        let (chg_1m, chg_5m) = mh_guard
+            .get(&t.symbol)
+            .map(|dq| compute_1m_5m(dq))
+            .unwrap_or((None, None));
+
+        let spread_pct = book_map.get(&t.symbol).and_then(|&(bid, ask)| {
+            if bid > 0.0 && ask > bid {
+                Some((ask - bid) / bid * 100.0)
+            } else {
+                None
+            }
+        });
+
+        let base = t.symbol.strip_suffix("TRY").unwrap_or(&t.symbol).to_string();
+        let (short_liq_usdt, short_liq_count) = liq_summary
+            .per_symbol_5m
+            .get(&base)
+            .copied()
+            .unwrap_or((0.0, 0));
+
+        let adr14_pct = if low > 0.0 {
+            ((high - low) / low * 100.0).clamp(0.5, 35.0)
+        } else {
+            3.0
+        };
+        let atr14_pct = (adr14_pct * 0.24).clamp(0.4, 4.0);
+        let vel_5m = chg_5m.unwrap_or(0.0);
+        let vel_1m = chg_1m.unwrap_or(0.0);
+        let rsi_est = (50.0 + vel_5m * 6.5 + ch24 * 0.4).clamp(20.0, 88.0);
+        let raw_score = (35.0
+            + vel_5m * 8.0
+            + vel_1m * 10.0
+            + (short_liq_usdt / 500.0).min(18.0)
+            + (qvol / 25_000_000.0).min(8.0))
+        .clamp(5.0, 95.0);
+
+        let fc = ml_bundle.predict_15m(
+            &t.symbol,
+            last_price,
+            &LiveFeatureInput {
+                score: raw_score,
+                ch24,
+                rsi14: rsi_est,
+                adx14: 26.0 + vel_5m.abs() * 3.0,
+                chop14: 48.0,
+                quote_vol_24h_try: qvol,
+                atr14_pct,
+                adr14_pct,
+                dist_ema: vel_5m * 0.65,
+                market_breadth_up_pct: breadth,
+                taker_buy_pct_last: (0.50 + vel_1m * 0.04).clamp(0.30, 0.78),
+                cvd_20_pct: (vel_5m * 4.0).clamp(-35.0, 35.0),
+                vol_zscore_20: (vel_5m.abs() * 0.8 + if short_liq_usdt > 0.0 { 1.0 } else { 0.0 })
+                    .clamp(-1.0, 4.5),
+            },
+        );
+
+        let stop_risk_prob = (fc.dna.stop15_rate * 0.55 + if spread_pct.unwrap_or(0.15) > 0.35 { 0.14 } else { 0.03 }).clamp(0.02, 0.45);
+        let v6_allow = stop_risk_prob <= 0.30 && spread_pct.unwrap_or(0.15) <= 0.45;
+        let final_score = (raw_score * 0.55 + fc.p_fast_riser * 100.0 * 0.45).clamp(1.0, 99.0);
+
+        let tier = if v6_allow && final_score >= 56.0 && fc.p_fast_riser >= 0.45 {
+            "ELİT".to_string()
+        } else if v6_allow && (final_score >= 42.0 || short_liq_usdt >= 2_500.0) {
+            "HIZLI".to_string()
+        } else {
+            "İZLE".to_string()
+        };
+
+        let eta_label = if vel_5m >= 0.8 || short_liq_usdt >= 2_500.0 {
+            "5-15 dk"
+        } else if final_score >= 45.0 {
+            "15-30 dk"
+        } else {
+            "30-60 dk"
+        }
+        .to_string();
+
+        rows.push(OpportunityRow {
+            symbol: t.symbol.clone(),
+            base,
+            last_price,
+            chg_1m,
+            chg_5m,
+            ch24,
+            final_score,
+            tier,
+            short_liq_usdt,
+            short_liq_count,
+            spread_pct,
+            quote_vol_try: qvol,
+            atr14_pct,
+            stop_risk_prob,
+            v6_allow,
+            eta_label,
+            pred_15m_pct: fc.pred_ret_pct,
+            pred_15m_price: fc.target_price,
+            pred_15m_up: fc.p_up,
+            pred_15m_dn: fc.p_dn,
+            pred_15m_fast: fc.p_fast_riser,
+            pred_15m_rev: fc.p_exit_rev,
+            dna_hit1_rate: fc.dna.hit1_rate,
+            dna_samples: fc.dna.sample_count,
+        });
+    }
+    drop(mh_guard);
+
+    rows.sort_by(|a, b| b.final_score.partial_cmp(&a.final_score).unwrap());
+
+    // Paper portföyünü çalıştır ve DB'ye kaydet
+    let (paper_dto, closed_batch) = {
+        let mut pf = rt.paper.write().await;
+        let closed = pf.tick(&rows, now_sec, &wall);
+        let dto = pf.summary();
+        (dto, closed)
+    };
+    if !closed_batch.is_empty() || !paper_dto.open_positions.is_empty() {
+        let pf = rt.paper.read().await;
+        pf.persist_state(rt.pool.as_ref()).await;
+        for c in &closed_batch {
+            PaperPortfolio::persist_closed_trade(rt.pool.as_ref(), c).await;
+        }
+    }
+
+    // PostgreSQL'e ilk 25 taramayı + 15dk tahminleri kaydet ve olgunlaşanları ölç
+    if let Some(pool) = &rt.pool {
+        for r in rows.iter().take(25) {
+            let _ = sqlx::query(
+                "INSERT INTO opportunity_scans (symbol, last_price, chg_1m, chg_5m, final_score, tier, short_liq_usdt, spread_pct, pred_15m_pct, pred_15m_up, pred_15m_dn, pred_15m_fast, pred_15m_rev)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            )
+            .bind(&r.symbol)
+            .bind(r.last_price)
+            .bind(r.chg_1m)
+            .bind(r.chg_5m)
+            .bind(r.final_score)
+            .bind(&r.tier)
+            .bind(r.short_liq_usdt)
+            .bind(r.spread_pct)
+            .bind(r.pred_15m_pct)
+            .bind(r.pred_15m_up)
+            .bind(r.pred_15m_dn)
+            .bind(r.pred_15m_fast)
+            .bind(r.pred_15m_rev)
+            .execute(pool)
+            .await;
+        }
+
+        let mut f_guard = rt.last_forecast_ts.write().await;
+        for r in rows.iter().take(12) {
+            let prev = f_guard.get(&r.symbol).copied().unwrap_or(0);
+            if now_sec - prev >= 180 {
+                f_guard.insert(r.symbol.clone(), now_sec);
+                let _ = sqlx::query(
+                    "INSERT INTO ml_forecasts_15m (symbol, entry_price, pred_15m_pct, pred_up, pred_dn, target_at)
+                     VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '15 minutes')",
+                )
+                .bind(&r.symbol)
+                .bind(r.last_price)
+                .bind(r.pred_15m_pct)
+                .bind(r.pred_15m_up)
+                .bind(r.pred_15m_dn)
+                .execute(pool)
+                .await;
+            }
+        }
+        drop(f_guard);
+
+        // Süresi dolan 15dk tahminleri güncelle
+        let price_map: HashMap<String, f64> = rows.iter().map(|r| (r.symbol.clone(), r.last_price)).collect();
+        if let Ok(pending) = sqlx::query_as::<_, (i64, String, f64, f64)>(
+            "SELECT id, symbol, entry_price, pred_15m_pct FROM ml_forecasts_15m WHERE actual_price IS NULL AND target_at <= NOW() LIMIT 40",
+        )
+        .fetch_all(pool)
+        .await
+        {
+            for (id, sym, ep, pred_pct) in pending {
+                if let Some(&ap) = price_map.get(&sym) {
+                    if ep > 0.0 {
+                        let actual_pct = (ap - ep) / ep * 100.0;
+                        let hit = (pred_pct >= 0.0 && actual_pct >= 0.0) || (pred_pct < 0.0 && actual_pct < 0.0);
+                        let _ = sqlx::query(
+                            "UPDATE ml_forecasts_15m SET actual_price = $1, actual_pct = $2, hit = $3 WHERE id = $4",
+                        )
+                        .bind(ap)
+                        .bind(actual_pct)
+                        .bind(hit)
+                        .bind(id)
+                        .execute(pool)
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
+    let elite_count = rows.iter().filter(|r| r.tier == "ELİT").count();
+    let fast_count = rows.iter().filter(|r| r.tier == "HIZLI").count();
+    let snap = MarketSnapshotDto {
+        scanned_at_wall: wall,
+        total_symbols: rows.len(),
+        elite_count,
+        fast_count,
+        total_short_liq_usdt: liq_summary.total_5m_usdt,
+        total_short_liq_count: liq_summary.total_5m_count,
+        rows,
+        paper: paper_dto,
+    };
+
+    if let Ok(json) = serde_json::to_string(&WsBroadcastMsg {
+        kind: "snapshot".to_string(),
+        snapshot: snap.clone(),
+    }) {
+        let _ = rt.tx.send(json);
+    }
+
+    *rt.latest.write().await = snap;
+    Ok(())
+}
+
+fn compute_1m_5m(dq: &VecDeque<(i64, f64)>) -> (Option<f64>, Option<f64>) {
+    let Some(&(last_ts, last_px)) = dq.back() else {
+        return (None, None);
+    };
+    if last_px <= 0.0 {
+        return (None, None);
+    }
+    let at = |target: i64| -> Option<f64> {
+        let mut best: Option<(i64, f64)> = None;
+        for &(ts, px) in dq {
+            let diff = (ts - target).abs();
+            if diff <= 35 {
+                match best {
+                    Some((bd, _)) if diff >= bd => {}
+                    _ => best = Some((diff, px)),
+                }
+            }
+        }
+        best.map(|(_, ref_px)| ((last_px - ref_px) / ref_px) * 100.0)
+    };
+    (at(last_ts - 60), at(last_ts - 300))
+}
+
+pub async fn fetch_klines(
+    client: &reqwest::Client,
+    symbol: &str,
+    interval: &str,
+    limit: u16,
+) -> Result<Vec<KlineCandleDto>, String> {
+    let url = format!(
+        "https://api.binance.com/api/v3/klines?symbol={}&interval={}&limit={}",
+        symbol.to_uppercase(),
+        interval,
+        limit.clamp(20, 300)
+    );
+    let raw: Vec<Vec<serde_json::Value>> = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut out = Vec::with_capacity(raw.len());
+    for row in raw {
+        if row.len() < 6 {
+            continue;
+        }
+        let open_ms = row[0].as_i64().unwrap_or(0);
+        let parse_f = |v: &serde_json::Value| -> f64 {
+            v.as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0)
+        };
+        out.push(KlineCandleDto {
+            time: open_ms / 1000,
+            open: parse_f(&row[1]),
+            high: parse_f(&row[2]),
+            low: parse_f(&row[3]),
+            close: parse_f(&row[4]),
+            volume: parse_f(&row[5]),
+        });
+    }
+    Ok(out)
+}

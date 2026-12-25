@@ -1,0 +1,5 @@
+# VPS alan adınızı aşağıya yazın (ör. scanner.alanadiniz.com)
+# Caddy otomatik olarak Let's Encrypt HTTPS sertifikası alır ve /ws + /api trafiğini yönlendirir.
+:80 {
+    reverse_proxy app:8080
+}
