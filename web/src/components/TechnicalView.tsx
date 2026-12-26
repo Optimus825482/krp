@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Bot, CandlestickChart, RefreshCw, Search } from 'lucide-react';
 import { useAppStore } from '../store';
+import type { OrderbookSummaryDto } from '../types';
 
 const INTERVALS = ['1m', '5m', '15m', '1h', '4h'] as const;
 
@@ -19,21 +20,6 @@ interface TaSummaryDto {
   dist_vwap_pct: number;
   dist_high20_pct: number;
   vol_zscore_20: number;
-}
-
-interface OrderbookWall {
-  price: number;
-  qty: number;
-  notional_try: number;
-}
-
-interface OrderbookSummaryDto {
-  spread_pct: number;
-  bid_total_try: number;
-  ask_total_try: number;
-  imbalance_pct: number;
-  top_bids: OrderbookWall[];
-  top_asks: OrderbookWall[];
 }
 
 interface TaResponseDto {
@@ -294,7 +280,7 @@ export function TechnicalView() {
         <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-bold text-[var(--text)]">EMİR DEFTERİ DERİNLİĞİ</span>
-            <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums text-[11px]">
               <span>Spread: <b className="text-[var(--gold)]">%{ob.spread_pct.toFixed(3)}</b></span>
               <span>Alış: <b className="text-[var(--green)]">{Math.round(ob.bid_total_try).toLocaleString('tr-TR')} TL</b></span>
               <span>Satış: <b className="text-[var(--red)]">{Math.round(ob.ask_total_try).toLocaleString('tr-TR')} TL</b></span>
@@ -305,6 +291,40 @@ export function TechnicalView() {
                   {ob.imbalance_pct.toFixed(1)}%
                 </b>
               </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div className="min-w-0 rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-2">
+              <div className="text-[10px] font-semibold text-[var(--muted)]">Micro-Price Sapması</div>
+              <div
+                className={`mt-0.5 font-mono tabular-nums text-sm font-bold ${
+                  (ob.microprice_dev_bps ?? 0) > 0.05
+                    ? 'text-[var(--green)]'
+                    : (ob.microprice_dev_bps ?? 0) < -0.05
+                      ? 'text-[var(--red)]'
+                      : 'text-[var(--text)]'
+                }`}
+              >
+                {(ob.microprice_dev_bps ?? 0) >= 0 ? '+' : ''}
+                {(ob.microprice_dev_bps ?? 0).toFixed(2)} bps
+              </div>
+              <div className="text-[10px] text-[var(--muted)] truncate">Stoikov orta fiyat farkı</div>
+            </div>
+            <div className="min-w-0 rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-2">
+              <div className="text-[10px] font-semibold text-[var(--muted)]">Book Slope</div>
+              <div
+                className={`mt-0.5 font-mono tabular-nums text-sm font-bold ${
+                  (ob.book_slope_ratio ?? 1) >= 1.15
+                    ? 'text-[var(--green)]'
+                    : (ob.book_slope_ratio ?? 1) <= 0.85
+                      ? 'text-[var(--red)]'
+                      : 'text-[var(--text)]'
+                }`}
+              >
+                {(ob.book_slope_ratio ?? 1).toFixed(2)}x
+              </div>
+              <div className="text-[10px] text-[var(--muted)] truncate">İlk 5 kademe alış / satış eğimi</div>
             </div>
           </div>
 

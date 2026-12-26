@@ -9,6 +9,271 @@ pub const SYMBOL_COOLDOWN_SEC: i64 = 900;
 const DAILY_DRAWDOWN_LIMIT_PCT: f64 = -4.0;
 const MIN_ORDER_TRY: f64 = 250.0;
 
+/// 3-state causal market regime classification (Faz 4.2 parity with desktop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketRegime {
+    Calm,
+    Trend,
+    Panic,
+}
+
+impl MarketRegime {
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            MarketRegime::Calm => "Yatay",
+            MarketRegime::Trend => "Trend",
+            MarketRegime::Panic => "Panik",
+        }
+    }
+
+    pub fn sizing_mult(self) -> f64 {
+        match self {
+            MarketRegime::Trend => 1.0,
+            MarketRegime::Calm => 0.85,
+            MarketRegime::Panic => 0.45,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegimeExitProfile {
+    pub partial_tp_min_net_pct: f64,
+    pub peak_lock_min_pct: f64,
+    pub peak_lock_pullback_pct: f64,
+    pub peak_lock_min_exit_score: f64,
+    pub be_floor_mult: f64,
+}
+
+pub fn regime_exit_profile(regime: MarketRegime) -> RegimeExitProfile {
+    match regime {
+        MarketRegime::Trend => RegimeExitProfile {
+            partial_tp_min_net_pct: 2.20,
+            peak_lock_min_pct: 1.80,
+            peak_lock_pullback_pct: 0.90,
+            peak_lock_min_exit_score: 45.0,
+            be_floor_mult: 1.0070,
+        },
+        MarketRegime::Calm => RegimeExitProfile {
+            partial_tp_min_net_pct: 1.15,
+            peak_lock_min_pct: 0.95,
+            peak_lock_pullback_pct: 0.50,
+            peak_lock_min_exit_score: 36.0,
+            be_floor_mult: 1.0055,
+        },
+        MarketRegime::Panic => RegimeExitProfile {
+            partial_tp_min_net_pct: 0.90,
+            peak_lock_min_pct: 0.75,
+            peak_lock_pullback_pct: 0.40,
+            peak_lock_min_exit_score: 32.0,
+            be_floor_mult: 1.0040,
+        },
+    }
+}
+
+/// Faz 4.2: Classifies the 3-state market regime (`Calm`, `Trend`, `Panic`) using soft evidence scores.
+/// Returns `(regime, confidence_0_1, sizing_mult)` with `Trend: 1.0`, `Calm: 0.85`, `Panic: 0.45`.
+pub fn classify_market_regime(
+    breadth_up_pct: f64,
+    atr_pct: f64,
+    adx14: f64,
+    chop14: f64,
+    btc_chg_5m: f64,
+) -> (MarketRegime, f64, f64) {
+    let breadth = if breadth_up_pct.is_finite() {
+        breadth_up_pct.clamp(0.0, 100.0)
+    } else {
+        50.0
+    };
+    let atr = if atr_pct.is_finite() {
+        atr_pct.max(0.0)
+    } else {
+        1.0
+    };
+    let adx = if adx14.is_finite() {
+        adx14.clamp(0.0, 100.0)
+    } else {
+        18.0
+    };
+    let chop = if chop14.is_finite() {
+        chop14.clamp(0.0, 100.0)
+    } else {
+        55.0
+    };
+    let btc = if btc_chg_5m.is_finite() {
+        btc_chg_5m
+    } else {
+        0.0
+    };
+
+    let mut panic_score = 0.0_f64;
+    if btc <= -1.2 {
+        panic_score += 2.6 + ((-1.2 - btc).min(2.0) * 0.6);
+    } else if btc <= -0.6 {
+        panic_score += 1.1;
+    }
+    if atr >= 2.8 {
+        panic_score += 1.4 + ((atr - 2.8).min(3.0) * 0.5);
+    }
+    if breadth <= 30.0 {
+        panic_score += 1.6 + ((30.0 - breadth) / 30.0) * 0.8;
+    } else if breadth <= 38.0 && atr >= 2.2 {
+        panic_score += 0.9;
+    }
+
+    let mut trend_score = 0.0_f64;
+    if adx >= 25.0 {
+        trend_score += 1.3 + ((adx - 25.0).min(25.0) / 25.0) * 1.2;
+    }
+    if chop <= 50.0 {
+        trend_score += 1.2 + ((50.0 - chop).min(25.0) / 25.0) * 1.0;
+    }
+    if breadth >= 56.0 {
+        trend_score += 0.7 + ((breadth - 56.0).min(30.0) / 30.0) * 0.6;
+    }
+    if btc >= 0.25 {
+        trend_score += 0.5;
+    } else if btc <= -0.8 {
+        trend_score -= 1.0;
+    }
+
+    let mut calm_score = 1.4_f64;
+    if atr < 1.6 {
+        calm_score += 0.9;
+    }
+    if chop >= 52.0 {
+        calm_score += 0.9;
+    }
+    if adx < 24.0 {
+        calm_score += 0.7;
+    }
+    if btc.abs() < 0.45 {
+        calm_score += 0.5;
+    }
+
+    let max_s = panic_score.max(trend_score).max(calm_score);
+    let ep = (panic_score - max_s).exp();
+    let et = (trend_score - max_s).exp();
+    let ec = (calm_score - max_s).exp();
+    let sum_e = (ep + et + ec).max(1e-9);
+
+    let (regime, conf) = if panic_score >= 2.5 && panic_score >= trend_score && panic_score >= calm_score {
+        (MarketRegime::Panic, ep / sum_e)
+    } else if trend_score >= 2.4 && trend_score > calm_score {
+        (MarketRegime::Trend, et / sum_e)
+    } else {
+        (MarketRegime::Calm, ec / sum_e)
+    };
+
+    (regime, conf.clamp(0.35, 0.99), regime.sizing_mult())
+}
+
+/// Infers the cross-sectional `MarketRegime` from opportunity rows.
+pub fn infer_market_regime(opp_rows: &[OpportunityRow]) -> (MarketRegime, f64, f64) {
+    let mut up_count = 0usize;
+    let mut chg_count = 0usize;
+    let mut btc_chg_5m: Option<f64> = None;
+    let mut chgs: Vec<f64> = Vec::new();
+    let mut atr_sum = 0.0_f64;
+    let mut atr_n = 0usize;
+
+    for row in opp_rows {
+        let norm = row.symbol.replace('_', "").to_uppercase();
+        if let Some(c5) = row.chg_5m.filter(|v| v.is_finite()) {
+            chg_count += 1;
+            chgs.push(c5);
+            if c5 > 0.0 {
+                up_count += 1;
+            }
+            if norm == "BTCTRY" || norm == "BTCUSDT" {
+                btc_chg_5m = Some(c5);
+            }
+        }
+        if row.atr14_pct.is_finite() && row.atr14_pct > 0.0 {
+            atr_sum += row.atr14_pct;
+            atr_n += 1;
+        }
+    }
+
+    let breadth_up_pct = if chg_count > 0 {
+        (up_count as f64 / chg_count as f64) * 100.0
+    } else {
+        50.0
+    };
+    let atr_pct = if atr_n > 0 {
+        atr_sum / atr_n as f64
+    } else {
+        1.0
+    };
+    let btc = btc_chg_5m.unwrap_or_else(|| {
+        if chgs.is_empty() {
+            0.0
+        } else {
+            chgs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            chgs[chgs.len() / 2]
+        }
+    });
+
+    // OpportunityRow lacks per-symbol ADX/CHOP, so derive conservative directional proxies
+    // from cross-sectional breadth consensus and 5m move strength.
+    let dir_strength = ((breadth_up_pct - 50.0).abs() / 50.0).clamp(0.0, 1.0);
+    let mean_abs_c5 = if chgs.is_empty() {
+        0.0
+    } else {
+        chgs.iter().map(|v| v.abs()).sum::<f64>() / chgs.len() as f64
+    };
+    let adx_proxy = (16.0 + dir_strength * 20.0 + (mean_abs_c5 * 6.0).min(8.0)).clamp(10.0, 50.0);
+    let chop_proxy = (62.0 - dir_strength * 26.0 - (mean_abs_c5 * 4.0).min(6.0)).clamp(25.0, 75.0);
+
+    classify_market_regime(breadth_up_pct, atr_pct, adx_proxy, chop_proxy, btc)
+}
+
+/// Faz 4.3: 0.25x Fractional Kelly sizing with volatility, uncertainty, and regime scaling.
+/// Returns `0.0` when edge is non-positive or inputs are invalid/non-positive.
+#[allow(clippy::too_many_arguments)]
+pub fn fractional_kelly_size_try(
+    equity_try: f64,
+    win_prob: f64,
+    payoff_ratio: f64,
+    atr_pct: f64,
+    uncertainty: f64,
+    regime_mult: f64,
+    min_try: f64,
+    max_try: f64,
+) -> f64 {
+    if !equity_try.is_finite()
+        || !win_prob.is_finite()
+        || !payoff_ratio.is_finite()
+        || !atr_pct.is_finite()
+        || !uncertainty.is_finite()
+        || !regime_mult.is_finite()
+        || !min_try.is_finite()
+        || !max_try.is_finite()
+    {
+        return 0.0;
+    }
+    if equity_try <= 0.0 || payoff_ratio <= 0.0 || regime_mult <= 0.0 || max_try <= 0.0 {
+        return 0.0;
+    }
+    let p = win_prob.clamp(0.0, 1.0);
+    let q = 1.0 - p;
+    let b = payoff_ratio;
+    let full_kelly = (p * b - q) / b;
+    if !full_kelly.is_finite() || full_kelly <= 0.0 {
+        return 0.0;
+    }
+    let frac_kelly = 0.25 * full_kelly;
+    let vol_scale = (1.0 / atr_pct.max(0.5)).clamp(0.35, 1.25);
+    let unc_scale = (1.0 - uncertainty.clamp(0.0, 1.0) * 0.70).clamp(0.30, 1.0);
+    let reg_scale = regime_mult.clamp(0.10, 1.25);
+    let raw = equity_try * frac_kelly * vol_scale * unc_scale * reg_scale;
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.0;
+    }
+    let hi = max_try.max(0.0);
+    let lo = min_try.max(0.0).min(hi);
+    raw.clamp(lo, hi)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpportunityRow {
     pub symbol: String,
@@ -439,6 +704,8 @@ impl PaperPortfolio {
             self.day_str = today;
             self.day_start_equity_try = self.total_equity();
         }
+        let (regime, _regime_conf, regime_mult) = infer_market_regime(opp_rows);
+        let exit_prof = regime_exit_profile(regime);
 
         let row_map: HashMap<String, &OpportunityRow> = opp_rows
             .iter()
@@ -503,20 +770,37 @@ impl PaperPortfolio {
                     idx,
                     ExitDecision::Full(format!("Çıkış Radarı 🔥 DÖNÜŞ ({exit_score:.0})"), exit_score, spread),
                 ));
-            } else if !pos.partial_tp_done && exit_score >= 45.0 && net_pnl_pct >= 1.5 {
+            } else if !pos.partial_tp_done
+                && exit_score >= 45.0
+                && net_pnl_pct >= exit_prof.partial_tp_min_net_pct
+            {
                 actions.push((
                     idx,
-                    ExitDecision::PartialHalf(format!("Kısmi Kâr Kilidi %50 ({exit_score:.0})"), exit_score, spread),
+                    ExitDecision::PartialHalf(
+                        format!(
+                            "Kısmi Kâr Kilidi %50 [{}] ({exit_score:.0})",
+                            regime.label_tr()
+                        ),
+                        exit_score,
+                        spread,
+                    ),
                 ));
             } else if !pos.partial_tp_done
-                && peak_pnl_pct >= 1.20
-                && pullback_pct >= 0.70
-                && exit_score >= 40.0
+                && peak_pnl_pct >= exit_prof.peak_lock_min_pct
+                && pullback_pct >= exit_prof.peak_lock_pullback_pct
+                && exit_score >= exit_prof.peak_lock_min_exit_score
                 && net_pnl_pct >= 0.25
             {
                 actions.push((
                     idx,
-                    ExitDecision::PartialHalf(format!("Tepe Kâr Koruma %50 ({exit_score:.0})"), exit_score, spread),
+                    ExitDecision::PartialHalf(
+                        format!(
+                            "Tepe Kâr Koruma %50 [{}] ({exit_score:.0})",
+                            regime.label_tr()
+                        ),
+                        exit_score,
+                        spread,
+                    ),
                 ));
             } else if peak_pnl_pct < pos.hard_stop_pct * 0.75
                 && hold_sec >= 900
@@ -547,7 +831,15 @@ impl PaperPortfolio {
                     }
                 }
                 ExitDecision::PartialHalf(reason, sc, spread) => {
-                    if let Some(t) = self.partial_close_half_idx(idx, now_sec, wall, &reason, sc, spread) {
+                    if let Some(t) = self.partial_close_half_with_floor_idx(
+                        idx,
+                        now_sec,
+                        wall,
+                        &reason,
+                        sc,
+                        spread,
+                        exit_prof.be_floor_mult,
+                    ) {
                         newly_closed.push(t);
                     }
                 }
@@ -563,7 +855,7 @@ impl PaperPortfolio {
                 if self.open_positions.len() >= MAX_OPEN_POSITIONS {
                     break;
                 }
-                self.try_open_from_row(row, now_sec, wall);
+                self.try_open_from_row_in_regime(row, now_sec, wall, regime, regime_mult);
             }
         }
 
@@ -571,7 +863,24 @@ impl PaperPortfolio {
     }
 
     pub fn try_open_from_row(&mut self, row: &OpportunityRow, now_sec: i64, wall: &str) -> bool {
-        if !qualifies_for_entry_with(row, &self.entry_cfg) {
+        self.try_open_from_row_in_regime(
+            row,
+            now_sec,
+            wall,
+            MarketRegime::Calm,
+            MarketRegime::Calm.sizing_mult(),
+        )
+    }
+
+    pub fn try_open_from_row_in_regime(
+        &mut self,
+        row: &OpportunityRow,
+        now_sec: i64,
+        wall: &str,
+        regime: MarketRegime,
+        regime_mult: f64,
+    ) -> bool {
+        if !qualifies_for_entry_in_regime(row, &self.entry_cfg, regime) {
             return false;
         }
         let norm = row.symbol.to_uppercase();
@@ -582,7 +891,8 @@ impl PaperPortfolio {
             return false;
         }
         let equity = self.total_equity();
-        let (alloc_try, size_reason) = compute_position_size_try(equity, self.cash_try, row);
+        let (alloc_try, size_reason) =
+            compute_position_size_in_regime_try(equity, self.cash_try, row, regime, regime_mult);
         if alloc_try < MIN_ORDER_TRY || row.last_price <= 0.0 {
             return false;
         }
@@ -638,6 +948,20 @@ impl PaperPortfolio {
         exit_score: f64,
         spread_pct: f64,
     ) -> Option<ClosedOppTrade> {
+        self.partial_close_half_with_floor_idx(idx, now_sec, wall, reason, exit_score, spread_pct, 1.0060)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn partial_close_half_with_floor_idx(
+        &mut self,
+        idx: usize,
+        now_sec: i64,
+        wall: &str,
+        reason: &str,
+        exit_score: f64,
+        spread_pct: f64,
+        be_floor_mult: f64,
+    ) -> Option<ClosedOppTrade> {
         let pos = self.open_positions.get_mut(idx)?;
         if pos.partial_tp_done || pos.qty <= 0.0 {
             return None;
@@ -654,7 +978,12 @@ impl PaperPortfolio {
         pos.invested_try -= half_inv;
         pos.entry_fee_try *= 0.5;
         pos.partial_tp_done = true;
-        pos.be_floor_price = pos.entry_price * 1.0060; // +%0.60 komisyon + slipaj koruma tabanı
+        let mult = if be_floor_mult.is_finite() && be_floor_mult > 1.0 {
+            be_floor_mult
+        } else {
+            1.0060
+        };
+        pos.be_floor_price = pos.entry_price * mult; // rejim uyumlu komisyon + slipaj koruma tabanı
         self.cash_try += net_proceeds;
 
         let t = ClosedOppTrade {
@@ -750,6 +1079,18 @@ pub fn qualifies_for_entry(row: &OpportunityRow) -> bool {
     qualifies_for_entry_with(row, &EntryGateConfig::default())
 }
 
+pub fn qualifies_for_entry_in_regime(
+    row: &OpportunityRow,
+    raw_cfg: &EntryGateConfig,
+    regime: MarketRegime,
+) -> bool {
+    let cfg = raw_cfg.sanitized();
+    if regime == MarketRegime::Panic && row.final_score < cfg.min_score + 8.0 {
+        return false;
+    }
+    qualifies_for_entry_with(row, &cfg)
+}
+
 pub fn qualifies_for_entry_with(row: &OpportunityRow, raw_cfg: &EntryGateConfig) -> bool {
     let cfg = raw_cfg.sanitized();
     if !row.v6_allow
@@ -842,6 +1183,69 @@ pub fn compute_position_size_try(
         return (0.0, "Minimum 250 TL altı".to_string());
     }
     (alloc, tags.join(" · "))
+}
+
+/// Regime-aware Fractional Kelly sizing (Faz 4.2 + 4.3), bounded safely by
+/// `compute_position_size_try` (scaled by `regime_mult`) and `MIN_ORDER_TRY`.
+pub fn compute_position_size_in_regime_try(
+    equity_try: f64,
+    free_cash_try: f64,
+    row: &OpportunityRow,
+    regime: MarketRegime,
+    regime_mult: f64,
+) -> (f64, String) {
+    let (base_cap_try, base_reason) = compute_position_size_try(equity_try, free_cash_try, row);
+    if base_cap_try < MIN_ORDER_TRY {
+        return (0.0, base_reason);
+    }
+    let reg_mult = if regime_mult.is_finite() && regime_mult > 0.0 {
+        regime_mult.clamp(0.10, 1.25)
+    } else {
+        regime.sizing_mult()
+    };
+    let max_try = (base_cap_try * reg_mult).min(free_cash_try);
+    if max_try < MIN_ORDER_TRY {
+        return (0.0, format!("Rejim {} min 250 TL altı", regime.label_tr()));
+    }
+
+    let atr_pct = if row.atr14_pct.is_finite() && row.atr14_pct > 0.0 {
+        row.atr14_pct
+    } else {
+        0.9
+    };
+    let hard_stop_pct = (1.6 * atr_pct).clamp(1.4, 1.9);
+    let p_up = row.pred_15m_up.clamp(0.10, 0.85);
+    let p_sr = (1.0 - row.stop_risk_prob).clamp(0.50, 0.95);
+    let win_prob = (0.65 * p_up + 0.35 * (p_sr * 0.65)).clamp(0.30, 0.78);
+    let upside_pct = row.pred_15m_pct.max(0.40) + row.pred_15m_fast.max(0.0) * 1.5;
+    let payoff_ratio = (upside_pct / hard_stop_pct).clamp(0.80, 3.00);
+    let spread_term = (row.spread_pct.unwrap_or(0.12) / 0.50).clamp(0.0, 1.0);
+    let uncertainty = (0.50 * row.stop_risk_prob + 0.35 * row.pred_15m_rev + 0.15 * spread_term)
+        .clamp(0.05, 0.90);
+
+    let kelly_try = fractional_kelly_size_try(
+        equity_try,
+        win_prob,
+        payoff_ratio,
+        atr_pct,
+        uncertainty,
+        reg_mult,
+        MIN_ORDER_TRY,
+        max_try,
+    );
+    if kelly_try < MIN_ORDER_TRY {
+        return (0.0, format!("Kelly negatif edge ({})", regime.label_tr()));
+    }
+    let reason = format!(
+        "{} · Kelly(p={:.0}%,b={:.2},u={:.0}%) · {}({:.2}x)",
+        base_reason,
+        win_prob * 100.0,
+        payoff_ratio,
+        uncertainty * 100.0,
+        regime.label_tr(),
+        reg_mult
+    );
+    (kelly_try.min(max_try).min(free_cash_try), reason)
 }
 
 #[cfg(test)]
@@ -1049,5 +1453,124 @@ mod tests {
         let closed = pf_flat.tick(&[flat_trigger], 12_500, "10:41:40");
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].exit_reason, "Zaman Çıkışı (yatay)");
+    }
+
+    #[test]
+    fn market_regime_classification_and_panic_gate() {
+        let (r_panic, c_panic, m_panic) = classify_market_regime(22.0, 3.3, 30.0, 45.0, -1.7);
+        assert_eq!(r_panic, MarketRegime::Panic);
+        assert!(c_panic > 0.35 && c_panic <= 0.99);
+        assert_eq!(m_panic, 0.45);
+
+        let (r_trend, c_trend, m_trend) = classify_market_regime(68.0, 1.1, 33.0, 38.0, 0.65);
+        assert_eq!(r_trend, MarketRegime::Trend);
+        assert!(c_trend > 0.35 && c_trend <= 0.99);
+        assert_eq!(m_trend, 1.0);
+
+        let (r_calm, c_calm, m_calm) = classify_market_regime(50.0, 0.8, 16.0, 62.0, 0.05);
+        assert_eq!(r_calm, MarketRegime::Calm);
+        assert!(c_calm > 0.35 && c_calm <= 0.99);
+        assert_eq!(m_calm, 0.85);
+
+        let (r_nan, _, _) =
+            classify_market_regime(f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        assert_eq!(r_nan, MarketRegime::Calm);
+
+        let cfg = EntryGateConfig::default();
+        let border = sample_row("ELİT", cfg.min_score + 4.0, 1_500.0);
+        assert!(qualifies_for_entry_in_regime(&border, &cfg, MarketRegime::Calm));
+        assert!(qualifies_for_entry_in_regime(&border, &cfg, MarketRegime::Trend));
+        assert!(!qualifies_for_entry_in_regime(&border, &cfg, MarketRegime::Panic));
+
+        let panic_ok = sample_row("ELİT", cfg.min_score + 8.0, 1_500.0);
+        assert!(qualifies_for_entry_in_regime(&panic_ok, &cfg, MarketRegime::Panic));
+    }
+
+    #[test]
+    fn infer_market_regime_and_exit_profiles_match_parity() {
+        let mut btc_panic = sample_row("ELİT", 45.0, 0.0);
+        btc_panic.symbol = "BTCTRY".into();
+        btc_panic.chg_5m = Some(-1.8);
+        btc_panic.atr14_pct = 3.2;
+        let mut alt_panic = sample_row("HIZLI", 40.0, 0.0);
+        alt_panic.chg_5m = Some(-1.1);
+        alt_panic.atr14_pct = 3.0;
+        let (r_p, _, m_p) = infer_market_regime(&[btc_panic, alt_panic]);
+        assert_eq!(r_p, MarketRegime::Panic);
+        assert_eq!(m_p, 0.45);
+
+        let mut btc_trend = sample_row("ELİT", 65.0, 1_000.0);
+        btc_trend.symbol = "BTCTRY".into();
+        btc_trend.chg_5m = Some(0.8);
+        btc_trend.atr14_pct = 1.0;
+        let mut alt_trend = sample_row("ELİT", 68.0, 1_000.0);
+        alt_trend.symbol = "ETHTRY".into();
+        alt_trend.chg_5m = Some(0.9);
+        alt_trend.atr14_pct = 1.1;
+        let (r_t, _, m_t) = infer_market_regime(&[btc_trend, alt_trend]);
+        assert_eq!(r_t, MarketRegime::Trend);
+        assert_eq!(m_t, 1.0);
+
+        let trend = regime_exit_profile(MarketRegime::Trend);
+        let calm = regime_exit_profile(MarketRegime::Calm);
+        let panic = regime_exit_profile(MarketRegime::Panic);
+        assert!(trend.partial_tp_min_net_pct > calm.partial_tp_min_net_pct);
+        assert!(calm.partial_tp_min_net_pct > panic.partial_tp_min_net_pct);
+        assert!(trend.be_floor_mult > calm.be_floor_mult);
+        assert!(calm.be_floor_mult > panic.be_floor_mult);
+    }
+
+    #[test]
+    fn fractional_kelly_and_regime_sizing_behave_safely() {
+        assert_eq!(
+            fractional_kelly_size_try(10_000.0, 0.35, 1.0, 1.0, 0.1, 1.0, 250.0, 4_000.0),
+            0.0
+        );
+        assert_eq!(
+            fractional_kelly_size_try(10_000.0, f64::NAN, 1.6, 1.0, 0.1, 1.0, 250.0, 4_000.0),
+            0.0
+        );
+        let base = fractional_kelly_size_try(10_000.0, 0.60, 1.6, 1.0, 0.10, 1.0, 250.0, 4_000.0);
+        let panic =
+            fractional_kelly_size_try(10_000.0, 0.60, 1.6, 1.0, 0.10, 0.45, 250.0, 4_000.0);
+        let high_atr =
+            fractional_kelly_size_try(10_000.0, 0.60, 1.6, 2.5, 0.10, 1.0, 250.0, 4_000.0);
+        let high_unc =
+            fractional_kelly_size_try(10_000.0, 0.60, 1.6, 1.0, 0.80, 1.0, 250.0, 4_000.0);
+        assert!(base > panic);
+        assert!(base > high_atr);
+        assert!(base > high_unc);
+        assert!(panic >= 250.0 && base <= 4_000.0);
+
+        let mut strong = sample_row("ELİT", 72.0, 1_500.0);
+        strong.pred_15m_up = 0.72;
+        strong.pred_15m_pct = 1.6;
+        strong.pred_15m_fast = 0.85;
+        strong.pred_15m_rev = 0.10;
+        let (cap, _) = compute_position_size_try(10_000.0, 10_000.0, &strong);
+        let (sz_trend, _) = compute_position_size_in_regime_try(
+            10_000.0,
+            10_000.0,
+            &strong,
+            MarketRegime::Trend,
+            MarketRegime::Trend.sizing_mult(),
+        );
+        let (sz_calm, _) = compute_position_size_in_regime_try(
+            10_000.0,
+            10_000.0,
+            &strong,
+            MarketRegime::Calm,
+            MarketRegime::Calm.sizing_mult(),
+        );
+        let (sz_panic, _) = compute_position_size_in_regime_try(
+            10_000.0,
+            10_000.0,
+            &strong,
+            MarketRegime::Panic,
+            MarketRegime::Panic.sizing_mult(),
+        );
+        assert!(sz_trend >= MIN_ORDER_TRY && sz_trend <= cap);
+        assert!(sz_calm <= sz_trend);
+        assert!(sz_panic <= sz_calm);
     }
 }

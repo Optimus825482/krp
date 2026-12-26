@@ -7,6 +7,8 @@ const EXIT_REVERSAL_JSON: &str = include_str!("../assets/master_exit_reversal.js
 const UP_15M_JSON: &str = include_str!("../assets/master_15m_up.json");
 const DN_15M_JSON: &str = include_str!("../assets/master_15m_dn.json");
 const RET_15M_JSON: &str = include_str!("../assets/master_15m_ret.json");
+const TOP_RANKER_JSON: &str = include_str!("../assets/master_top_ranker.json");
+const META_GATE_JSON: &str = include_str!("../assets/master_meta_gate.json");
 const DNA_PROFILES_JSON: &str = include_str!("../assets/symbol_dna_profiles.json");
 const META_JSON: &str = include_str!("../assets/master_models_meta.json");
 
@@ -143,6 +145,8 @@ pub struct Forecast15m {
     pub p_dn: f64,
     pub p_fast_riser: f64,
     pub p_exit_rev: f64,
+    pub rank_score: Option<f64>,
+    pub meta_prob: Option<f64>,
     pub gate_label: String,
     pub dna: SymbolDna,
 }
@@ -170,6 +174,8 @@ pub struct MasterBundle {
     pub up_15m: CompactModel,
     pub dn_15m: CompactModel,
     pub ret_15m: CompactModel,
+    pub top_ranker: CompactModel,
+    pub meta_gate: CompactModel,
     dna: DnaStore,
     pub meta: MasterModelsMeta,
 }
@@ -183,9 +189,67 @@ impl MasterBundle {
             up_15m: CompactModel::from_json_str(UP_15M_JSON).expect("master_15m_up"),
             dn_15m: CompactModel::from_json_str(DN_15M_JSON).expect("master_15m_dn"),
             ret_15m: CompactModel::from_json_str(RET_15M_JSON).expect("master_15m_ret"),
+            top_ranker: CompactModel::from_json_str(TOP_RANKER_JSON).expect("master_top_ranker"),
+            meta_gate: CompactModel::from_json_str(META_GATE_JSON).expect("master_meta_gate"),
             dna: serde_json::from_str(DNA_PROFILES_JSON).expect("symbol_dna_profiles"),
             meta: serde_json::from_str(META_JSON).expect("master_models_meta"),
         }
+    }
+
+    pub fn predict_top_ranker(&self, x28: &[f64; 28]) -> f64 {
+        self.top_ranker.predict_raw(x28)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_meta_gate(
+        &self,
+        pred_fast_riser: f64,
+        pred_exit_reversal: f64,
+        pred_15m_up: f64,
+        pred_15m_dn: f64,
+        pred_15m_ret: f64,
+        pred_top_ranker: f64,
+        v6_stop_risk: f64,
+        atr14_pct: f64,
+        spread_pct: f64,
+        market_breadth_up_pct: f64,
+    ) -> f64 {
+        let x10 = [
+            pred_fast_riser,
+            pred_exit_reversal,
+            pred_15m_up,
+            pred_15m_dn,
+            pred_15m_ret,
+            pred_top_ranker,
+            v6_stop_risk,
+            atr14_pct,
+            spread_pct,
+            market_breadth_up_pct,
+        ];
+        self.meta_gate.predict_proba(&x10).clamp(0.0, 1.0)
+    }
+
+    pub fn compute_meta_prob(
+        &self,
+        fc: &Forecast15m,
+        v6_stop_risk: f64,
+        spread_pct: f64,
+        atr14_pct: f64,
+        market_breadth_up_pct: f64,
+    ) -> Option<f64> {
+        let rank_score = fc.rank_score?;
+        Some(self.predict_meta_gate(
+            fc.p_fast_riser,
+            fc.p_exit_rev,
+            fc.p_up,
+            fc.p_dn,
+            fc.pred_ret_pct,
+            rank_score,
+            v6_stop_risk,
+            atr14_pct,
+            spread_pct,
+            market_breadth_up_pct,
+        ))
     }
 
     pub fn dna_for(&self, sym: &str) -> SymbolDna {
@@ -246,12 +310,14 @@ impl MasterBundle {
         let x_ret = self.build_feature_vec(&self.ret_15m.features, inp, &dna);
         let x_fast = self.build_feature_vec(&self.fast_riser.features, inp, &dna);
         let x_rev = self.build_feature_vec(&self.exit_reversal.features, inp, &dna);
+        let x_rank = self.build_feature_vec(&self.top_ranker.features, inp, &dna);
 
         let p_up = self.up_15m.predict_proba(&x_up).clamp(0.01, 0.99);
         let p_dn = self.dn_15m.predict_proba(&x_dn).clamp(0.01, 0.99);
         let raw_ret = self.ret_15m.predict_raw(&x_ret).clamp(-8.0, 8.0);
         let p_fast = self.fast_riser.predict_proba(&x_fast).clamp(0.01, 0.99);
         let p_rev = self.exit_reversal.predict_proba(&x_rev).clamp(0.01, 0.99);
+        let rank_score = Some(self.top_ranker.predict_raw(&x_rank));
 
         let edge = (p_up - p_dn).clamp(-1.0, 1.0);
         let pred_ret_pct = (0.55 * raw_ret + 0.45 * (edge * 1.4)).clamp(-6.0, 6.0);
@@ -278,6 +344,8 @@ impl MasterBundle {
             p_dn,
             p_fast_riser: p_fast,
             p_exit_rev: p_rev,
+            rank_score,
+            meta_prob: None,
             gate_label: gate_label.to_string(),
             dna,
         }
@@ -290,19 +358,27 @@ impl MasterBundle {
         h60_prob: f64,
     ) -> Forecast15m {
         let dna = self.dna_for(&snap.symbol);
-        let x24 = crate::v6_gate::extract_features_from_snapshot(snap, h60_up, h60_prob);
-        let mut x28 = [0.0_f64; 28];
-        x28[..24].copy_from_slice(&x24);
-        x28[24] = dna.hit1_rate;
-        x28[25] = dna.stop15_rate;
-        x28[26] = dna.med_mfe_15m;
-        x28[27] = dna.rev_rate;
+        let x28 = extract_28_with_dna(snap, h60_up, h60_prob, &dna);
 
         let p_fast_riser = self.fast_riser.predict_proba(&x28).clamp(0.0, 1.0);
         let p_exit_rev = self.exit_reversal.predict_proba(&x28).clamp(0.0, 1.0);
         let raw_up = self.up_15m.predict_proba(&x28).clamp(0.01, 0.99);
         let raw_dn = self.dn_15m.predict_proba(&x28).clamp(0.01, 0.99);
         let pred_ret_pct = self.ret_15m.predict_raw(&x28).clamp(-6.0, 6.0);
+        let rank_val = self.predict_top_ranker(&x28);
+        let v6_stop_risk = crate::v6_gate::stop_risk_model().predict_proba(&x28[..24]);
+        let meta_val = self.predict_meta_gate(
+            p_fast_riser,
+            p_exit_rev,
+            raw_up,
+            raw_dn,
+            pred_ret_pct,
+            rank_val,
+            v6_stop_risk,
+            snap.atr14_pct,
+            snap.spread_pct.unwrap_or(0.12),
+            snap.market_breadth_up_pct,
+        );
 
         let raw_flat = (1.0 - 0.55 * (raw_up + raw_dn)).clamp(0.10, 0.85);
         let sum = raw_up + raw_dn + raw_flat;
@@ -332,10 +408,28 @@ impl MasterBundle {
             p_dn,
             p_fast_riser,
             p_exit_rev,
+            rank_score: Some(rank_val),
+            meta_prob: Some(meta_val),
             gate_label: gate_label.to_string(),
             dna,
         }
     }
+}
+
+pub fn extract_28_with_dna(
+    snap: &crate::scanner::TechSnapshot,
+    h60_up: f64,
+    h60_prob: f64,
+    dna: &SymbolDna,
+) -> [f64; 28] {
+    let x24 = crate::v6_gate::extract_features_from_snapshot(snap, h60_up, h60_prob);
+    let mut x28 = [0.0_f64; 28];
+    x28[..24].copy_from_slice(&x24);
+    x28[24] = dna.hit1_rate;
+    x28[25] = dna.stop15_rate;
+    x28[26] = dna.med_mfe_15m;
+    x28[27] = dna.rev_rate;
+    x28
 }
 
 pub fn bundle() -> &'static MasterBundle {
@@ -372,5 +466,57 @@ mod tests {
         );
         assert!(f.p_up > 0.0 && f.p_up < 1.0);
         assert!(f.p_fast_riser > 0.0 && f.p_fast_riser < 1.0);
+        assert!(f.rank_score.is_some_and(f64::is_finite));
+        assert!(f.meta_prob.is_none());
+        let mp = b
+            .compute_meta_prob(&f, 0.10, 0.12, 1.1, 58.0)
+            .expect("meta prob computed");
+        assert!(mp > 0.0 && mp < 1.0 && mp.is_finite());
+    }
+
+    #[test]
+    fn top_ranker_and_meta_gate_load_and_predict_from_snapshot() {
+        let b = bundle();
+        assert_eq!(b.top_ranker.features.len(), 28);
+        assert_eq!(b.meta_gate.features.len(), 10);
+        assert_eq!(
+            b.meta_gate.features,
+            vec![
+                "pred_fast_riser",
+                "pred_exit_reversal",
+                "pred_15m_up",
+                "pred_15m_dn",
+                "pred_15m_ret",
+                "pred_top_ranker",
+                "v6_stop_risk",
+                "atr14_pct",
+                "spread_pct",
+                "market_breadth_up_pct",
+            ]
+        );
+
+        let mut snap = crate::scanner::TechSnapshot::default();
+        snap.symbol = "HOMETRY".to_string();
+        snap.last_close = 0.45;
+        snap.score = 68;
+        snap.ch24 = 5.2;
+        snap.rsi14 = 61.0;
+        snap.adx14 = 32.0;
+        snap.chop14 = 42.0;
+        snap.atr14_pct = 0.95;
+        snap.spread_pct = Some(0.11);
+        snap.market_breadth_up_pct = 59.0;
+        snap.quote_vol_24h_try = 35_000_000.0;
+
+        let dna = b.dna_for(&snap.symbol);
+        let x28 = extract_28_with_dna(&snap, 2.2, 60.0, &dna);
+        let raw_rank = b.predict_top_ranker(&x28);
+        assert!(raw_rank.is_finite());
+        assert!((raw_rank - b.top_ranker.predict_raw(&x28)).abs() < 1e-12);
+
+        let fc = b.predict_15m_from_snapshot(&snap, 2.2, 60.0);
+        assert_eq!(fc.rank_score, Some(raw_rank));
+        let mp = fc.meta_prob.expect("snapshot forecast includes meta_prob");
+        assert!(mp > 0.0 && mp < 1.0 && mp.is_finite());
     }
 }

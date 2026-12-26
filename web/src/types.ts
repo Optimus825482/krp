@@ -118,5 +118,57 @@ export interface KlineCandleDto {
   volume: number;
 }
 
+export interface OrderbookWall {
+  price: number;
+  qty: number;
+  notional_try: number;
+}
+
+export interface OrderbookSummaryDto {
+  spread_pct: number;
+  bid_total_try: number;
+  ask_total_try: number;
+  imbalance_pct: number;
+  microprice_dev_bps: number;
+  book_slope_ratio: number;
+  top_bids: OrderbookWall[];
+  top_asks: OrderbookWall[];
+}
+
+export type DriftStatus = 'OK' | 'WARN' | 'DRIFT';
+
+export interface MlStatusResponse {
+  meta: {
+    trained_at: string;
+    raw_rows: number;
+    episodes: number;
+    symbols: number;
+    oos_auc_fast_riser: number;
+    oos_auc_exit_reversal: number;
+    oos_auc_15m_up: number;
+    oos_auc_15m_dn: number;
+    oos_rmse_15m_ret: number;
+  };
+  matured_total: number;
+  matured_hits: number;
+  pending_total: number;
+  hit_rate_pct: number;
+  avg_actual_pct: number;
+  mae_pct: number;
+  brier_score: number | null;
+  brier_skill_score: number | null;
+  drift_status: DriftStatus;
+  brier_samples?: number;
+  recent_forecasts: Array<{
+    symbol: string;
+    entry_price: number;
+    actual_price: number | null;
+    pred_15m_pct: number;
+    actual_pct: number | null;
+    hit: boolean | null;
+    created_at: string;
+  }>;
+}
+
 export const TAB_KEYS = ['opp', 'chart', 'technical', 'ai', 'symbols', 'paper', 'tr', 'reports', 'ml', 'settings'] as const;
 export type TabKey = (typeof TAB_KEYS)[number];

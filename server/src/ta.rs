@@ -32,6 +32,8 @@ pub struct OrderbookSummaryDto {
     pub bid_total_try: f64,
     pub ask_total_try: f64,
     pub imbalance_pct: f64,
+    pub microprice_dev_bps: f64,
+    pub book_slope_ratio: f64,
     pub top_bids: Vec<OrderbookWall>,
     pub top_asks: Vec<OrderbookWall>,
 }
@@ -216,6 +218,99 @@ struct DepthResp {
     asks: Vec<[String; 2]>,
 }
 
+fn side_depth_slope(levels: &[OrderbookWall], mid: f64) -> f64 {
+    let top = &levels[..levels.len().min(5)];
+    if top.is_empty() || mid <= 0.0 || !mid.is_finite() {
+        return 0.0;
+    }
+    let mut cum = 0.0;
+    let mut sum = 0.0;
+    for (i, w) in top.iter().enumerate() {
+        if !w.notional_try.is_finite() || !w.price.is_finite() {
+            continue;
+        }
+        cum += w.notional_try.max(0.0);
+        let dist_bps = ((w.price - mid).abs() / mid * 10_000.0).max((i + 1) as f64);
+        sum += cum / dist_bps;
+    }
+    sum / top.len() as f64
+}
+
+pub fn compute_orderbook_summary(
+    raw_bids: &[OrderbookWall],
+    raw_asks: &[OrderbookWall],
+) -> OrderbookSummaryDto {
+    let best_bid = raw_bids.first().map(|w| w.price).unwrap_or(0.0);
+    let best_ask = raw_asks.first().map(|w| w.price).unwrap_or(0.0);
+    let best_bid_qty = raw_bids.first().map(|w| w.qty).unwrap_or(0.0);
+    let best_ask_qty = raw_asks.first().map(|w| w.qty).unwrap_or(0.0);
+
+    let spread_pct = if best_bid > 0.0 && best_ask > best_bid {
+        (best_ask - best_bid) / best_bid * 100.0
+    } else {
+        0.0
+    };
+
+    let mid = if best_bid > 0.0 && best_ask > best_bid {
+        (best_bid + best_ask) * 0.5
+    } else {
+        0.0
+    };
+
+    let top_qty = best_bid_qty + best_ask_qty;
+    let microprice_dev_bps = if mid > 0.0 && top_qty > 1e-12 {
+        let microprice = (best_ask * best_bid_qty + best_bid * best_ask_qty) / top_qty;
+        (microprice - mid) / mid * 10_000.0
+    } else {
+        0.0
+    };
+
+    let bid_slope = side_depth_slope(raw_bids, mid);
+    let ask_slope = side_depth_slope(raw_asks, mid);
+    let book_slope_ratio = if ask_slope > 1e-12 {
+        (bid_slope / ask_slope).clamp(0.0, 20.0)
+    } else if bid_slope > 1e-12 {
+        20.0
+    } else {
+        1.0
+    };
+
+    let bid_total_try: f64 = raw_bids.iter().map(|w| w.notional_try).sum();
+    let ask_total_try: f64 = raw_asks.iter().map(|w| w.notional_try).sum();
+    let tot = bid_total_try + ask_total_try;
+    let imbalance_pct = if tot > 0.0 {
+        (bid_total_try - ask_total_try) / tot * 100.0
+    } else {
+        0.0
+    };
+
+    let mut top_bids = raw_bids.to_vec();
+    let mut top_asks = raw_asks.to_vec();
+    top_bids.sort_by(|a, b| {
+        b.notional_try
+            .partial_cmp(&a.notional_try)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    top_asks.sort_by(|a, b| {
+        b.notional_try
+            .partial_cmp(&a.notional_try)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    top_bids.truncate(3);
+    top_asks.truncate(3);
+
+    OrderbookSummaryDto {
+        spread_pct,
+        bid_total_try,
+        ask_total_try,
+        imbalance_pct,
+        microprice_dev_bps,
+        book_slope_ratio,
+        top_bids,
+        top_asks,
+    }
+}
+
 pub async fn fetch_orderbook_walls(
     client: &reqwest::Client,
     symbol: &str,
@@ -238,35 +333,9 @@ pub async fn fetch_orderbook_walls(
             })
             .collect()
     };
-    let mut bids = parse_side(&resp.bids);
-    let mut asks = parse_side(&resp.asks);
-    let best_bid = bids.first().map(|w| w.price).unwrap_or(0.0);
-    let best_ask = asks.first().map(|w| w.price).unwrap_or(0.0);
-    let spread_pct = if best_bid > 0.0 && best_ask > best_bid {
-        (best_ask - best_bid) / best_bid * 100.0
-    } else {
-        0.0
-    };
-    let bid_total_try: f64 = bids.iter().map(|w| w.notional_try).sum();
-    let ask_total_try: f64 = asks.iter().map(|w| w.notional_try).sum();
-    let tot = bid_total_try + ask_total_try;
-    let imbalance_pct = if tot > 0.0 {
-        (bid_total_try - ask_total_try) / tot * 100.0
-    } else {
-        0.0
-    };
-    bids.sort_by(|a, b| b.notional_try.partial_cmp(&a.notional_try).unwrap());
-    asks.sort_by(|a, b| b.notional_try.partial_cmp(&a.notional_try).unwrap());
-    bids.truncate(3);
-    asks.truncate(3);
-    Some(OrderbookSummaryDto {
-        spread_pct,
-        bid_total_try,
-        ask_total_try,
-        imbalance_pct,
-        top_bids: bids,
-        top_asks: asks,
-    })
+    let bids = parse_side(&resp.bids);
+    let asks = parse_side(&resp.asks);
+    Some(compute_orderbook_summary(&bids, &asks))
 }
 
 #[cfg(test)]
@@ -292,5 +361,68 @@ mod tests {
         assert_eq!(ta.ribbon, "BULL");
         assert!(ta.rsi14 > 60.0);
         assert!(ta.atr14_pct > 0.0);
+    }
+
+    fn wall(price: f64, qty: f64) -> OrderbookWall {
+        OrderbookWall {
+            price,
+            qty,
+            notional_try: price * qty,
+        }
+    }
+
+    #[test]
+    fn orderbook_summary_computes_microprice_and_slope_ratio() {
+        let sym_bids = vec![
+            wall(99.9, 10.0),
+            wall(99.8, 10.0),
+            wall(99.7, 10.0),
+            wall(99.6, 10.0),
+            wall(99.5, 10.0),
+        ];
+        let sym_asks = vec![
+            wall(100.1, 10.0),
+            wall(100.2, 10.0),
+            wall(100.3, 10.0),
+            wall(100.4, 10.0),
+            wall(100.5, 10.0),
+        ];
+        let sym = compute_orderbook_summary(&sym_bids, &sym_asks);
+        assert!(sym.microprice_dev_bps.abs() < 1e-6);
+        assert!((sym.book_slope_ratio - 1.0).abs() < 0.02);
+
+        let bid_heavy_bids = vec![
+            wall(99.9, 30.0),
+            wall(99.8, 25.0),
+            wall(99.7, 20.0),
+            wall(99.6, 20.0),
+            wall(99.5, 20.0),
+        ];
+        let bh = compute_orderbook_summary(&bid_heavy_bids, &sym_asks);
+        assert!(bh.microprice_dev_bps > 0.0);
+        assert!((bh.microprice_dev_bps - 5.0).abs() < 1e-6);
+        assert!(bh.book_slope_ratio > 1.8);
+
+        let ask_heavy_asks = vec![
+            wall(100.1, 30.0),
+            wall(100.2, 25.0),
+            wall(100.3, 20.0),
+            wall(100.4, 20.0),
+            wall(100.5, 20.0),
+        ];
+        let ah = compute_orderbook_summary(&sym_bids, &ask_heavy_asks);
+        assert!(ah.microprice_dev_bps < 0.0);
+        assert!((ah.microprice_dev_bps + 5.0).abs() < 1e-6);
+        assert!(ah.book_slope_ratio < 0.6);
+    }
+
+    #[test]
+    fn orderbook_summary_handles_empty_book_safely() {
+        let empty = compute_orderbook_summary(&[], &[]);
+        assert_eq!(empty.spread_pct, 0.0);
+        assert_eq!(empty.microprice_dev_bps, 0.0);
+        assert_eq!(empty.book_slope_ratio, 1.0);
+        assert!(empty.top_bids.is_empty());
+        assert!(empty.top_asks.is_empty());
     }
 }

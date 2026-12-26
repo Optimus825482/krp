@@ -1,12 +1,668 @@
 {
-  "trained_at": "2026-12-26 19:51:10",
-  "raw_rows": 608227,
-  "episodes": 116494,
-  "symbols": 273,
-  "oos_auc_fast_riser": 0.7875,
-  "oos_auc_exit_reversal": 0.8723,
-  "oos_auc_15m_up": 0.6639,
-  "oos_auc_15m_dn": 0.7157,
-  "oos_rmse_15m_ret": 1.111,
-  "oos_corr_15m_ret": 0.1457
+  "trained_at": "2026-12-26 23:02:29",
+  "raw_rows": 588800,
+  "episodes": 117118,
+  "symbols": 272,
+  "oos_auc_fast_riser": 0.7864,
+  "oos_auc_exit_reversal": 0.8768,
+  "oos_auc_15m_up": 0.6641,
+  "oos_auc_15m_dn": 0.7151,
+  "oos_rmse_15m_ret": 1.1262,
+  "oos_corr_15m_ret": 0.1379,
+  "purged_kfold": {
+    "n_folds": 5,
+    "purge_sec": 900,
+    "embargo_sec": 300,
+    "min_group_size": 5,
+    "eligible_groups": 9895,
+    "eligible_episodes": 74652,
+    "univ_mean_ret15_pct": -0.0395,
+    "master_15m_up_brier": 0.175,
+    "master_15m_up_bss": 0.0442,
+    "catboost_available": true,
+    "ranker_benchmark": {
+      "raw_score_heuristic": {
+        "ndcg3": 0.5774,
+        "ndcg5": 0.6904,
+        "ndcg10": 0.7903,
+        "rank_ic": 0.0071,
+        "rank_ic_vol": -0.0164,
+        "top1_ret": -0.0052,
+        "top3_ret": -0.0172,
+        "top1_alpha": 0.0343,
+        "top3_alpha": 0.0223
+      },
+      "lgb_rank_xendcg_28": {
+        "ndcg3": 0.6036,
+        "ndcg5": 0.7081,
+        "ndcg10": 0.8033,
+        "rank_ic": 0.0655,
+        "rank_ic_vol": 0.0525,
+        "top1_ret": 0.0393,
+        "top3_ret": 0.031,
+        "top1_alpha": 0.0788,
+        "top3_alpha": 0.0705
+      },
+      "lgb_rank_xendcg_44": {
+        "ndcg3": 0.6031,
+        "ndcg5": 0.7089,
+        "ndcg10": 0.8042,
+        "rank_ic": 0.0637,
+        "rank_ic_vol": 0.0531,
+        "top1_ret": 0.0541,
+        "top3_ret": 0.0174,
+        "top1_alpha": 0.0936,
+        "top3_alpha": 0.0569
+      },
+      "lgb_reg_ret15_28": {
+        "ndcg3": 0.6,
+        "ndcg5": 0.7076,
+        "ndcg10": 0.8018,
+        "rank_ic": 0.065,
+        "rank_ic_vol": 0.049,
+        "top1_ret": 0.06,
+        "top3_ret": 0.041,
+        "top1_alpha": 0.0995,
+        "top3_alpha": 0.0805
+      },
+      "lgb_reg_ret15_44": {
+        "ndcg3": 0.5979,
+        "ndcg5": 0.7062,
+        "ndcg10": 0.8003,
+        "rank_ic": 0.0547,
+        "rank_ic_vol": 0.0408,
+        "top1_ret": 0.048,
+        "top3_ret": 0.0341,
+        "top1_alpha": 0.0875,
+        "top3_alpha": 0.0736
+      },
+      "cb_yetirank_44": {
+        "ndcg3": 0.6082,
+        "ndcg5": 0.7127,
+        "ndcg10": 0.8062,
+        "rank_ic": 0.0748,
+        "rank_ic_vol": 0.0657,
+        "top1_ret": 0.0438,
+        "top3_ret": 0.0213,
+        "top1_alpha": 0.0833,
+        "top3_alpha": 0.0608
+      },
+      "cb_rmse_28": {
+        "ndcg3": 0.6009,
+        "ndcg5": 0.707,
+        "ndcg10": 0.8018,
+        "rank_ic": 0.0647,
+        "rank_ic_vol": 0.0495,
+        "top1_ret": 0.0429,
+        "top3_ret": 0.0353,
+        "top1_alpha": 0.0824,
+        "top3_alpha": 0.0748
+      },
+      "ensemble_lgb_cb": {
+        "ndcg3": 0.6074,
+        "ndcg5": 0.7118,
+        "ndcg10": 0.806,
+        "rank_ic": 0.0731,
+        "rank_ic_vol": 0.0621,
+        "top1_ret": 0.0507,
+        "top3_ret": 0.02,
+        "top1_alpha": 0.0902,
+        "top3_alpha": 0.0595
+      },
+      "ensemble_3way": {
+        "ndcg3": 0.6065,
+        "ndcg5": 0.7111,
+        "ndcg10": 0.8056,
+        "rank_ic": 0.073,
+        "rank_ic_vol": 0.0606,
+        "top1_ret": 0.0556,
+        "top3_ret": 0.0234,
+        "top1_alpha": 0.0951,
+        "top3_alpha": 0.0629
+      }
+    }
+  },
+  "top_ranker": {
+    "model_file": "master_top_ranker.json",
+    "selected_variant": "lgb_rank_xendcg_28",
+    "features": [
+      "score",
+      "ch24",
+      "h60_up",
+      "h60_prob",
+      "rsi14",
+      "adx14",
+      "chop14",
+      "mfi14",
+      "cmf20",
+      "cci20",
+      "vol_zscore_20",
+      "corr_btc_60",
+      "rs_vs_btc_24h",
+      "quote_vol_24h_try",
+      "atr14_pct",
+      "adr14_pct",
+      "dist_ema",
+      "dist_poc_pct",
+      "spot_fut_basis_pct",
+      "funding_rate_pct",
+      "oi_value_usdt",
+      "market_breadth_up_pct",
+      "taker_buy_pct_last",
+      "cvd_20_pct",
+      "sym_hit1_rate",
+      "sym_stop15_rate",
+      "sym_med_mfe_15m",
+      "sym_rev_rate"
+    ],
+    "label_gain": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "target": "ret15 / max(atr14_pct, 0.35)",
+    "score_psi": 0.0646,
+    "ndcg3": 0.6036,
+    "ndcg5": 0.7081,
+    "ndcg10": 0.8033,
+    "rank_ic": 0.0655,
+    "rank_ic_vol": 0.0525,
+    "top1_ret": 0.0393,
+    "top3_ret": 0.031,
+    "top1_alpha": 0.0788,
+    "top3_alpha": 0.0705
+  },
+  "meta_gate": {
+    "model_file": "master_meta_gate.json",
+    "features": [
+      "pred_fast_riser",
+      "pred_exit_reversal",
+      "pred_15m_up",
+      "pred_15m_dn",
+      "pred_15m_ret",
+      "pred_top_ranker",
+      "v6_stop_risk",
+      "atr14_pct",
+      "spread_pct",
+      "market_breadth_up_pct"
+    ],
+    "tb_tp_atr_mult": 1.2,
+    "tb_sl_atr_mult": 1.0,
+    "tb_atr_floor_pct": 0.35,
+    "base_rate": 0.2,
+    "oos_auc": 0.6178,
+    "oos_auc_iso": 0.6128,
+    "brier_score": 0.1558,
+    "brier_ref": 0.16,
+    "brier_skill_score": 0.0265,
+    "brier_score_iso": 0.156,
+    "brier_skill_score_iso": 0.0247,
+    "score_psi": 0.0594,
+    "reliability_bins": [
+      {
+        "bin_lo": 0.0,
+        "bin_hi": 0.1157,
+        "pred_mean": 0.0965,
+        "empirical_rate": 0.0882,
+        "isotonic_rate": 0.0866,
+        "count": 11712
+      },
+      {
+        "bin_lo": 0.1157,
+        "bin_hi": 0.1423,
+        "pred_mean": 0.1298,
+        "empirical_rate": 0.1255,
+        "isotonic_rate": 0.1263,
+        "count": 11712
+      },
+      {
+        "bin_lo": 0.1423,
+        "bin_hi": 0.1621,
+        "pred_mean": 0.1524,
+        "empirical_rate": 0.1579,
+        "isotonic_rate": 0.1549,
+        "count": 11712
+      },
+      {
+        "bin_lo": 0.1621,
+        "bin_hi": 0.1806,
+        "pred_mean": 0.1714,
+        "empirical_rate": 0.1727,
+        "isotonic_rate": 0.1689,
+        "count": 11711
+      },
+      {
+        "bin_lo": 0.1806,
+        "bin_hi": 0.1967,
+        "pred_mean": 0.1888,
+        "empirical_rate": 0.1816,
+        "isotonic_rate": 0.1804,
+        "count": 11712
+      },
+      {
+        "bin_lo": 0.1967,
+        "bin_hi": 0.2138,
+        "pred_mean": 0.2049,
+        "empirical_rate": 0.2011,
+        "isotonic_rate": 0.2017,
+        "count": 11712
+      },
+      {
+        "bin_lo": 0.2138,
+        "bin_hi": 0.2323,
+        "pred_mean": 0.2232,
+        "empirical_rate": 0.2341,
+        "isotonic_rate": 0.2295,
+        "count": 11707
+      },
+      {
+        "bin_lo": 0.2323,
+        "bin_hi": 0.249,
+        "pred_mean": 0.2409,
+        "empirical_rate": 0.2559,
+        "isotonic_rate": 0.2537,
+        "count": 11716
+      },
+      {
+        "bin_lo": 0.249,
+        "bin_hi": 0.2689,
+        "pred_mean": 0.2582,
+        "empirical_rate": 0.2737,
+        "isotonic_rate": 0.2755,
+        "count": 11711
+      },
+      {
+        "bin_lo": 0.2689,
+        "bin_hi": 1.0,
+        "pred_mean": 0.2929,
+        "empirical_rate": 0.3091,
+        "isotonic_rate": 0.3111,
+        "count": 11713
+      }
+    ]
+  },
+  "feature_psi_ref": {
+    "score": {
+      "edges": [
+        1.0,
+        9.0,
+        25.0,
+        40.0,
+        54.0,
+        66.0,
+        77.0,
+        89.0,
+        100.0
+      ],
+      "probs": [
+        0.095007,
+        0.101214,
+        0.099071,
+        0.100121,
+        0.101897,
+        0.096757,
+        0.098772,
+        0.106423,
+        0.086972,
+        0.113766
+      ],
+      "missing_rate": 0.0
+    },
+    "ch24": {
+      "edges": [
+        -1.9,
+        1.0,
+        2.8,
+        4.7,
+        6.7,
+        8.6,
+        10.9,
+        14.7,
+        21.9
+      ],
+      "probs": [
+        0.098704,
+        0.100616,
+        0.096723,
+        0.101026,
+        0.101974,
+        0.100198,
+        0.0975,
+        0.101914,
+        0.100898,
+        0.100446
+      ],
+      "missing_rate": 0.0
+    },
+    "rsi14": {
+      "edges": [
+        39.669998,
+        45.169998,
+        49.310001,
+        53.189999,
+        57.240002,
+        61.43,
+        65.720001,
+        70.440002,
+        76.639999
+      ],
+      "probs": [
+        0.099916,
+        0.10001,
+        0.09978,
+        0.100044,
+        0.100044,
+        0.099985,
+        0.099857,
+        0.100266,
+        0.099925,
+        0.100172
+      ],
+      "missing_rate": 0.0
+    },
+    "adx14": {
+      "edges": [
+        15.21,
+        18.879999,
+        22.290001,
+        25.93,
+        29.799999,
+        33.830002,
+        38.23,
+        43.380001,
+        50.779999
+      ],
+      "probs": [
+        0.099933,
+        0.100053,
+        0.099976,
+        0.100027,
+        0.099925,
+        0.10007,
+        0.099805,
+        0.100155,
+        0.09995,
+        0.100104
+      ],
+      "missing_rate": 0.0
+    },
+    "vol_zscore_20": {
+      "edges": [
+        -1.01,
+        -0.76,
+        -0.6,
+        -0.47,
+        -0.35,
+        -0.19,
+        0.13,
+        0.68,
+        1.73
+      ],
+      "probs": [
+        0.0975,
+        0.102461,
+        0.096621,
+        0.096621,
+        0.099267,
+        0.107225,
+        0.098909,
+        0.100864,
+        0.099908,
+        0.100625
+      ],
+      "missing_rate": 0.0
+    },
+    "atr14_pct": {
+      "edges": [
+        0.13,
+        0.23,
+        0.37,
+        0.52,
+        0.68,
+        0.87,
+        1.15,
+        1.61,
+        2.39
+      ],
+      "probs": [
+        0.092087,
+        0.101411,
+        0.102546,
+        0.101778,
+        0.100104,
+        0.101393,
+        0.097944,
+        0.102358,
+        0.100301,
+        0.100079
+      ],
+      "missing_rate": 0.0
+    },
+    "dist_ema": {
+      "edges": [
+        -1.35,
+        -0.56,
+        -0.06,
+        0.21,
+        0.42,
+        0.64,
+        0.92,
+        1.34,
+        2.25
+      ],
+      "probs": [
+        0.099481,
+        0.099259,
+        0.099703,
+        0.10007,
+        0.099421,
+        0.100172,
+        0.100266,
+        0.099814,
+        0.101684,
+        0.10013
+      ],
+      "missing_rate": 0.0
+    },
+    "spread_pct": {
+      "edges": [
+        0.077,
+        0.1075,
+        0.1352,
+        0.1619,
+        0.2044,
+        0.2519,
+        0.3135,
+        0.4211,
+        0.6265
+      ],
+      "probs": [
+        0.099708,
+        0.100265,
+        0.100015,
+        0.100006,
+        0.0999,
+        0.099833,
+        0.0999,
+        0.100294,
+        0.100063,
+        0.100015
+      ],
+      "missing_rate": 0.111119
+    },
+    "market_breadth_up_pct": {
+      "edges": [
+        16.77,
+        27.879999,
+        34.439999,
+        41.128001,
+        49.299999,
+        58.43,
+        66.900002,
+        75.910004,
+        83.529999
+      ],
+      "probs": [
+        0.099925,
+        0.099797,
+        0.100258,
+        0.100019,
+        0.099993,
+        0.099455,
+        0.100318,
+        0.10013,
+        0.099848,
+        0.100258
+      ],
+      "missing_rate": 0.0
+    },
+    "taker_buy_pct_last": {
+      "edges": [
+        9.93,
+        29.044,
+        39.189999,
+        47.049999,
+        50.0,
+        52.0,
+        60.279999,
+        72.529999,
+        97.949997
+      ],
+      "probs": [
+        0.099925,
+        0.100079,
+        0.099942,
+        0.100044,
+        0.040651,
+        0.159301,
+        0.099925,
+        0.100113,
+        0.099985,
+        0.100036
+      ],
+      "missing_rate": 0.0
+    },
+    "cvd_20_pct": {
+      "edges": [
+        -28.309999,
+        -16.286001,
+        -10.23,
+        -5.95,
+        -2.32,
+        1.33,
+        5.83,
+        12.87,
+        28.363001
+      ],
+      "probs": [
+        0.099993,
+        0.10001,
+        0.099959,
+        0.099805,
+        0.100155,
+        0.099993,
+        0.100044,
+        0.099959,
+        0.100079,
+        0.100002
+      ],
+      "missing_rate": 0.0
+    },
+    "v6_stop_risk": {
+      "edges": [
+        0.008081,
+        0.011383,
+        0.018817,
+        0.031245,
+        0.051925,
+        0.087529,
+        0.14743,
+        0.239578,
+        0.396582
+      ],
+      "probs": [
+        0.099763,
+        0.100241,
+        0.100002,
+        0.099993,
+        0.100002,
+        0.100002,
+        0.099993,
+        0.100002,
+        0.100002,
+        0.100002
+      ],
+      "missing_rate": 0.0
+    },
+    "pred_top_ranker": {
+      "edges": [
+        -0.174802,
+        -0.116949,
+        -0.074244,
+        -0.039821,
+        -0.009743,
+        0.018763,
+        0.048418,
+        0.081561,
+        0.127228
+      ],
+      "probs": [
+        0.100002,
+        0.100002,
+        0.100002,
+        0.099993,
+        0.100002,
+        0.100002,
+        0.099993,
+        0.100002,
+        0.100002,
+        0.100002
+      ],
+      "missing_rate": 0.0
+    },
+    "meta_gate_prob": {
+      "edges": [
+        0.115734,
+        0.142339,
+        0.16209,
+        0.180553,
+        0.196683,
+        0.213818,
+        0.232329,
+        0.249005,
+        0.268911
+      ],
+      "probs": [
+        0.100002,
+        0.100002,
+        0.100002,
+        0.099993,
+        0.100002,
+        0.100002,
+        0.099959,
+        0.100036,
+        0.099993,
+        0.10001
+      ],
+      "missing_rate": 0.0
+    }
+  },
+  "feature_psi_oos_last_fold": {
+    "score": 0.1115,
+    "ch24": 0.2715,
+    "rsi14": 0.0513,
+    "adx14": 0.0493,
+    "vol_zscore_20": 0.0742,
+    "atr14_pct": 0.2114,
+    "dist_ema": 0.0794,
+    "spread_pct": 0.1468,
+    "market_breadth_up_pct": 1.4564,
+    "taker_buy_pct_last": 0.0238,
+    "cvd_20_pct": 0.078,
+    "v6_stop_risk": 0.3153,
+    "pred_top_ranker": 0.0699,
+    "meta_gate_prob": 0.1312
+  }
 }

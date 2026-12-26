@@ -487,6 +487,40 @@ struct ForecastRowDto {
     created_at: String,
 }
 
+fn compute_calibration_and_drift(samples: &[(f64, bool)]) -> (Option<f64>, Option<f64>, &'static str) {
+    let n = samples.len();
+    if n == 0 {
+        return (None, None, "OK");
+    }
+    let mut brier_sum = 0.0_f64;
+    let mut pos_sum = 0.0_f64;
+    for &(pred_up, is_up) in samples {
+        let p = pred_up.clamp(0.0, 1.0);
+        let y = if is_up { 1.0 } else { 0.0 };
+        brier_sum += (p - y).powi(2);
+        pos_sum += y;
+    }
+    let brier = brier_sum / n as f64;
+    let p_bar = pos_sum / n as f64;
+    let brier_ref = p_bar * (1.0 - p_bar);
+    if n < 10 {
+        return (Some(brier), None, "OK");
+    }
+    let bss = if brier_ref > 1e-9 {
+        (1.0 - brier / brier_ref).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let drift_status = if brier >= 0.30 || bss <= -0.10 {
+        "DRIFT"
+    } else if brier >= 0.25 || bss < 0.0 {
+        "WARN"
+    } else {
+        "OK"
+    };
+    (Some(brier), Some(bss), drift_status)
+}
+
 async fn api_ml_status(State(st): State<ServerState>) -> Json<serde_json::Value> {
     let prices = st.rt.last_all_prices.read().await.clone();
     market::evaluate_due_ml_forecasts(st.rt.pool.as_ref(), &prices).await;
@@ -499,6 +533,7 @@ async fn api_ml_status(State(st): State<ServerState>) -> Json<serde_json::Value>
     let mut pending_total = 0i64;
     let mut avg_actual_pct = 0.0_f64;
     let mut mae_pct = 0.0_f64;
+    let mut cal_samples: Vec<(f64, bool)> = Vec::new();
 
     if let Some(pool) = &st.rt.pool {
         if let Ok((tot, hits, avg_act, mae)) = sqlx::query_as::<_, (i64, i64, f64, f64)>(
@@ -511,6 +546,19 @@ async fn api_ml_status(State(st): State<ServerState>) -> Json<serde_json::Value>
             matured_hits = hits;
             avg_actual_pct = avg_act;
             mae_pct = mae;
+        }
+
+        if let Ok(rows) = sqlx::query_as::<_, (f64, f64)>(
+            "SELECT pred_up, actual_pct FROM ml_forecasts_15m WHERE hit IS NOT NULL AND actual_pct IS NOT NULL AND pred_up IS NOT NULL AND created_at >= NOW() - INTERVAL '24 hours' ORDER BY id DESC LIMIT 500",
+        )
+        .fetch_all(pool)
+        .await
+        {
+            cal_samples = rows
+                .into_iter()
+                .filter(|(p, a)| p.is_finite() && a.is_finite())
+                .map(|(p, a)| (p, a >= 0.0))
+                .collect();
         }
 
         pending_total = sqlx::query_scalar::<_, i64>(
@@ -547,6 +595,8 @@ async fn api_ml_status(State(st): State<ServerState>) -> Json<serde_json::Value>
     } else {
         0.0
     };
+    let brier_samples = cal_samples.len() as i64;
+    let (brier_score, brier_skill_score, drift_status) = compute_calibration_and_drift(&cal_samples);
 
     Json(serde_json::json!({
         "meta": meta,
@@ -556,6 +606,10 @@ async fn api_ml_status(State(st): State<ServerState>) -> Json<serde_json::Value>
         "hit_rate_pct": hit_rate,
         "avg_actual_pct": avg_actual_pct,
         "mae_pct": mae_pct,
+        "brier_score": brier_score,
+        "brier_skill_score": brier_skill_score,
+        "drift_status": drift_status,
+        "brier_samples": brier_samples,
         "recent_forecasts": recent_forecasts,
     }))
 }

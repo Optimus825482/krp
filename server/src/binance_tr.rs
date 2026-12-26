@@ -993,6 +993,304 @@ pub async fn limit_buy(
     .await
 }
 
+/// Pure helper: returns `true` when an open maker buy order should be cancelled
+/// because order book imbalance turned toxic (`obi < -0.25`) or wait timed out.
+pub fn should_cancel_maker_for_toxicity(obi: f64, elapsed_ms: u64, max_wait_ms: u64) -> bool {
+    (obi.is_finite() && obi < -0.25) || elapsed_ms >= max_wait_ms
+}
+
+fn build_limit_maker_buy_params(
+    tr_sym: &str,
+    quantity: f64,
+    price: f64,
+    flt: &SymbolFilter,
+) -> Result<Vec<(&'static str, String)>, String> {
+    if !quantity.is_finite() || quantity <= 0.0 {
+        return Err("Alış miktarı sıfırdan büyük olmalı.".to_string());
+    }
+    if !price.is_finite() || price <= 0.0 {
+        return Err("Limit maker fiyatı sıfırdan büyük olmalı.".to_string());
+    }
+    let q_str = format_step(quantity, flt.step_size, true);
+    // Floor buy price to tick_size so a Post-Only bid never rounds up across the spread.
+    let p_str = format_step(price, flt.tick_size, true);
+    if q_str.parse::<f64>().unwrap_or(0.0) <= 0.0 {
+        return Err("Alış miktarı minimum adımın altında.".to_string());
+    }
+    if p_str.parse::<f64>().unwrap_or(0.0) <= 0.0 {
+        return Err("Limit maker fiyatı minimum adımın altında.".to_string());
+    }
+    Ok(vec![
+        ("symbol", tr_sym.to_string()),
+        ("side", "0".to_string()),
+        ("type", "7".to_string()), // Binance TR LIMIT_MAKER (Post-Only)
+        ("quantity", q_str),
+        ("price", p_str),
+    ])
+}
+
+pub async fn limit_maker_buy(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+    quantity: f64,
+    price: f64,
+) -> Result<Value, String> {
+    let tr_sym = to_tr_symbol(symbol);
+    let flt = get_symbol_filter(client, &tr_sym).await;
+    let params = build_limit_maker_buy_params(&tr_sym, quantity, price, &flt)?;
+    signed_request(client, api_key, api_secret, true, "/open/v1/orders", &params).await
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HybridBuyResult {
+    pub mode: &'static str,
+    pub order_id: Option<String>,
+    pub filled_qty: f64,
+    pub cancelled_for_toxicity: bool,
+    pub maker_response: Option<Value>,
+    pub fallback_response: Option<Value>,
+}
+
+fn parse_tr_depth_best_bid_obi(body: &Value) -> Result<(f64, f64), String> {
+    let data = body.get("data").ok_or("Binance TR depth yanıtında data yok.")?;
+    let parse_levels = |key: &str| -> Vec<(f64, f64)> {
+        data.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let arr = row.as_array()?;
+                let p = number(arr.first()?)?;
+                let q = number(arr.get(1)?)?;
+                if p > 0.0 && q >= 0.0 {
+                    Some((p, q))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let bids = parse_levels("bids");
+    let asks = parse_levels("asks");
+    let best_bid = bids
+        .first()
+        .map(|(p, _)| *p)
+        .filter(|p| *p > 0.0)
+        .ok_or("Binance TR best bid bulunamadı.")?;
+    let bid_notional: f64 = bids.iter().take(5).map(|(p, q)| p * q).sum();
+    let ask_notional: f64 = asks.iter().take(5).map(|(p, q)| p * q).sum();
+    let total = bid_notional + ask_notional;
+    let obi = if total > 0.0 {
+        (bid_notional - ask_notional) / total
+    } else {
+        0.0
+    };
+    Ok((best_bid, obi))
+}
+
+async fn fetch_best_bid_and_obi(
+    client: &reqwest::Client,
+    tr_sym: &str,
+) -> Result<(f64, f64), String> {
+    let url = format!("https://www.binance.tr/open/v1/market/depth?symbol={tr_sym}&limit=5");
+    let body: Value = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Binance TR depth hatası: {}", e.without_url()))?
+        .json()
+        .await
+        .map_err(|e| format!("Binance TR depth JSON hatası: {}", e.without_url()))?;
+    parse_tr_depth_best_bid_obi(&body)
+}
+
+async fn query_order_fill_state(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    order_id: &str,
+) -> Option<(i64, f64)> {
+    let detail = signed_request(
+        client,
+        api_key,
+        api_secret,
+        false,
+        "/open/v1/orders/detail",
+        &[("orderId", order_id.to_string())],
+    )
+    .await
+    .ok()?;
+    let data = detail.get("data")?;
+    let status = integer(data.get("status")?)?;
+    let executed_qty = data.get("executedQty").and_then(number).unwrap_or(0.0);
+    Some((status, executed_qty))
+}
+
+/// Join best bid with a Post-Only `LIMIT_MAKER` buy, poll briefly for fill,
+/// cancel if OBI drops below `-0.25` or `max_wait_ms` elapses, and optionally
+/// fall back to a market buy for the unfilled TRY remainder.
+pub async fn execute_hybrid_maker_buy(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+    try_amount: f64,
+    max_wait_ms: u64,
+    allow_market_fallback: bool,
+) -> Result<HybridBuyResult, String> {
+    if !try_amount.is_finite() || try_amount < 15.0 {
+        return Err("Minimum alım tutarı 15 TL olmalıdır.".to_string());
+    }
+    let tr_sym = to_tr_symbol(symbol);
+    let (best_bid, initial_obi) = fetch_best_bid_and_obi(client, &tr_sym).await?;
+
+    if should_cancel_maker_for_toxicity(initial_obi, 0, max_wait_ms) {
+        let toxic = initial_obi.is_finite() && initial_obi < -0.25;
+        if allow_market_fallback {
+            let fb = market_buy(client, api_key, api_secret, symbol, try_amount).await?;
+            return Ok(HybridBuyResult {
+                mode: "MARKET_FALLBACK",
+                order_id: None,
+                filled_qty: 0.0,
+                cancelled_for_toxicity: toxic,
+                maker_response: None,
+                fallback_response: Some(fb),
+            });
+        }
+        return Ok(HybridBuyResult {
+            mode: "MAKER_CANCELLED",
+            order_id: None,
+            filled_qty: 0.0,
+            cancelled_for_toxicity: toxic,
+            maker_response: None,
+            fallback_response: None,
+        });
+    }
+
+    let target_qty = try_amount / best_bid;
+    let maker_resp = match limit_maker_buy(client, api_key, api_secret, symbol, target_qty, best_bid).await {
+        Ok(v) => v,
+        Err(err) => {
+            if allow_market_fallback {
+                let fb = market_buy(client, api_key, api_secret, symbol, try_amount).await?;
+                return Ok(HybridBuyResult {
+                    mode: "MARKET_FALLBACK",
+                    order_id: None,
+                    filled_qty: 0.0,
+                    cancelled_for_toxicity: false,
+                    maker_response: None,
+                    fallback_response: Some(fb),
+                });
+            }
+            return Err(err);
+        }
+    };
+
+    let order_id = maker_resp
+        .get("data")
+        .and_then(|d| d.get("orderId"))
+        .and_then(integer)
+        .filter(|id| *id > 0)
+        .map(|id| id.to_string());
+
+    let Some(oid) = order_id.clone() else {
+        return Ok(HybridBuyResult {
+            mode: "MAKER_SUBMITTED",
+            order_id: None,
+            filled_qty: 0.0,
+            cancelled_for_toxicity: false,
+            maker_response: Some(maker_resp),
+            fallback_response: None,
+        });
+    };
+
+    let start = std::time::Instant::now();
+    let poll_step_ms = 500u64;
+    let mut filled_qty = 0.0_f64;
+    let mut cancelled_for_toxicity = false;
+
+    loop {
+        if let Some((status, exec_qty)) =
+            query_order_fill_state(client, api_key, api_secret, &oid).await
+        {
+            filled_qty = exec_qty.max(filled_qty);
+            if status == 2 || filled_qty >= target_qty * 0.999 {
+                return Ok(HybridBuyResult {
+                    mode: "MAKER_FILLED",
+                    order_id,
+                    filled_qty,
+                    cancelled_for_toxicity: false,
+                    maker_response: Some(maker_resp),
+                    fallback_response: None,
+                });
+            }
+            if matches!(status, 3 | 6) {
+                break;
+            }
+        }
+
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let live_obi = fetch_best_bid_and_obi(client, &tr_sym)
+            .await
+            .map(|(_, o)| o)
+            .unwrap_or(0.0);
+
+        if should_cancel_maker_for_toxicity(live_obi, elapsed_ms, max_wait_ms) {
+            cancelled_for_toxicity = live_obi.is_finite() && live_obi < -0.25;
+            let _ = cancel_order(client, api_key, api_secret, symbol, &oid).await;
+            if let Some((_, exec_qty)) =
+                query_order_fill_state(client, api_key, api_secret, &oid).await
+            {
+                filled_qty = exec_qty.max(filled_qty);
+            }
+            break;
+        }
+
+        let sleep_ms = poll_step_ms.min(max_wait_ms.saturating_sub(elapsed_ms).max(50));
+        tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+    }
+
+    if filled_qty >= target_qty * 0.999 {
+        return Ok(HybridBuyResult {
+            mode: "MAKER_FILLED",
+            order_id,
+            filled_qty,
+            cancelled_for_toxicity,
+            maker_response: Some(maker_resp),
+            fallback_response: None,
+        });
+    }
+
+    let remaining_try = (try_amount - filled_qty * best_bid).max(0.0);
+    if allow_market_fallback && remaining_try >= 15.0 {
+        let fb = market_buy(client, api_key, api_secret, symbol, remaining_try).await?;
+        let mode = if filled_qty > 0.0 {
+            "MAKER_PARTIAL_MARKET"
+        } else {
+            "MARKET_FALLBACK"
+        };
+        return Ok(HybridBuyResult {
+            mode,
+            order_id,
+            filled_qty,
+            cancelled_for_toxicity,
+            maker_response: Some(maker_resp),
+            fallback_response: Some(fb),
+        });
+    }
+
+    Ok(HybridBuyResult {
+        mode: "MAKER_CANCELLED",
+        order_id,
+        filled_qty,
+        cancelled_for_toxicity,
+        maker_response: Some(maker_resp),
+        fallback_response: None,
+    })
+}
+
 pub async fn limit_sell(
     client: &reqwest::Client,
     api_key: &str,
@@ -1187,5 +1485,60 @@ mod tests {
         let avg2 = compute_avg_cost_from_fills(&mut partial, 50.0).unwrap();
         // 30 * 2.0 + 20 * 1.5 = 90 / 50 = 1.8
         assert!((avg2 - 1.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn toxicity_cancel_helper_boundaries() {
+        use super::should_cancel_maker_for_toxicity;
+        assert!(should_cancel_maker_for_toxicity(-0.26, 0, 3000));
+        assert!(!should_cancel_maker_for_toxicity(-0.25, 0, 3000));
+        assert!(!should_cancel_maker_for_toxicity(0.15, 1000, 3000));
+        assert!(should_cancel_maker_for_toxicity(0.15, 3000, 3000));
+        assert!(should_cancel_maker_for_toxicity(0.50, 3500, 3000));
+        assert!(!should_cancel_maker_for_toxicity(f64::NAN, 500, 3000));
+        assert!(should_cancel_maker_for_toxicity(f64::NAN, 3000, 3000));
+    }
+
+    #[test]
+    fn limit_maker_buy_params_use_type_7_and_floor_price() {
+        use super::{build_limit_maker_buy_params, SymbolFilter};
+        let flt = SymbolFilter {
+            step_size: 0.1,
+            tick_size: 0.01,
+        };
+        let params = build_limit_maker_buy_params("BTC_TRY", 1.29, 100.019, &flt).unwrap();
+        let find = |k: &str| params.iter().find(|(pk, _)| *pk == k).map(|(_, v)| v.as_str());
+        assert_eq!(find("symbol"), Some("BTC_TRY"));
+        assert_eq!(find("side"), Some("0"));
+        assert_eq!(find("type"), Some("7"));
+        assert_eq!(find("quantity"), Some("1.2"));
+        assert_eq!(find("price"), Some("100.01"));
+
+        assert!(build_limit_maker_buy_params("BTC_TRY", 0.0, 100.0, &flt).is_err());
+        assert!(build_limit_maker_buy_params("BTC_TRY", 1.0, -5.0, &flt).is_err());
+        assert!(build_limit_maker_buy_params("BTC_TRY", 0.05, 100.0, &flt).is_err());
+    }
+
+    #[test]
+    fn parse_tr_depth_best_bid_obi_computes_bid_and_imbalance() {
+        use super::parse_tr_depth_best_bid_obi;
+        use serde_json::json;
+
+        let body = json!({
+            "code": 0,
+            "data": {
+                "bids": [["100.0", "3.0"], ["99.5", "1.0"]],
+                "asks": [["100.5", "1.0"], ["101.0", "1.0"]]
+            }
+        });
+        let (bid, obi) = parse_tr_depth_best_bid_obi(&body).unwrap();
+        assert!((bid - 100.0).abs() < 1e-9);
+        let expected_bid = 300.0 + 99.5;
+        let expected_ask = 100.5 + 101.0;
+        let expected_obi = (expected_bid - expected_ask) / (expected_bid + expected_ask);
+        assert!((obi - expected_obi).abs() < 1e-9);
+
+        let empty = json!({"code": 0, "data": {"bids": [], "asks": []}});
+        assert!(parse_tr_depth_best_bid_obi(&empty).is_err());
     }
 }

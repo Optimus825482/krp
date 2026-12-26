@@ -80,6 +80,7 @@ struct BookTicker {
 pub struct RealAutoState {
     pub enabled: bool,
     pub alloc_pct: f64,
+    pub prefer_maker: bool,
     pub last_scan_msg: Option<String>,
     pub last_opened: Vec<String>,
     pub entry_cfg: crate::paper::EntryGateConfig,
@@ -90,6 +91,7 @@ impl Default for RealAutoState {
         Self {
             enabled: false,
             alloc_pct: 25.0,
+            prefer_maker: false,
             last_scan_msg: None,
             last_opened: Vec::new(),
             entry_cfg: crate::paper::EntryGateConfig::default(),
@@ -1215,13 +1217,43 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
 
 const REAL_AUTO_MIN_TRY: f64 = 250.0;
 const REAL_AUTO_MAX_POS: usize = 3;
+const HYBRID_MAKER_MAX_WAIT_MS: u64 = 4_000;
+
+/// Optional spot buy helper that routes through Binance TR post-only `LIMIT_MAKER`
+/// with toxicity cancel + market fallback when `prefer_maker` is true, and keeps
+/// `market_buy` as the exact default otherwise.
+pub async fn buy_spot_prefer_maker(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+    try_amount: f64,
+    prefer_maker: bool,
+) -> Result<String, String> {
+    if prefer_maker {
+        let res = crate::binance_tr::execute_hybrid_maker_buy(
+            client,
+            api_key,
+            api_secret,
+            symbol,
+            try_amount,
+            HYBRID_MAKER_MAX_WAIT_MS,
+            true,
+        )
+        .await?;
+        Ok(res.mode.to_string())
+    } else {
+        crate::binance_tr::market_buy(client, api_key, api_secret, symbol, try_amount).await?;
+        Ok("MARKET".to_string())
+    }
+}
 
 pub async fn execute_real_auto_entries(
     rt: &Arc<AppRuntime>,
 ) -> Result<(Vec<String>, String), String> {
-    let (enabled, alloc_pct, entry_cfg) = {
+    let (enabled, alloc_pct, prefer_maker, entry_cfg) = {
         let st = rt.real_auto.read().await;
-        (st.enabled, st.alloc_pct, st.entry_cfg.clone())
+        (st.enabled, st.alloc_pct, st.prefer_maker, st.entry_cfg.clone())
     };
     if !enabled {
         return Err("Gerçek hesap otonom sistemi kapalı.".to_string());
@@ -1286,16 +1318,17 @@ pub async fn execute_real_auto_entries(
         if alloc < REAL_AUTO_MIN_TRY {
             break;
         }
-        match crate::binance_tr::market_buy(
+        match buy_spot_prefer_maker(
             &rt.client,
             &settings.binance_tr_api_key,
             &settings.binance_tr_api_secret,
             &norm,
             alloc,
+            prefer_maker,
         )
         .await
         {
-            Ok(_) => {
+            Ok(_mode) => {
                 held_symbols.insert(norm.clone());
                 free_try = (free_try - alloc).max(0.0);
                 opened.push(norm);
@@ -1504,10 +1537,20 @@ mod tests {
     fn real_auto_defaults_disabled_and_clamps_alloc() {
         let mut st = RealAutoState::default();
         assert!(!st.enabled);
+        assert!(!st.prefer_maker);
         assert_eq!(st.alloc_pct, 25.0);
         st.set_alloc_pct(1.0);
         assert_eq!(st.alloc_pct, 5.0);
         st.set_alloc_pct(150.0);
         assert_eq!(st.alloc_pct, 90.0);
+    }
+
+    #[tokio::test]
+    async fn buy_spot_prefer_maker_rejects_sub_minimum_amount() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = super::buy_spot_prefer_maker(&client, "k", "s", "ETHTRY", 10.0, true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("15 TL"), "unexpected error: {err}");
     }
 }
