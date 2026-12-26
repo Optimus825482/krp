@@ -25,6 +25,7 @@ export interface ChartIndicator {
   period2?: number;
   period3?: number;
   mult?: number;
+  lineWidth?: 1 | 2 | 3 | 4;
 }
 
 export interface LinePoint {
@@ -42,13 +43,13 @@ export const INDICATOR_CATALOG: Array<{
     kind: 'ema',
     label: 'EMA (Üssel Ort.)',
     placement: 'overlay',
-    defaults: { kind: 'ema', placement: 'overlay', visible: true, color: '#F0B90B', period: 9 },
+    defaults: { kind: 'ema', placement: 'overlay', visible: true, color: '#F0B90B', period: 9, lineWidth: 1 },
   },
   {
     kind: 'sma',
     label: 'SMA (Basit Ort.)',
     placement: 'overlay',
-    defaults: { kind: 'sma', placement: 'overlay', visible: true, color: '#38BDF8', period: 20 },
+    defaults: { kind: 'sma', placement: 'overlay', visible: true, color: '#38BDF8', period: 20, lineWidth: 1 },
   },
   {
     kind: 'bb',
@@ -61,19 +62,20 @@ export const INDICATOR_CATALOG: Array<{
       color: '#A855F7',
       period: 20,
       mult: 2,
+      lineWidth: 1,
     },
   },
   {
     kind: 'vwap',
     label: 'VWAP',
     placement: 'overlay',
-    defaults: { kind: 'vwap', placement: 'overlay', visible: true, color: '#EC4899', period: 50 },
+    defaults: { kind: 'vwap', placement: 'overlay', visible: true, color: '#EC4899', period: 50, lineWidth: 1 },
   },
   {
     kind: 'rsi',
     label: 'RSI (Alt Pane)',
     placement: 'pane',
-    defaults: { kind: 'rsi', placement: 'pane', visible: true, color: '#A855F7', period: 14 },
+    defaults: { kind: 'rsi', placement: 'pane', visible: true, color: '#A855F7', period: 14, lineWidth: 1 },
   },
   {
     kind: 'macd',
@@ -88,6 +90,7 @@ export const INDICATOR_CATALOG: Array<{
       period: 12,
       period2: 26,
       period3: 9,
+      lineWidth: 1,
     },
   },
   {
@@ -102,26 +105,27 @@ export const INDICATOR_CATALOG: Array<{
       color2: '#F0B90B',
       period: 14,
       period2: 3,
+      lineWidth: 1,
     },
   },
   {
     kind: 'adx',
     label: 'ADX (Alt Pane)',
     placement: 'pane',
-    defaults: { kind: 'adx', placement: 'pane', visible: true, color: '#F59E0B', period: 14 },
+    defaults: { kind: 'adx', placement: 'pane', visible: true, color: '#F59E0B', period: 14, lineWidth: 1 },
   },
   {
     kind: 'atr',
     label: 'ATR % (Alt Pane)',
     placement: 'pane',
-    defaults: { kind: 'atr', placement: 'pane', visible: true, color: '#06B6D4', period: 14 },
+    defaults: { kind: 'atr', placement: 'pane', visible: true, color: '#06B6D4', period: 14, lineWidth: 1 },
   },
 ];
 
 export const DEFAULT_INDICATORS: ChartIndicator[] = [
-  { id: 'ema-9', kind: 'ema', placement: 'overlay', visible: true, color: '#F0B90B', period: 9 },
-  { id: 'ema-20', kind: 'ema', placement: 'overlay', visible: true, color: '#38BDF8', period: 20 },
-  { id: 'rsi-14', kind: 'rsi', placement: 'pane', visible: true, color: '#A855F7', period: 14 },
+  { id: 'ema-9', kind: 'ema', placement: 'overlay', visible: true, color: '#F0B90B', period: 9, lineWidth: 1 },
+  { id: 'ema-20', kind: 'ema', placement: 'overlay', visible: true, color: '#38BDF8', period: 20, lineWidth: 1 },
+  { id: 'rsi-14', kind: 'rsi', placement: 'pane', visible: true, color: '#A855F7', period: 14, lineWidth: 1 },
 ];
 
 const STORAGE_KEY = 'csp_chart_indicators_v1';

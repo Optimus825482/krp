@@ -9,6 +9,7 @@ import {
   type IChartApi,
   type IPriceLine,
   type ISeriesApi,
+  type LineWidth,
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { Bot, Clock, Eye, EyeOff, Palette, Plus, RotateCcw, Search, Settings2, X, Zap } from 'lucide-react';
@@ -406,19 +407,20 @@ export function ChartView() {
 
     // Pane 0 Overlays
     for (const ind of indicators.filter((i) => i.visible && i.placement === 'overlay')) {
+      const lw = (ind.lineWidth ?? 1) as LineWidth;
       if (ind.kind === 'ema') {
-        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, 0);
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: lw, title: formatIndicatorTitle(ind) }, 0);
         updaters.push((cs) => s.setData(calcEma(cs, ind.period)));
       } else if (ind.kind === 'sma') {
-        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, 0);
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: lw, title: formatIndicatorTitle(ind) }, 0);
         updaters.push((cs) => s.setData(calcSma(cs, ind.period)));
       } else if (ind.kind === 'vwap') {
-        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: 'VWAP' }, 0);
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: lw, title: 'VWAP' }, 0);
         updaters.push((cs) => s.setData(calcVwap(cs)));
       } else if (ind.kind === 'bb') {
-        const su = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: `${formatIndicatorTitle(ind)} Üst` }, 0);
-        const sm = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, lineStyle: 2 }, 0);
-        const sl = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1 }, 0);
+        const su = chart.addSeries(LineSeries, { color: ind.color, lineWidth: lw, title: `${formatIndicatorTitle(ind)} Üst` }, 0);
+        const sm = chart.addSeries(LineSeries, { color: ind.color, lineWidth: lw, lineStyle: 2 }, 0);
+        const sl = chart.addSeries(LineSeries, { color: ind.color, lineWidth: lw }, 0);
         updaters.push((cs) => {
           const bb = calcBollinger(cs, ind.period, ind.mult ?? 2);
           su.setData(bb.upper);
@@ -431,15 +433,16 @@ export function ChartView() {
     // Alt Paneler (Pane 1..N)
     visiblePanes.forEach((ind, idx) => {
       const paneIdx = idx + 1;
+      const lw = (ind.lineWidth ?? 1) as LineWidth;
       if (ind.kind === 'rsi') {
-        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: lw, title: formatIndicatorTitle(ind) }, paneIdx);
         s.createPriceLine({ price: 70, color: 'rgba(246,70,93,0.45)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
         s.createPriceLine({ price: 30, color: 'rgba(14,203,129,0.45)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
         updaters.push((cs) => s.setData(calcRsi(cs, ind.period)));
       } else if (ind.kind === 'macd') {
         const h = chart.addSeries(HistogramSeries, { title: formatIndicatorTitle(ind) }, paneIdx);
-        const ml = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1 }, paneIdx);
-        const sl = chart.addSeries(LineSeries, { color: ind.color2 ?? '#F97316', lineWidth: 1 }, paneIdx);
+        const ml = chart.addSeries(LineSeries, { color: ind.color, lineWidth: lw }, paneIdx);
+        const sl = chart.addSeries(LineSeries, { color: ind.color2 ?? '#F97316', lineWidth: lw }, paneIdx);
         updaters.push((cs) => {
           const m = calcMacd(cs, ind.period, ind.period2 ?? 26, ind.period3 ?? 9);
           h.setData(m.hist);
@@ -447,8 +450,8 @@ export function ChartView() {
           sl.setData(m.signal);
         });
       } else if (ind.kind === 'stoch') {
-        const sk = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
-        const sd = chart.addSeries(LineSeries, { color: ind.color2 ?? '#F0B90B', lineWidth: 1 }, paneIdx);
+        const sk = chart.addSeries(LineSeries, { color: ind.color, lineWidth: lw, title: formatIndicatorTitle(ind) }, paneIdx);
+        const sd = chart.addSeries(LineSeries, { color: ind.color2 ?? '#F0B90B', lineWidth: lw }, paneIdx);
         sk.createPriceLine({ price: 80, color: 'rgba(246,70,93,0.4)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
         sk.createPriceLine({ price: 20, color: 'rgba(14,203,129,0.4)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
         updaters.push((cs) => {
@@ -457,11 +460,11 @@ export function ChartView() {
           sd.setData(st.d);
         });
       } else if (ind.kind === 'adx') {
-        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: lw, title: formatIndicatorTitle(ind) }, paneIdx);
         s.createPriceLine({ price: 25, color: 'rgba(240,185,11,0.5)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
         updaters.push((cs) => s.setData(calcAdx(cs, ind.period)));
       } else if (ind.kind === 'atr') {
-        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: lw, title: formatIndicatorTitle(ind) }, paneIdx);
         updaters.push((cs) => s.setData(calcAtrPct(cs, ind.period)));
       }
     });
@@ -921,6 +924,28 @@ export function ChartView() {
               />
             </label>
           )}
+          <div className="flex items-center gap-1 text-[var(--muted)]">
+            <span>Kalınlık</span>
+            <div className="inline-flex rounded border border-[var(--border)] bg-[var(--bg)] p-0.5">
+              {([1, 2, 3, 4] as const).map((w) => {
+                const active = (editingInd.lineWidth ?? 1) === w;
+                return (
+                  <button
+                    key={w}
+                    type="button"
+                    onClick={() => patchIndicator(editingInd.id, { lineWidth: w })}
+                    className={`px-2 py-0.5 rounded font-mono text-[11px] transition-colors ${
+                      active
+                        ? 'bg-[#F0B90B] text-black font-bold'
+                        : 'text-[var(--muted)] hover:text-[var(--text)]'
+                    }`}
+                  >
+                    {w}px
+                  </button>
+                );
+              })}
+            </div>
+          </div>
           <button onClick={() => setEditingId(null)} className="ml-auto text-xs text-[var(--muted)]">
             Kapat
           </button>
