@@ -7,9 +7,27 @@ import {
   createChart,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import { Bot, Zap } from 'lucide-react';
+import { Bot, Eye, EyeOff, Plus, RotateCcw, Settings2, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
 import type { KlineCandleDto } from '../types';
+import {
+  DEFAULT_INDICATORS,
+  INDICATOR_CATALOG,
+  calcAdx,
+  calcAtrPct,
+  calcBollinger,
+  calcEma,
+  calcMacd,
+  calcRsi,
+  calcSma,
+  calcStoch,
+  calcVwap,
+  formatIndicatorTitle,
+  loadSavedIndicators,
+  saveIndicators,
+  type ChartIndicator,
+  type IndicatorKind,
+} from '../lib/indicators';
 
 const INTERVALS = ['1m', '5m', '15m', '1h', '4h'] as const;
 
@@ -38,15 +56,6 @@ interface TaData {
   };
 }
 
-function calcEma(candles: KlineCandleDto[], period: number) {
-  const k = 2 / (period + 1);
-  let prev = candles[0]?.close ?? 0;
-  return candles.map((c, idx) => {
-    prev = idx === 0 ? c.close : c.close * k + prev * (1 - k);
-    return { time: c.time as UTCTimestamp, value: prev };
-  });
-}
-
 export function ChartView() {
   const symbol = useAppStore((s) => s.selectedSymbol);
   const snapshot = useAppStore((s) => s.snapshot);
@@ -59,12 +68,40 @@ export function ChartView() {
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
+
+  const [indicators, setIndicators] = useState<ChartIndicator[]>(() => loadSavedIndicators());
+  const [showPicker, setShowPicker] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const row = useMemo(
     () => snapshot?.rows.find((r) => r.symbol === symbol),
     [snapshot, symbol]
   );
+
+  function updateIndicators(next: ChartIndicator[]) {
+    setIndicators(next);
+    saveIndicators(next);
+  }
+
+  function addIndicator(kind: IndicatorKind) {
+    const spec = INDICATOR_CATALOG.find((c) => c.kind === kind);
+    if (!spec) return;
+    const id = `${kind}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const next: ChartIndicator = { id, ...spec.defaults };
+    updateIndicators([...indicators, next]);
+    setEditingId(id);
+    setShowPicker(false);
+  }
+
+  function patchIndicator(id: string, patch: Partial<ChartIndicator>) {
+    updateIndicators(indicators.map((ind) => (ind.id === id ? { ...ind, ...patch } : ind)));
+  }
+
+  function removeIndicator(id: string) {
+    if (editingId === id) setEditingId(null);
+    updateIndicators(indicators.filter((ind) => ind.id !== id));
+  }
 
   useEffect(() => {
     let alive = true;
@@ -73,7 +110,7 @@ export function ChartView() {
       setErr(null);
       try {
         const [kRes, taRes] = await Promise.all([
-          fetch(`/api/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=160`),
+          fetch(`/api/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=180`),
           fetch(`/api/ta?symbol=${encodeURIComponent(symbol)}&interval=${interval}`),
         ]);
         if (!kRes.ok) throw new Error('Mum verisi alınamadı');
@@ -101,6 +138,10 @@ export function ChartView() {
     const el = containerRef.current;
     if (!el || candles.length === 0) return;
 
+    const visiblePanes = indicators.filter((i) => i.visible && i.placement === 'pane');
+    const baseHeight = window.innerWidth < 640 ? 290 : 380;
+    const totalHeight = baseHeight + visiblePanes.length * 115;
+
     const isLight = theme === 'light';
     const chart = createChart(el, {
       layout: {
@@ -112,18 +153,19 @@ export function ChartView() {
         horzLines: { color: isLight ? '#EEF1F6' : '#171C24' },
       },
       width: el.clientWidth,
-      height: window.innerWidth < 640 ? 300 : 410,
+      height: totalHeight,
       timeScale: { timeVisible: true, borderColor: isLight ? '#DCE1E8' : '#232A35' },
       rightPriceScale: { borderColor: isLight ? '#DCE1E8' : '#232A35' },
     });
 
+    // Pane 0: Mum + Hacim
     const candleSeries = chart.addSeries(CandlestickSeries, {
       upColor: '#0ECB81',
       downColor: '#F6465D',
       borderVisible: false,
       wickUpColor: '#0ECB81',
       wickDownColor: '#F6465D',
-    });
+    }, 0);
     candleSeries.setData(
       candles.map((c) => ({
         time: c.time as UTCTimestamp,
@@ -137,20 +179,72 @@ export function ChartView() {
     const volSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
       priceScaleId: '',
-    });
-    volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+    }, 0);
+    volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
     volSeries.setData(
       candles.map((c) => ({
         time: c.time as UTCTimestamp,
         value: c.volume,
-        color: c.close >= c.open ? 'rgba(14,203,129,0.28)' : 'rgba(246,70,93,0.28)',
+        color: c.close >= c.open ? 'rgba(14,203,129,0.26)' : 'rgba(246,70,93,0.26)',
       }))
     );
 
-    const ema9 = chart.addSeries(LineSeries, { color: '#F0B90B', lineWidth: 1 });
-    ema9.setData(calcEma(candles, 9));
-    const ema20 = chart.addSeries(LineSeries, { color: '#38BDF8', lineWidth: 1 });
-    ema20.setData(calcEma(candles, 20));
+    // Pane 0 Overlays
+    for (const ind of indicators.filter((i) => i.visible && i.placement === 'overlay')) {
+      if (ind.kind === 'ema') {
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, 0);
+        s.setData(calcEma(candles, ind.period));
+      } else if (ind.kind === 'sma') {
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, 0);
+        s.setData(calcSma(candles, ind.period));
+      } else if (ind.kind === 'vwap') {
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: 'VWAP' }, 0);
+        s.setData(calcVwap(candles));
+      } else if (ind.kind === 'bb') {
+        const bb = calcBollinger(candles, ind.period, ind.mult ?? 2);
+        const su = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: `${formatIndicatorTitle(ind)} Üst` }, 0);
+        const sm = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, lineStyle: 2 }, 0);
+        const sl = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1 }, 0);
+        su.setData(bb.upper);
+        sm.setData(bb.middle);
+        sl.setData(bb.lower);
+      }
+    }
+
+    // Alt Paneler (Pane 1..N)
+    visiblePanes.forEach((ind, idx) => {
+      const paneIdx = idx + 1;
+      if (ind.kind === 'rsi') {
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
+        s.setData(calcRsi(candles, ind.period));
+        s.createPriceLine({ price: 70, color: 'rgba(246,70,93,0.45)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
+        s.createPriceLine({ price: 30, color: 'rgba(14,203,129,0.45)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
+      } else if (ind.kind === 'macd') {
+        const m = calcMacd(candles, ind.period, ind.period2 ?? 26, ind.period3 ?? 9);
+        const h = chart.addSeries(HistogramSeries, { title: formatIndicatorTitle(ind) }, paneIdx);
+        h.setData(m.hist);
+        const ml = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1 }, paneIdx);
+        ml.setData(m.macd);
+        const sl = chart.addSeries(LineSeries, { color: ind.color2 ?? '#F97316', lineWidth: 1 }, paneIdx);
+        sl.setData(m.signal);
+      } else if (ind.kind === 'stoch') {
+        const st = calcStoch(candles, ind.period, ind.period2 ?? 3);
+        const sk = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
+        sk.setData(st.k);
+        const sd = chart.addSeries(LineSeries, { color: ind.color2 ?? '#F0B90B', lineWidth: 1 }, paneIdx);
+        sd.setData(st.d);
+        sk.createPriceLine({ price: 80, color: 'rgba(246,70,93,0.4)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
+        sk.createPriceLine({ price: 20, color: 'rgba(14,203,129,0.4)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
+      } else if (ind.kind === 'adx') {
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
+        s.setData(calcAdx(candles, ind.period));
+        s.createPriceLine({ price: 25, color: 'rgba(240,185,11,0.5)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
+      } else if (ind.kind === 'atr') {
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
+        s.setData(calcAtrPct(candles, ind.period));
+      }
+    });
+
     chart.timeScale().fitContent();
 
     const ro = new ResizeObserver(() => {
@@ -161,7 +255,7 @@ export function ChartView() {
       ro.disconnect();
       chart.remove();
     };
-  }, [candles, theme]);
+  }, [candles, theme, indicators]);
 
   async function quickRotate() {
     setActionMsg('Rotasyon emri gönderiliyor...');
@@ -174,8 +268,11 @@ export function ChartView() {
     setActionMsg(d.ok ? d.message : d.error || 'İşlem başarısız');
   }
 
+  const editingInd = indicators.find((i) => i.id === editingId) ?? null;
+
   return (
     <div className="space-y-3">
+      {/* Üst Sembol & Periyot Barı */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
         <div className="flex items-center gap-2">
           <select
@@ -211,6 +308,13 @@ export function ChartView() {
             </button>
           ))}
           <button
+            onClick={() => setShowPicker((v) => !v)}
+            className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs font-semibold text-[var(--gold)] flex items-center gap-1"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            İndikatör Ekle
+          </button>
+          <button
             onClick={quickRotate}
             className="touch-target rounded bg-[#0ECB81] px-2.5 py-1 text-xs font-semibold text-[#0B0E11] flex items-center gap-1"
           >
@@ -226,6 +330,175 @@ export function ChartView() {
           </button>
         </div>
       </div>
+
+      {/* İndikatör Seçici Paneli */}
+      {showPicker && (
+        <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2.5">
+          <div className="flex items-center justify-between text-xs font-bold text-[var(--text)]">
+            <span>İNDİKATÖR EKLE (İstediğiniz Kadar Ekleyebilirsiniz)</span>
+            <button onClick={() => updateIndicators(DEFAULT_INDICATORS)} className="text-[11px] text-[var(--muted)] flex items-center gap-1">
+              <RotateCcw className="w-3 h-3" />
+              Varsayılana Sıfırla
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+            <div>
+              <div className="text-[10px] font-semibold text-[var(--muted)] mb-1">GRAFİK ÜZERİ (OVERLAY)</div>
+              <div className="flex flex-wrap gap-1.5">
+                {INDICATOR_CATALOG.filter((c) => c.placement === 'overlay').map((c) => (
+                  <button
+                    key={c.kind}
+                    onClick={() => addIndicator(c.kind)}
+                    className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs text-[var(--text)] hover:border-[#F0B90B]"
+                  >
+                    + {c.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] font-semibold text-[var(--muted)] mb-1">ALT PANE (AYRI GRAFİK)</div>
+              <div className="flex flex-wrap gap-1.5">
+                {INDICATOR_CATALOG.filter((c) => c.placement === 'pane').map((c) => (
+                  <button
+                    key={c.kind}
+                    onClick={() => addIndicator(c.kind)}
+                    className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs text-[var(--text)] hover:border-[#F0B90B]"
+                  >
+                    + {c.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Aktif İndikatör Rozetleri */}
+      {indicators.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {indicators.map((ind) => (
+            <div
+              key={ind.id}
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] ${
+                editingId === ind.id
+                  ? 'border-[#F0B90B] bg-[#F0B90B]/15 text-[var(--text)]'
+                  : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text)]'
+              } ${!ind.visible ? 'opacity-50' : ''}`}
+            >
+              <span className="w-2 h-2 rounded-full" style={{ backgroundColor: ind.color }} />
+              <span className="font-mono font-semibold">{formatIndicatorTitle(ind)}</span>
+              <span className="text-[9px] text-[var(--muted)]">
+                {ind.placement === 'overlay' ? 'Üst' : 'Pane'}
+              </span>
+              <button
+                onClick={() => patchIndicator(ind.id, { visible: !ind.visible })}
+                title={ind.visible ? 'Gizle' : 'Göster'}
+                className="p-0.5 text-[var(--muted)] hover:text-[var(--text)]"
+              >
+                {ind.visible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+              </button>
+              <button
+                onClick={() => setEditingId(editingId === ind.id ? null : ind.id)}
+                title="Ayarlar"
+                className="p-0.5 text-[var(--gold)]"
+              >
+                <Settings2 className="w-3 h-3" />
+              </button>
+              <button
+                onClick={() => removeIndicator(ind.id)}
+                title="Kaldır"
+                className="p-0.5 text-[var(--muted)] hover:text-[var(--red)]"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Seçili İndikatör Ayar Paneli */}
+      {editingInd && (
+        <div className="rounded-lg border border-[#F0B90B]/50 bg-[var(--surface)] p-3 flex flex-wrap items-center gap-3 text-xs">
+          <span className="font-bold text-[var(--gold)]">{formatIndicatorTitle(editingInd)} Ayarları</span>
+          {editingInd.kind !== 'vwap' && (
+            <label className="flex items-center gap-1 text-[var(--muted)]">
+              {editingInd.kind === 'macd' ? 'Hızlı' : 'Periyot'}
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={editingInd.period}
+                onChange={(e) => patchIndicator(editingInd.id, { period: Math.max(1, Number(e.target.value) || 1) })}
+                className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 font-mono text-[var(--text)]"
+              />
+            </label>
+          )}
+          {(editingInd.kind === 'macd' || editingInd.kind === 'stoch') && (
+            <label className="flex items-center gap-1 text-[var(--muted)]">
+              {editingInd.kind === 'macd' ? 'Yavaş' : '%D'}
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={editingInd.period2 ?? 26}
+                onChange={(e) => patchIndicator(editingInd.id, { period2: Math.max(1, Number(e.target.value) || 1) })}
+                className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 font-mono text-[var(--text)]"
+              />
+            </label>
+          )}
+          {editingInd.kind === 'macd' && (
+            <label className="flex items-center gap-1 text-[var(--muted)]">
+              Sinyal
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={editingInd.period3 ?? 9}
+                onChange={(e) => patchIndicator(editingInd.id, { period3: Math.max(1, Number(e.target.value) || 1) })}
+                className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 font-mono text-[var(--text)]"
+              />
+            </label>
+          )}
+          {editingInd.kind === 'bb' && (
+            <label className="flex items-center gap-1 text-[var(--muted)]">
+              Çarpan
+              <input
+                type="number"
+                step="0.1"
+                min={0.5}
+                max={5}
+                value={editingInd.mult ?? 2}
+                onChange={(e) => patchIndicator(editingInd.id, { mult: Math.max(0.5, Number(e.target.value) || 2) })}
+                className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 font-mono text-[var(--text)]"
+              />
+            </label>
+          )}
+          <label className="flex items-center gap-1 text-[var(--muted)]">
+            Renk
+            <input
+              type="color"
+              value={editingInd.color}
+              onChange={(e) => patchIndicator(editingInd.id, { color: e.target.value })}
+              className="w-7 h-7 rounded cursor-pointer bg-transparent"
+            />
+          </label>
+          {(editingInd.kind === 'macd' || editingInd.kind === 'stoch') && (
+            <label className="flex items-center gap-1 text-[var(--muted)]">
+              Renk 2
+              <input
+                type="color"
+                value={editingInd.color2 ?? '#F97316'}
+                onChange={(e) => patchIndicator(editingInd.id, { color2: e.target.value })}
+                className="w-7 h-7 rounded cursor-pointer bg-transparent"
+              />
+            </label>
+          )}
+          <button onClick={() => setEditingId(null)} className="ml-auto text-xs text-[var(--muted)]">
+            Kapat
+          </button>
+        </div>
+      )}
 
       {actionMsg && (
         <div className="rounded-lg border border-[#F0B90B]/40 bg-[#F0B90B]/10 px-3 py-2 text-xs text-[var(--text)]">
@@ -258,7 +531,8 @@ export function ChartView() {
         </div>
       )}
 
-      <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2">
+      {/* Grafik Alanı */}
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2">
         {loading && candles.length === 0 && (
           <div className="h-[300px] flex items-center justify-center text-xs text-[var(--muted)]">
             Grafik yükleniyor...
@@ -274,9 +548,7 @@ export function ChartView() {
       {taData?.ta && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
           <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
-            <div className="text-xs font-bold text-[var(--text)] mb-2">
-              TEKNİK ANALİZ ({interval})
-            </div>
+            <div className="text-xs font-bold text-[var(--text)] mb-2">TEKNİK ANALİZ ({interval})</div>
             <div className="grid grid-cols-3 gap-2 text-xs">
               <MiniStat label="RSI (14)" val={taData.ta.rsi14.toFixed(1)} tone={taData.ta.rsi14 > 70 ? 'red' : 'neutral'} />
               <MiniStat label="ADX (14)" val={taData.ta.adx14.toFixed(1)} tone={taData.ta.adx14 >= 25 ? 'green' : 'neutral'} />
