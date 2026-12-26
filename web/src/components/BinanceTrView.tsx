@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Plus, RefreshCw, Search, ShieldAlert, X, Zap } from 'lucide-react';
+import { Bot, Plus, RefreshCw, Search, ShieldAlert, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
 import { ChartView } from './ChartView';
 import { ScannerAiView } from './ScannerAiView';
@@ -97,6 +97,7 @@ export function BinanceTrView() {
   const [hideSmall, setHideSmall] = useState(true);
   const [showOrderPanel, setShowOrderPanel] = useState(false);
   const [splitSymbol, setSplitSymbol] = useState<string | null>(null);
+  const [assistantOpen, setAssistantOpen] = useState(false);
 
   const [orderMode, setOrderMode] = useState<OrderMode>('market_buy');
   const [orderSymbol, setOrderSymbol] = useState(selectedSymbol || 'BTCTRY');
@@ -343,6 +344,8 @@ export function BinanceTrView() {
 
   const totalPnlTry = tr?.total_pnl_try ?? 0;
   const totalPnlPct = tr?.total_pnl_pct ?? null;
+  const activeAiSymbol =
+    splitSymbol ?? (visiblePositions[0] ? `${visiblePositions[0].asset}TRY` : selectedSymbol);
 
   return (
     <div className="space-y-3">
@@ -751,7 +754,14 @@ export function BinanceTrView() {
                             <div className="inline-flex items-center gap-1">
                               <button
                                 type="button"
-                                onClick={() => setSplitSymbol((prev) => (prev === sym ? null : sym))}
+                                onClick={() => {
+                                  if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                                    setSplitSymbol(sym);
+                                    setAssistantOpen(true);
+                                  } else {
+                                    setSplitSymbol((prev) => (prev === sym ? null : sym));
+                                  }
+                                }}
                                 className={`rounded border px-2 py-1 text-[10px] font-semibold ${
                                   splitSymbol === sym
                                     ? 'border-[#F0B90B] bg-[#F0B90B] text-[#0B0E11]'
@@ -844,25 +854,64 @@ export function BinanceTrView() {
             </div>
           )}
 
-          {/* Yan Yana Canlı Grafik & Scanner AI Bölümü */}
+          {/* Masaüstü: 50/50 Yan Yana Canlı Grafik & Scanner AI */}
           {subTab === 'positions' && splitSymbol && (
-            <div className="rounded-lg border border-[#F0B90B]/40 bg-[var(--surface)] p-3 space-y-2.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-bold text-[var(--gold)]">
-                  {splitSymbol} · Canlı Grafik & Scanner AI
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setSplitSymbol(null)}
-                  className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
-                >
-                  <X className="w-3.5 h-3.5" />
-                  Kapat
-                </button>
-              </div>
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
+            <div className="hidden md:grid md:grid-cols-2 gap-3 items-stretch">
+              <div className="min-w-0">
                 <ChartView embedded symbolOverride={splitSymbol} />
-                <ScannerAiView embedded symbolOverride={splitSymbol} />
+              </div>
+              <div className="min-w-0">
+                <ScannerAiView
+                  embedded
+                  symbolOverride={splitSymbol}
+                  onClose={() => setSplitSymbol(null)}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Mobil / PWA: Seçili Grafik */}
+          {subTab === 'positions' && splitSymbol && (
+            <div className="md:hidden">
+              <ChartView embedded symbolOverride={splitSymbol} />
+            </div>
+          )}
+
+          {/* Mobil / PWA: Yüzen Sohbet Asistanı Butonu (FAB) */}
+          <button
+            type="button"
+            onClick={() => setAssistantOpen(true)}
+            className="md:hidden fixed bottom-20 right-4 z-40 rounded-full bg-[#F0B90B] text-[#0B0E11] px-4 py-2.5 shadow-xl font-bold text-xs flex items-center gap-1.5"
+          >
+            <Bot className="w-4 h-4" />
+            Scanner AI
+          </button>
+
+          {/* Mobil / PWA: Açılır Sohbet Asistanı Penceresi */}
+          {assistantOpen && (
+            <div className="md:hidden fixed inset-0 z-50 flex flex-col justify-end bg-black/50 backdrop-blur-[1px]">
+              <div className="h-[80dvh] rounded-t-2xl border-t border-[#F0B90B]/50 bg-[var(--surface)] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)]">
+                <div className="flex items-center justify-between px-4 py-2.5 border-b border-[var(--border)] bg-[var(--subbar)]">
+                  <div className="flex items-center gap-2 text-xs font-bold text-[var(--gold)]">
+                    <Bot className="w-4 h-4" />
+                    <span>{activeAiSymbol} · Scanner AI Asistan</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAssistantOpen(false)}
+                    className="rounded border border-[var(--border)] bg-[var(--surface)] p-1 text-[var(--muted)]"
+                    aria-label="Kapat"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="flex-1 min-h-0 p-2">
+                  <ScannerAiView
+                    embedded
+                    symbolOverride={activeAiSymbol}
+                    onClose={() => setAssistantOpen(false)}
+                  />
+                </div>
               </div>
             </div>
           )}
@@ -950,25 +999,64 @@ export function BinanceTrView() {
             </div>
           )}
 
-          {/* Yan Yana Canlı Grafik & Scanner AI Bölümü */}
+          {/* Masaüstü: 50/50 Yan Yana Canlı Grafik & Scanner AI */}
           {subTab === 'positions' && splitSymbol && (
-            <div className="rounded-lg border border-[#F0B90B]/40 bg-[var(--surface)] p-3 space-y-2.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-bold text-[var(--gold)]">
-                  {splitSymbol} · Canlı Grafik & Scanner AI
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setSplitSymbol(null)}
-                  className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
-                >
-                  <X className="w-3.5 h-3.5" />
-                  Kapat
-                </button>
-              </div>
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
+            <div className="hidden md:grid md:grid-cols-2 gap-3 items-stretch">
+              <div className="min-w-0">
                 <ChartView embedded symbolOverride={splitSymbol} />
-                <ScannerAiView embedded symbolOverride={splitSymbol} />
+              </div>
+              <div className="min-w-0">
+                <ScannerAiView
+                  embedded
+                  symbolOverride={splitSymbol}
+                  onClose={() => setSplitSymbol(null)}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Mobil / PWA: Seçili Grafik */}
+          {subTab === 'positions' && splitSymbol && (
+            <div className="md:hidden">
+              <ChartView embedded symbolOverride={splitSymbol} />
+            </div>
+          )}
+
+          {/* Mobil / PWA: Yüzen Sohbet Asistanı Butonu (FAB) */}
+          <button
+            type="button"
+            onClick={() => setAssistantOpen(true)}
+            className="md:hidden fixed bottom-20 right-4 z-40 rounded-full bg-[#F0B90B] text-[#0B0E11] px-4 py-2.5 shadow-xl font-bold text-xs flex items-center gap-1.5"
+          >
+            <Bot className="w-4 h-4" />
+            Scanner AI
+          </button>
+
+          {/* Mobil / PWA: Açılır Sohbet Asistanı Penceresi */}
+          {assistantOpen && (
+            <div className="md:hidden fixed inset-0 z-50 flex flex-col justify-end bg-black/50 backdrop-blur-[1px]">
+              <div className="h-[80dvh] rounded-t-2xl border-t border-[#F0B90B]/50 bg-[var(--surface)] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)]">
+                <div className="flex items-center justify-between px-4 py-2.5 border-b border-[var(--border)] bg-[var(--subbar)]">
+                  <div className="flex items-center gap-2 text-xs font-bold text-[var(--gold)]">
+                    <Bot className="w-4 h-4" />
+                    <span>{activeAiSymbol} · Scanner AI Asistan</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAssistantOpen(false)}
+                    className="rounded border border-[var(--border)] bg-[var(--surface)] p-1 text-[var(--muted)]"
+                    aria-label="Kapat"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="flex-1 min-h-0 p-2">
+                  <ScannerAiView
+                    embedded
+                    symbolOverride={activeAiSymbol}
+                    onClose={() => setAssistantOpen(false)}
+                  />
+                </div>
               </div>
             </div>
           )}

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Brain, Send, Trash2 } from 'lucide-react';
+import { Brain, Send, Trash2, X } from 'lucide-react';
 import { useAppStore } from '../store';
 
 interface AiMsg {
@@ -31,9 +31,11 @@ interface PredictionItem {
 export function ScannerAiView({
   embedded = false,
   symbolOverride,
+  onClose,
 }: {
   embedded?: boolean;
   symbolOverride?: string;
+  onClose?: () => void;
 } = {}) {
   const storeSymbol = useAppStore((s) => s.selectedSymbol);
   const selectedSymbol = symbolOverride ?? storeSymbol;
@@ -142,10 +144,28 @@ export function ScannerAiView({
 
   return (
     <div
-      className={`rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-col ${
-        embedded ? 'h-[480px]' : 'h-[calc(100dvh-160px)] min-h-[460px]'
+      className={`min-w-0 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-col ${
+        embedded ? 'h-full md:h-[520px]' : 'h-[calc(100dvh-160px)] min-h-[460px]'
       }`}
     >
+      {embedded && (
+        <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-[var(--border)]">
+          <div className="flex items-center gap-2 text-xs">
+            <span className="font-bold text-[var(--gold)] tracking-wide">SCANNER AI</span>
+            <span className="text-[11px] text-[var(--muted)]">{selectedSymbol}</span>
+          </div>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded border border-[var(--border)] bg-[var(--subbar)] p-1 text-[var(--muted)] hover:text-[var(--text)]"
+              aria-label="Kapat"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
         <div className="flex items-center gap-1">
           {(

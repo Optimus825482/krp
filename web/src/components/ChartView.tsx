@@ -371,8 +371,9 @@ export function ChartView({
     if (!el) return;
 
     const visiblePanes = indicators.filter((i) => i.visible && i.placement === 'pane');
-    const baseHeight = window.innerWidth < 640 ? 290 : 380;
-    const totalHeight = baseHeight + visiblePanes.length * 115;
+    const baseHeight = embedded ? 280 : window.innerWidth < 640 ? 290 : 380;
+    const paneHeight = embedded ? 90 : 115;
+    const totalHeight = baseHeight + visiblePanes.length * paneHeight;
 
     const isLight = theme === 'light';
     const bgColor = chartStyle.bgColor || (isLight ? '#FFFFFF' : '#0B0E11');
@@ -500,7 +501,7 @@ export function ChartView({
       priceLinesRef.current = [];
       chart.remove();
     };
-  }, [symbol, interval, theme, indicators, chartStyle]);
+  }, [symbol, interval, theme, indicators, chartStyle, embedded]);
 
   // 15 sn canlı mum güncellemesi: kullanıcının sol/sağ kaydırma ve zoom pozisyonunu bozmaz
   useEffect(() => {
@@ -558,96 +559,106 @@ export function ChartView({
   const editingInd = indicators.find((i) => i.id === editingId) ?? null;
 
   return (
-    <div className="space-y-3">
-      {/* Üst Sembol SearchBox & Periyot Barı */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+    <div className="min-w-0 w-full space-y-2.5">
+      {/* Üst Sembol & Periyot Barı */}
+      <div
+        className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] ${
+          embedded ? 'px-2.5 py-2' : 'p-3'
+        }`}
+      >
         <div className="flex items-center gap-2">
-          <div ref={searchWrapRef} className="relative w-44 sm:w-52">
-            <div className="flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 focus-within:border-[#F0B90B]">
-              <Search className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
-              <input
-                value={symQuery}
-                onFocus={() => {
-                  setSymFocused(true);
-                  if (symQuery === symbol) setSymQuery('');
-                }}
-                onChange={(e) => {
-                  setSymQuery(e.target.value.toUpperCase());
-                  setSymFocused(true);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && suggestions.length > 0) {
-                    e.preventDefault();
-                    openChart(suggestions[0]);
-                    setSymFocused(false);
-                  } else if (e.key === 'Escape') {
-                    setSymQuery(symbol);
-                    setSymFocused(false);
-                  }
-                }}
-                placeholder="Sembol ara (2+ harf)..."
-                enterKeyHint="search"
-                className="w-full bg-transparent text-sm font-semibold text-[var(--text)] outline-none placeholder:text-[var(--muted)] placeholder:font-normal"
-              />
-              {symQuery && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSymQuery('');
+          {embedded ? (
+            <span className="text-sm font-bold text-[var(--text)]">{symbol}</span>
+          ) : (
+            <div ref={searchWrapRef} className="relative w-44 sm:w-52">
+              <div className="flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 focus-within:border-[#F0B90B]">
+                <Search className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+                <input
+                  value={symQuery}
+                  onFocus={() => {
+                    setSymFocused(true);
+                    if (symQuery === symbol) setSymQuery('');
+                  }}
+                  onChange={(e) => {
+                    setSymQuery(e.target.value.toUpperCase());
                     setSymFocused(true);
                   }}
-                  className="text-[var(--muted)] hover:text-[var(--text)]"
-                  aria-label="Temizle"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-
-            {symFocused && symQuery.trim().length >= 2 && (
-              <div className="absolute left-0 right-0 top-full mt-1 z-40 max-h-64 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-xl">
-                {suggestions.length === 0 ? (
-                  <div className="px-3 py-2 text-xs text-[var(--muted)]">Eşleşen sembol yok</div>
-                ) : (
-                  suggestions.map((sym) => {
-                    const info = snapshot?.rows.find((r) => r.symbol === sym);
-                    return (
-                      <button
-                        key={sym}
-                        type="button"
-                        onClick={() => {
-                          openChart(sym);
-                          setSymQuery(sym);
-                          setSymFocused(false);
-                        }}
-                        className="hover-row w-full px-3 py-2 text-left text-xs flex items-center justify-between border-b border-[var(--border)]/50 last:border-0"
-                      >
-                        <span className="font-semibold text-[var(--text)]">{sym}</span>
-                        {info && (
-                          <span className="font-mono text-[11px] text-[var(--muted)]">
-                            {info.last_price.toFixed(info.last_price >= 1 ? 4 : 6)}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && suggestions.length > 0) {
+                      e.preventDefault();
+                      openChart(suggestions[0]);
+                      setSymFocused(false);
+                    } else if (e.key === 'Escape') {
+                      setSymQuery(symbol);
+                      setSymFocused(false);
+                    }
+                  }}
+                  placeholder="Sembol ara (2+ harf)..."
+                  enterKeyHint="search"
+                  className="w-full bg-transparent text-sm font-semibold text-[var(--text)] outline-none placeholder:text-[var(--muted)] placeholder:font-normal"
+                />
+                {symQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSymQuery('');
+                      setSymFocused(true);
+                    }}
+                    className="text-[var(--muted)] hover:text-[var(--text)]"
+                    aria-label="Temizle"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
                 )}
               </div>
-            )}
-          </div>
-          {!embedded && row && (
-            <span className="font-mono text-sm font-semibold text-[var(--text)]">
-              {row.last_price.toFixed(row.last_price >= 1 ? 4 : 6)}
+
+              {symFocused && symQuery.trim().length >= 2 && (
+                <div className="absolute left-0 right-0 top-full mt-1 z-40 max-h-64 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-xl">
+                  {suggestions.length === 0 ? (
+                    <div className="px-3 py-2 text-xs text-[var(--muted)]">Eşleşen sembol yok</div>
+                  ) : (
+                    suggestions.map((sym) => {
+                      const info = snapshot?.rows.find((r) => r.symbol === sym);
+                      return (
+                        <button
+                          key={sym}
+                          type="button"
+                          onClick={() => {
+                            openChart(sym);
+                            setSymQuery(sym);
+                            setSymFocused(false);
+                          }}
+                          className="hover-row w-full px-3 py-2 text-left text-xs flex items-center justify-between border-b border-[var(--border)]/50 last:border-0"
+                        >
+                          <span className="font-semibold text-[var(--text)]">{sym}</span>
+                          {info && (
+                            <span className="font-mono text-[11px] text-[var(--muted)]">
+                              {info.last_price.toFixed(info.last_price >= 1 ? 4 : 6)}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+          {(row || candles.length > 0) && (
+            <span className="font-mono text-xs sm:text-sm font-semibold text-[var(--text)]">
+              {(row?.last_price ?? candles[candles.length - 1]?.close ?? 0).toFixed(
+                (row?.last_price ?? candles[candles.length - 1]?.close ?? 0) >= 1 ? 4 : 6
+              )}
             </span>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1">
           {INTERVALS.map((iv) => (
             <button
               key={iv}
               onClick={() => setInterval(iv)}
-              className={`touch-target rounded px-2.5 py-1 text-xs font-medium ${
+              className={`rounded px-2 py-1 text-xs font-medium ${
                 interval === iv
                   ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
                   : 'bg-[var(--subbar)] text-[var(--muted)]'
@@ -661,35 +672,39 @@ export function ChartView({
               setShowPicker((v) => !v);
               setShowStylePanel(false);
             }}
-            className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs font-semibold text-[var(--gold)] flex items-center gap-1"
+            className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-xs font-semibold text-[var(--gold)] flex items-center gap-1"
           >
             <Plus className="w-3.5 h-3.5" />
-            İndikatör
+            {embedded ? 'Göst.' : 'İndikatör'}
           </button>
           <button
             onClick={() => {
               setShowStylePanel((v) => !v);
               setShowPicker(false);
             }}
-            className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs font-semibold text-[var(--text)] flex items-center gap-1"
+            className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-xs font-semibold text-[var(--text)] flex items-center gap-1"
           >
             <Palette className="w-3.5 h-3.5 text-[var(--gold)]" />
-            Görünüm
+            {!embedded && 'Görünüm'}
           </button>
-          <button
-            onClick={quickRotate}
-            className="touch-target rounded bg-[#0ECB81] px-2.5 py-1 text-xs font-semibold text-[#0B0E11] flex items-center gap-1"
-          >
-            <Zap className="w-3.5 h-3.5" />
-            TR Hızlı Al
-          </button>
-          <button
-            onClick={() => setTab('ai')}
-            className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs text-[var(--text)] flex items-center gap-1"
-          >
-            <Bot className="w-3.5 h-3.5 text-[var(--gold)]" />
-            AI Sor
-          </button>
+          {!embedded && (
+            <>
+              <button
+                onClick={quickRotate}
+                className="touch-target rounded bg-[#0ECB81] px-2.5 py-1 text-xs font-semibold text-[#0B0E11] flex items-center gap-1"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                TR Hızlı Al
+              </button>
+              <button
+                onClick={() => setTab('ai')}
+                className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs text-[var(--text)] flex items-center gap-1"
+              >
+                <Bot className="w-3.5 h-3.5 text-[var(--gold)]" />
+                AI Sor
+              </button>
+            </>
+          )}
         </div>
       </div>
 
