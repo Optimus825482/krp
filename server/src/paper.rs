@@ -702,19 +702,19 @@ pub fn qualifies_for_entry(row: &OpportunityRow) -> bool {
     let c1 = row.chg_1m.unwrap_or(0.0);
     let c5 = row.chg_5m.unwrap_or(0.0);
     let is_elite = row.tier == "ELİT"
-        && row.final_score >= 54.0
+        && row.final_score >= 38.0
         && row.pred_15m_pct >= 0.0
         && row.pred_15m_up > row.pred_15m_dn
         && (row.short_liq_usdt >= 250.0
             || (c5 >= 0.50 && c1 > 0.0 && row.pred_15m_fast >= 0.10));
     let is_liq_catalyst = row.short_liq_usdt >= 2_500.0
         && row.short_liq_usdt <= 7_500.0
-        && row.final_score >= 46.0
+        && row.final_score >= 38.0
         && c5 >= 0.20
         && row.pred_15m_pct >= -0.05
         && (row.pred_15m_up + 0.04) >= row.pred_15m_dn;
     let is_fast_clean = row.tier == "HIZLI"
-        && row.final_score >= 46.0
+        && row.final_score >= 38.0
         && row.stop_risk_prob <= 0.16
         && c5 >= 0.60
         && c1 >= 0.20
@@ -854,6 +854,11 @@ mod tests {
         let mut high_sr = sample_row("ELİT", 64.0, 1_500.0);
         high_sr.stop_risk_prob = 0.19;
         assert!(!qualifies_for_entry(&high_sr));
+
+        let score_38 = sample_row("ELİT", 38.0, 1_500.0);
+        assert!(qualifies_for_entry(&score_38));
+        let score_37 = sample_row("ELİT", 37.9, 1_500.0);
+        assert!(!qualifies_for_entry(&score_37));
 
         let ok = sample_row("ELİT", 64.0, 1500.0);
         assert!(pf.try_open_from_row(&ok, 10_000, "10:00:00"));
