@@ -101,7 +101,9 @@ pub struct PaperSummaryDto {
     pub closed_trades: Vec<ClosedOppTrade>,
 }
 
+#[derive(Clone)]
 pub struct PaperPortfolio {
+    pub(crate) load_failed: bool,
     pub enabled: bool,
     pub initial_capital_try: f64,
     pub cash_try: f64,
@@ -116,6 +118,7 @@ pub struct PaperPortfolio {
 impl Default for PaperPortfolio {
     fn default() -> Self {
         Self {
+            load_failed: false,
             enabled: true,
             initial_capital_try: INITIAL_CAPITAL_TRY,
             cash_try: INITIAL_CAPITAL_TRY,
@@ -134,13 +137,20 @@ impl PaperPortfolio {
         let Some(p) = pool else {
             return Self::default();
         };
+        Self::read_snapshot(p).await.unwrap_or_else(|e| {
+            tracing::error!("Paper portföy okunamadı, kayıtlar korunuyor: {e}");
+            Self { load_failed: true, enabled: false, ..Self::default() }
+        })
+    }
+
+    async fn read_snapshot(p: &PgPool) -> Result<Self, sqlx::Error> {
+        let mut tx = p.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx).await?;
         let state_row = sqlx::query_as::<_, (bool, f64, f64, String, f64, i64, serde_json::Value)>(
             "SELECT enabled, initial_capital_try, cash_try, day_str, day_start_equity_try, next_pos_id, cooldowns FROM paper_portfolio_state WHERE id = 1",
         )
-        .fetch_optional(p)
-        .await
-        .ok()
-        .flatten();
+        .fetch_optional(&mut *tx).await?;
 
         let mut pf = Self::default();
         if let Some((en, init_cap, cash, day_str, day_eq, next_id, cds)) = state_row {
@@ -150,29 +160,21 @@ impl PaperPortfolio {
             pf.day_str = day_str;
             pf.day_start_equity_try = day_eq;
             pf.next_id = next_id;
-            if let Ok(map) = serde_json::from_value::<HashMap<String, i64>>(cds) {
-                pf.cooldowns = map;
-            }
+            pf.cooldowns = serde_json::from_value(cds).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         }
 
-        if let Ok(rows) = sqlx::query_as::<_, OpenOppPosition>(
+        pf.open_positions = sqlx::query_as::<_, OpenOppPosition>(
             "SELECT id, symbol, entry_ts, entry_wall, entry_price, live_price, peak_price, peak_ts, qty, invested_try, entry_fee_try, initial_equity_pct, entry_score, entry_tier, short_liq_usdt, hard_stop_pct, partial_tp_done, be_floor_price, entry_reason, size_reason, last_exit_score, last_exit_label FROM paper_open_positions ORDER BY entry_ts ASC",
         )
-        .fetch_all(p)
-        .await
-        {
-            pf.open_positions = rows;
-        }
+        .fetch_all(&mut *tx).await?;
 
-        if let Ok(rows) = sqlx::query_as::<_, (
+        let rows = sqlx::query_as::<_, (
             i64, String, String, String, i64, f64, f64, f64, f64, f64, i64, bool, String, String, String, f64
         )>(
             "SELECT pos_id, symbol, entry_wall, exit_wall, exit_ts, entry_price, exit_price, qty_try, net_pnl_try, net_pnl_pct, hold_sec, is_partial, entry_reason, size_reason, exit_reason, exit_score FROM paper_closed_trades ORDER BY seq DESC LIMIT 120",
         )
-        .fetch_all(p)
-        .await
-        {
-            pf.closed_trades = rows
+        .fetch_all(&mut *tx).await?;
+        pf.closed_trades = rows
                 .into_iter()
                 .map(|r| ClosedOppTrade {
                     id: r.0,
@@ -193,19 +195,33 @@ impl PaperPortfolio {
                     exit_score: r.15,
                 })
                 .collect();
+        tx.commit().await?;
+        Ok(pf)
+    }
+
+    /// Publish the candidate only after all portfolio rows have committed.
+    pub async fn commit_candidate(
+        &mut self, pool: Option<&PgPool>, next: Self, closed: &[ClosedOppTrade], reset: bool,
+    ) -> Result<(), sqlx::Error> {
+        if self.load_failed {
+            return Err(sqlx::Error::Protocol("Portföy henüz yüklenmedi.".into()));
         }
-        pf
+        if let Some(pool) = pool {
+            next.persist(pool, closed, reset).await?;
+        }
+        *self = next;
+        Ok(())
     }
 
-    pub async fn clear_closed_trades_db(pool: Option<&PgPool>) {
-        let Some(p) = pool else { return };
-        let _ = sqlx::query("DELETE FROM paper_closed_trades").execute(p).await;
-    }
-
-    pub async fn persist_state(&self, pool: Option<&PgPool>) {
-        let Some(p) = pool else { return };
+    async fn persist(
+        &self, pool: &PgPool, closed: &[ClosedOppTrade], reset: bool,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        if reset {
+            sqlx::query("DELETE FROM paper_closed_trades").execute(&mut *tx).await?;
+        }
         let cds = serde_json::to_value(&self.cooldowns).unwrap_or_else(|_| serde_json::json!({}));
-        let _ = sqlx::query(
+        sqlx::query(
             "INSERT INTO paper_portfolio_state (id, enabled, initial_capital_try, cash_try, day_str, day_start_equity_try, next_pos_id, cooldowns, updated_at)
              VALUES (1, $1, $2, $3, $4, $5, $6, $7, NOW())
              ON CONFLICT (id) DO UPDATE SET
@@ -225,12 +241,12 @@ impl PaperPortfolio {
         .bind(self.day_start_equity_try)
         .bind(self.next_id)
         .bind(cds)
-        .execute(p)
-        .await;
+        .execute(&mut *tx)
+        .await?;
 
-        let _ = sqlx::query("DELETE FROM paper_open_positions").execute(p).await;
+        sqlx::query("DELETE FROM paper_open_positions").execute(&mut *tx).await?;
         for pos in &self.open_positions {
-            let _ = sqlx::query(
+            sqlx::query(
                 "INSERT INTO paper_open_positions (id, symbol, entry_ts, entry_wall, entry_price, live_price, peak_price, peak_ts, qty, invested_try, entry_fee_try, initial_equity_pct, entry_score, entry_tier, short_liq_usdt, hard_stop_pct, partial_tp_done, be_floor_price, entry_reason, size_reason, last_exit_score, last_exit_label)
                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)",
             )
@@ -256,35 +272,34 @@ impl PaperPortfolio {
             .bind(&pos.size_reason)
             .bind(pos.last_exit_score)
             .bind(&pos.last_exit_label)
-            .execute(p)
-            .await;
+            .execute(&mut *tx)
+            .await?;
         }
-    }
-
-    pub async fn persist_closed_trade(pool: Option<&PgPool>, t: &ClosedOppTrade) {
-        let Some(p) = pool else { return };
-        let _ = sqlx::query(
-            "INSERT INTO paper_closed_trades (pos_id, symbol, entry_wall, exit_wall, exit_ts, entry_price, exit_price, qty_try, net_pnl_try, net_pnl_pct, hold_sec, is_partial, entry_reason, size_reason, exit_reason, exit_score)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
-        )
-        .bind(t.id)
-        .bind(&t.symbol)
-        .bind(&t.entry_wall)
-        .bind(&t.exit_wall)
-        .bind(t.exit_ts)
-        .bind(t.entry_price)
-        .bind(t.exit_price)
-        .bind(t.qty_try)
-        .bind(t.net_pnl_try)
-        .bind(t.net_pnl_pct)
-        .bind(t.hold_sec)
-        .bind(t.is_partial)
-        .bind(&t.entry_reason)
-        .bind(&t.size_reason)
-        .bind(&t.exit_reason)
-        .bind(t.exit_score)
-        .execute(p)
-        .await;
+        for t in closed {
+            sqlx::query(
+                "INSERT INTO paper_closed_trades (pos_id, symbol, entry_wall, exit_wall, exit_ts, entry_price, exit_price, qty_try, net_pnl_try, net_pnl_pct, hold_sec, is_partial, entry_reason, size_reason, exit_reason, exit_score)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+            )
+            .bind(t.id)
+            .bind(&t.symbol)
+            .bind(&t.entry_wall)
+            .bind(&t.exit_wall)
+            .bind(t.exit_ts)
+            .bind(t.entry_price)
+            .bind(t.exit_price)
+            .bind(t.qty_try)
+            .bind(t.net_pnl_try)
+            .bind(t.net_pnl_pct)
+            .bind(t.hold_sec)
+            .bind(t.is_partial)
+            .bind(&t.entry_reason)
+            .bind(&t.size_reason)
+            .bind(&t.exit_reason)
+            .bind(t.exit_score)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await
     }
 
     pub fn total_equity(&self) -> f64 {
@@ -791,6 +806,38 @@ mod tests {
             dna_hit1_rate: 0.35,
             dna_samples: 120,
         }
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a disposable PostgreSQL instance with CREATE DATABASE"]
+    async fn paper_rollback_after_delete(pool: PgPool) {
+        let mut pf = PaperPortfolio::default();
+        let mut next = pf.clone();
+        assert!(next.try_open_from_row(&sample_row("ELİT", 64.0, 1500.0), 10_000, "10:00:00"));
+        pf.commit_candidate(Some(&pool), next, &[], false).await.unwrap();
+        let before = pf.cash_try;
+        let mut broken = pf.clone();
+        broken.cash_try = 1.0;
+        // Duplicated primary key fails after DELETE and the first INSERT.
+        broken.open_positions.push(broken.open_positions[0].clone());
+        assert!(pf.commit_candidate(Some(&pool), broken, &[], false).await.is_err());
+        let restored = PaperPortfolio::load_from_db(Some(&pool)).await;
+        for state in [&pf, &restored] {
+            assert_eq!(state.cash_try, before);
+            assert_eq!(state.open_positions.len(), 1);
+        }
+        let mut next = pf.clone();
+        let closed = next.close_position_idx(0, 10_300, "10:05:00", "Test", 70.0, 0.10).unwrap();
+        pf.commit_candidate(Some(&pool), next, &[closed], false).await.unwrap();
+        let restored = PaperPortfolio::load_from_db(Some(&pool)).await;
+        assert_eq!(restored.closed_trades.len(), 1);
+        assert!(restored.open_positions.is_empty());
+        pf.commit_candidate(Some(&pool), PaperPortfolio::default(), &[], true).await.unwrap();
+        assert!(PaperPortfolio::load_from_db(Some(&pool)).await.closed_trades.is_empty());
+        sqlx::query("ALTER TABLE paper_open_positions RENAME TO unavailable").execute(&pool).await.unwrap();
+        let mut offline = PaperPortfolio::load_from_db(Some(&pool)).await;
+        assert!(offline.load_failed && !offline.enabled);
+        assert!(offline.commit_candidate(Some(&pool), pf, &[], true).await.is_err());
     }
 
     #[test]

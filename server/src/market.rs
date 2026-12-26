@@ -1,3 +1,4 @@
+use crate::binance_tr;
 use crate::config::AppConfig;
 use crate::liquidation::{self, SharedLiqState, ShortLiqSummary};
 use crate::opportunity;
@@ -11,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::{broadcast, RwLock};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,6 +82,11 @@ pub struct AppRuntime {
     pub settings: RwLock<RuntimeSettings>,
     pub mem_cache: RwLock<Vec<MemoryItem>>,
     pub smart_stops: RwLock<HashMap<String, SmartStop>>,
+    pub trade_lock: Mutex<()>,
+    pub stop_state_lock: Mutex<()>,
+    pub stop_load_failed: bool,
+    stop_prices: RwLock<HashMap<String, StopPrice>>,
+    stop_exit_ready: Notify,
     pub tx: broadcast::Sender<String>,
     pub pool: Option<PgPool>,
     pub db_error: Option<String>,
@@ -107,6 +114,11 @@ impl AppRuntime {
         let settings = RuntimeSettings::load_from_db(pool.as_ref(), cfg, &enc_key).await;
         let mem_cache = vector_memory::load_cache_from_db(pool.as_ref()).await;
         let smart_stops = smart_stop::load_all(pool.as_ref()).await;
+        let stop_load_failed =
+            smart_stops.is_err() || (cfg.database_url.is_some() && pool.is_none());
+        if let Err(error) = &smart_stops {
+            tracing::error!(%error, "Akıllı stop kayıtları yüklenemedi");
+        }
         let (tx, _) = broadcast::channel(64);
         let init_snap = MarketSnapshotDto {
             scanned_at_wall: "--:--:--".to_string(),
@@ -127,7 +139,12 @@ impl AppRuntime {
             paper: RwLock::new(paper),
             settings: RwLock::new(settings),
             mem_cache: RwLock::new(mem_cache),
-            smart_stops: RwLock::new(smart_stops),
+            smart_stops: RwLock::new(smart_stops.unwrap_or_default()),
+            trade_lock: Mutex::new(()),
+            stop_state_lock: Mutex::new(()),
+            stop_load_failed,
+            stop_prices: RwLock::new(HashMap::new()),
+            stop_exit_ready: Notify::new(),
             tx,
             pool,
             db_error,
@@ -142,6 +159,29 @@ impl AppRuntime {
             prev_elites: RwLock::new(HashSet::new()),
         })
     }
+
+    pub async fn save_stop(&self, stop: SmartStop) -> Result<(), sqlx::Error> {
+        smart_stop::upsert(self.pool.as_ref(), &stop).await?;
+        self.smart_stops
+            .write()
+            .await
+            .insert(stop.symbol.clone(), stop);
+        Ok(())
+    }
+
+    pub async fn remove_stop(&self, symbol: &str) -> Result<(), sqlx::Error> {
+        smart_stop::delete_by_symbol(self.pool.as_ref(), symbol).await?;
+        self.smart_stops.write().await.remove(symbol);
+        self.stop_prices.write().await.remove(symbol);
+        Ok(())
+    }
+
+    pub async fn stop_price_age_ms(&self, stop: &SmartStop) -> Option<i64> {
+        let prices = self.stop_prices.read().await;
+        let price = prices.get(&stop.symbol)?;
+        (price.time_ms >= stop.opened_at_ms?)
+            .then(|| price.age_ms(chrono::Utc::now().timestamp_millis()))
+    }
 }
 
 pub fn spawn_scanner_loop(rt: Arc<AppRuntime>) {
@@ -153,6 +193,614 @@ pub fn spawn_scanner_loop(rt: Arc<AppRuntime>) {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
         }
     });
+}
+
+pub const STOP_PRICE_MAX_AGE_MS: i64 = 15_000;
+
+#[derive(Clone, Copy, Deserialize)]
+struct StopPrice {
+    #[serde(rename = "a")]
+    trade_id: u64,
+    #[serde(rename = "T")]
+    time_ms: i64,
+    #[serde(rename = "p", deserialize_with = "deserialize_trade_price")]
+    price: f64,
+}
+
+fn deserialize_trade_price<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    String::deserialize(d)?
+        .parse()
+        .map_err(serde::de::Error::custom)
+}
+
+impl StopPrice {
+    fn age_ms(self, now_ms: i64) -> i64 {
+        now_ms.saturating_sub(self.time_ms).max(0)
+    }
+
+    fn is_usable(self, now_ms: i64) -> bool {
+        self.price.is_finite()
+            && self.price > 0.0
+            && self.time_ms <= now_ms.saturating_add(2_000)
+            && self.age_ms(now_ms) <= STOP_PRICE_MAX_AGE_MS
+    }
+
+    fn follows(self, previous: Self) -> bool {
+        (self.time_ms, self.trade_id) > (previous.time_ms, previous.trade_id)
+    }
+}
+
+#[derive(Deserialize)]
+struct StopTradeStream {
+    data: StopTrade,
+}
+
+#[derive(Deserialize)]
+struct StopTrade {
+    #[serde(rename = "s")]
+    symbol: String,
+    #[serde(flatten)]
+    tick: StopPrice,
+}
+
+async fn armed_price_symbols(rt: &AppRuntime) -> Vec<String> {
+    let settings = rt.settings.read().await;
+    let mut symbols: Vec<_> = rt
+        .smart_stops
+        .read()
+        .await
+        .values()
+        .filter(|stop| {
+            stop.belongs_to_account(&settings.binance_tr_api_key) && !stop.has_unresolved_sale()
+        })
+        .map(|stop| stop.symbol.clone())
+        .collect();
+    symbols.sort_unstable();
+    symbols
+}
+
+async fn run_stop_trade_stream(rt: Arc<AppRuntime>, tx: mpsc::Sender<StopTrade>) {
+    let hosts = ["stream.binance.com:443", "data-stream.binance.vision"];
+    let mut attempt = 0usize;
+    loop {
+        let symbols = armed_price_symbols(&rt).await;
+        if !symbols.is_empty() {
+            let streams = symbols
+                .iter()
+                .map(|s| format!("{}@aggTrade", s.to_ascii_lowercase()))
+                .collect::<Vec<_>>()
+                .join("/");
+            let url = format!(
+                "wss://{}/stream?streams={streams}",
+                hosts[attempt % hosts.len()]
+            );
+            attempt = attempt.wrapping_add(1);
+            if let Ok(Ok((mut ws, _))) =
+                tokio::time::timeout(Duration::from_secs(5), connect_async(&url)).await
+            {
+                let mut refresh = tokio::time::interval(Duration::from_secs(2));
+                let mut last_frame = std::time::Instant::now();
+                loop {
+                    tokio::select! {
+                        _ = refresh.tick() => {
+                            if last_frame.elapsed() > Duration::from_secs(90)
+                                || armed_price_symbols(&rt).await != symbols { break; }
+                        }
+                        frame = ws.next() => match frame {
+                            Some(Ok(Message::Text(raw))) => {
+                                last_frame = std::time::Instant::now();
+                                if let Ok(event) = serde_json::from_str::<StopTradeStream>(&raw) {
+                                    if tx.send(event.data).await.is_err() { return; }
+                                }
+                            }
+                            Some(Ok(Message::Ping(body))) => {
+                                last_frame = std::time::Instant::now();
+                                if ws.send(Message::Pong(body)).await.is_err() { break; }
+                            }
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+const STOP_PRICE_REST_URLS: &[&str] = &[
+    "https://api.binance.com/api/v3/aggTrades",
+    "https://data-api.binance.vision/api/v3/aggTrades",
+];
+
+async fn fetch_stop_fallback(
+    client: &reqwest::Client,
+    symbol: &str,
+    urls: &[&str],
+) -> Option<StopPrice> {
+    for &url in urls {
+        let response = client
+            .get(url)
+            .query(&[("symbol", symbol), ("limit", "1")])
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await;
+        if let Ok(response) = response.and_then(reqwest::Response::error_for_status) {
+            if let Ok(ticks) = response.json::<Vec<StopPrice>>().await {
+                if let Some(&tick) = ticks.last() {
+                    if tick.is_usable(chrono::Utc::now().timestamp_millis()) {
+                        return Some(tick);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn run_stop_price_fallback(rt: Arc<AppRuntime>, tx: mpsc::Sender<StopTrade>) {
+    let mut warned = HashSet::new();
+    loop {
+        let active = armed_price_symbols(&rt).await;
+        let mut stale = HashSet::new();
+        {
+            let prices = rt.stop_prices.read().await;
+            let now = chrono::Utc::now().timestamp_millis();
+            for symbol in active {
+                if prices.get(&symbol).is_none_or(|tick| !tick.is_usable(now)) {
+                    stale.insert(symbol);
+                }
+            }
+        }
+        warned.retain(|s| stale.contains(s));
+        let results = futures_util::stream::iter(stale.into_iter().map(|symbol| {
+            let client = &rt.client;
+            async move {
+                let result = fetch_stop_fallback(client, &symbol, STOP_PRICE_REST_URLS).await;
+                (symbol, result)
+            }
+        }))
+        .buffer_unordered(4);
+        futures_util::pin_mut!(results);
+        while let Some((symbol, tick)) = results.next().await {
+            if let Some(tick) = tick {
+                if tx.send(StopTrade { symbol, tick }).await.is_err() {
+                    return;
+                }
+            } else if warned.insert(symbol.clone()) {
+                tracing::warn!(%symbol, "Akıllı stop için güncel fiyat alınamadı");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+async fn observe_stop_price(rt: &AppRuntime, trade: StopTrade) {
+    let received_at = chrono::Utc::now().timestamp_millis();
+    if !trade.tick.is_usable(received_at) {
+        return;
+    }
+    let _state = rt.stop_state_lock.lock().await;
+    let Some(mut stop) = rt.smart_stops.read().await.get(&trade.symbol).cloned() else {
+        return;
+    };
+    let matches_account = stop.belongs_to_account(&rt.settings.read().await.binance_tr_api_key);
+    if stop
+        .opened_at_ms
+        .is_none_or(|opened_at| trade.tick.time_ms < opened_at)
+        || stop.has_unresolved_sale()
+        || !matches_account
+    {
+        return;
+    }
+    {
+        let mut prices = rt.stop_prices.write().await;
+        if prices
+            .get(&trade.symbol)
+            .is_some_and(|&previous| !trade.tick.follows(previous))
+        {
+            return;
+        }
+        prices.insert(trade.symbol, trade.tick);
+    }
+    let prev_peak = stop.peak_price;
+    let tick = stop.on_price(trade.tick.price);
+    if !tick.activated_be && !tick.activated_trail && !tick.peak_updated && tick.exit.is_none() {
+        if stop.peak_price > prev_peak {
+            rt.smart_stops
+                .write()
+                .await
+                .insert(stop.symbol.clone(), stop);
+        }
+        return;
+    }
+    if let Some(reason) = tick.exit {
+        stop.exit_reason = Some(reason.label().to_owned());
+    }
+    let symbol = stop.symbol.clone();
+    if let Err(error) = rt.save_stop(stop.clone()).await {
+        // Keep the event available for recovery. The sale worker requires a
+        // successful durable write before any exchange mutations.
+        rt.smart_stops.write().await.insert(symbol.clone(), stop);
+        tracing::error!(%symbol, %error, "Akıllı stop fiyat durumu kaydedilemedi");
+    }
+    for (activated, event) in [
+        (tick.activated_be, "BE_AKTİF"),
+        (tick.activated_trail, "TRL_AKTİF"),
+    ] {
+        if activated {
+            smart_stop::log_event(
+                rt.pool.as_ref(),
+                &symbol,
+                event,
+                &format!("Fiyat {:.4}", trade.tick.price),
+            )
+            .await;
+        }
+    }
+    if tick.exit.is_some() {
+        rt.stop_exit_ready.notify_one();
+    }
+}
+
+pub fn spawn_smart_stops(rt: Arc<AppRuntime>) {
+    let (tx, mut rx) = mpsc::channel(4096);
+    tokio::spawn(run_stop_trade_stream(rt.clone(), tx.clone()));
+    tokio::spawn(run_stop_price_fallback(rt.clone(), tx));
+    let prices = rt.clone();
+    tokio::spawn(async move {
+        while let Some(trade) = rx.recv().await {
+            observe_stop_price(&prices, trade).await;
+        }
+    });
+    tokio::spawn(run_stop_exits(rt));
+}
+
+pub async fn refresh_stop_quantity(
+    rt: &AppRuntime,
+    settings: &RuntimeSettings,
+    stop: &mut SmartStop,
+) -> Result<binance_tr::TrAssetQuantity, String> {
+    let api_key = &settings.binance_tr_api_key;
+    let secret = &settings.binance_tr_api_secret;
+    if !stop.belongs_to_account(api_key) {
+        return Err("Akıllı stop için kayıtlı Binance TR hesabı değişti.".to_owned());
+    }
+    let opened_at = stop
+        .opened_at_ms
+        .ok_or("Akıllı stop pozisyon kimliği eksik.")?;
+    let balance =
+        binance_tr::fetch_asset_quantity(&rt.client, api_key, secret, &stop.symbol).await?;
+    let held = balance.total();
+    let sold = if held > 0.0 {
+        binance_tr::sold_quantity_since(&rt.client, api_key, secret, &stop.symbol, opened_at)
+            .await?
+    } else {
+        0.0
+    };
+    stop.qty = stop.remaining_qty(held, sold);
+    Ok(balance)
+}
+
+pub async fn submit_tracked_sale(
+    rt: &AppRuntime,
+    settings: &RuntimeSettings,
+    mut stop: SmartStop,
+    quantity: f64,
+) -> Result<serde_json::Value, TrackedSaleError> {
+    let client_id = stop.start_sale();
+    rt.save_stop(stop.clone())
+        .await
+        .map_err(TrackedSaleError::Persistence)?;
+    let result = binance_tr::market_sell_with_client_id(
+        &rt.client,
+        &settings.binance_tr_api_key,
+        &settings.binance_tr_api_secret,
+        &stop.symbol,
+        quantity,
+        Some(&client_id),
+    )
+    .await;
+    match result {
+        Ok(response) => {
+            rt.stop_exit_ready.notify_one();
+            Ok(response)
+        }
+        Err(error) => {
+            if error.rejected {
+                stop.account_sale(0.0, true);
+                rt.save_stop(stop)
+                    .await
+                    .map_err(TrackedSaleError::Persistence)?;
+                Err(TrackedSaleError::Rejected(error.message))
+            } else {
+                rt.stop_exit_ready.notify_one();
+                Err(TrackedSaleError::Unconfirmed(error.message))
+            }
+        }
+    }
+}
+
+pub enum TrackedSaleError {
+    Persistence(sqlx::Error),
+    Rejected(String),
+    Unconfirmed(String),
+}
+
+impl std::fmt::Display for TrackedSaleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Persistence(e) => write!(f, "Satış durumu kaydedilemedi: {e}"),
+            Self::Rejected(e) => write!(f, "Satış reddedildi: {e}"),
+            Self::Unconfirmed(e) => write!(f, "Satış sonucu doğrulanıyor: {e}"),
+        }
+    }
+}
+
+async fn apply_sale_execution(
+    rt: &AppRuntime,
+    mut stop: SmartStop,
+    execution: binance_tr::TrSaleExecution,
+) -> Result<(), String> {
+    if execution.executed_qty < stop.sale_accounted_qty {
+        return Err("Binance TR gerçekleşen satış miktarı önceki teyidin altında.".to_owned());
+    }
+    if !execution.terminal && execution.executed_qty == stop.sale_accounted_qty {
+        return Ok(());
+    }
+    stop.account_sale(execution.executed_qty, execution.terminal);
+    let remaining = stop.qty;
+    let symbol = stop.symbol.clone();
+    if execution.terminal && remaining <= 0.0 {
+        rt.remove_stop(&symbol).await.map_err(|e| e.to_string())?;
+    } else {
+        rt.save_stop(stop).await.map_err(|e| e.to_string())?;
+    }
+    smart_stop::log_event(
+        rt.pool.as_ref(),
+        &symbol,
+        "SATIŞ_TEYİDİ",
+        &format!(
+            "Gerçekleşen {:.8} · Takipte kalan {:.8}",
+            execution.executed_qty, remaining
+        ),
+    )
+    .await;
+    Ok(())
+}
+
+async fn process_stop_exit(rt: &AppRuntime, mut stop: SmartStop) -> Result<(), String> {
+    let settings = rt.settings.read().await.clone();
+    let api_key = &settings.binance_tr_api_key;
+    let secret = &settings.binance_tr_api_secret;
+    if !stop.belongs_to_account(api_key) || api_key.trim().is_empty() || secret.trim().is_empty() {
+        return Err("Akıllı stop için kayıtlı Binance TR hesabı doğrulanamadı.".to_owned());
+    }
+    let symbol = stop.symbol.clone();
+    if let Some(client_id) = &stop.sale_client_id {
+        let execution =
+            binance_tr::tracked_sale_execution(&rt.client, api_key, secret, &symbol, client_id)
+                .await?;
+        return apply_sale_execution(rt, stop, execution).await;
+    }
+
+    let mut balance = refresh_stop_quantity(rt, &settings, &mut stop).await?;
+    if stop.qty <= 0.0 {
+        rt.remove_stop(&symbol).await.map_err(|e| e.to_string())?;
+        smart_stop::log_event(
+            rt.pool.as_ref(),
+            &symbol,
+            "POZİSYON_KAPANDI",
+            "Pozisyon bakiyesi/işlem geçmişi doğrulandı",
+        )
+        .await;
+        return Ok(());
+    }
+    // Persist the trigger before even cancelling exchange orders.
+    rt.save_stop(stop.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    if balance.free < stop.qty && balance.locked > 0.0 {
+        let orders =
+            binance_tr::list_open_orders(&rt.client, api_key, secret, Some(&symbol)).await?;
+        for order in orders.into_iter().filter(|order| order.side == "SATIŞ") {
+            binance_tr::cancel_order(&rt.client, api_key, secret, &order.symbol, &order.order_id)
+                .await?;
+        }
+        balance = refresh_stop_quantity(rt, &settings, &mut stop).await?;
+        if stop.qty <= 0.0 {
+            rt.remove_stop(&symbol).await.map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+    let quantity = stop.qty.min(balance.free);
+    if quantity <= 0.0 {
+        return Err("Satış için serbest bakiye bulunamadı.".to_owned());
+    }
+    submit_tracked_sale(rt, &settings, stop, quantity)
+        .await
+        .map_err(|e| e.to_string())?;
+    smart_stop::log_event(
+        rt.pool.as_ref(),
+        &symbol,
+        "OTOMATİK_ÇIKIŞ",
+        &format!("Satış gönderildi, miktar {quantity:.8}"),
+    )
+    .await;
+    Ok(())
+}
+
+async fn run_stop_exits(rt: Arc<AppRuntime>) {
+    let mut last_attempt = HashMap::<String, std::time::Instant>::new();
+    loop {
+        let pending: Vec<_> = rt
+            .smart_stops
+            .read()
+            .await
+            .values()
+            .filter(|stop| stop.has_unresolved_sale())
+            .map(|stop| stop.symbol.clone())
+            .collect();
+        last_attempt.retain(|symbol, _| pending.contains(symbol));
+        for symbol in pending {
+            if last_attempt
+                .get(&symbol)
+                .is_some_and(|attempt| attempt.elapsed() < Duration::from_secs(10))
+            {
+                continue;
+            }
+            let _trade = rt.trade_lock.lock().await;
+            let stop = rt.smart_stops.read().await.get(&symbol).cloned();
+            let Some(stop) = stop.filter(SmartStop::has_unresolved_sale) else {
+                continue;
+            };
+            last_attempt.insert(symbol.clone(), std::time::Instant::now());
+            if let Err(error) = process_stop_exit(&rt, stop).await {
+                tracing::warn!(%symbol, %error, "Akıllı stop satışı takipte");
+            }
+        }
+        tokio::select! {
+            _ = rt.stop_exit_ready.notified() => {},
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+        }
+    }
+}
+
+#[cfg(test)]
+mod smart_stop_tests {
+    use super::*;
+
+    fn ws_trade(price: f64, time_ms: i64, trade_id: u64) -> StopTrade {
+        serde_json::from_value::<StopTradeStream>(serde_json::json!({
+            "stream": "ethtry@aggTrade",
+            "data": {"s": "ETHTRY", "T": time_ms, "p": price.to_string(), "a": trade_id}
+        }))
+        .unwrap()
+        .data
+    }
+
+    #[test]
+    fn smart_stop_websocket_and_rest_share_price_age_and_ordering() {
+        let now = 100_000;
+        let live = ws_trade(107.0, now - 2, 10).tick;
+        let rest: Vec<StopPrice> = serde_json::from_value(serde_json::json!([
+            {"T": now - 2, "p": "107", "a": 10}
+        ]))
+        .unwrap();
+        assert!(rest[0].is_usable(now));
+        assert!(!rest[0].follows(live));
+        assert!(!ws_trade(99.0, now - STOP_PRICE_MAX_AGE_MS - 1, 8)
+            .tick
+            .is_usable(now));
+        assert!(!ws_trade(99.0, now + 5_000, 15).tick.is_usable(now));
+        assert!(ws_trade(99.0, now - 1, 11).tick.follows(live));
+    }
+
+    #[tokio::test]
+    async fn smart_stop_rest_uses_fresh_backup_when_primary_fails() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        let app = Router::new()
+            .route("/down", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route(
+                "/stale",
+                get(|| async { Json(serde_json::json!([{"T": 123, "p": "1", "a": 3}])) }),
+            )
+            .route(
+                "/backup",
+                get(|| async {
+                    Json(serde_json::json!([
+                        {"T": chrono::Utc::now().timestamp_millis(), "p": "107.5", "a": 11}
+                    ]))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let down = format!("http://{addr}/down");
+        let stale = format!("http://{addr}/stale");
+        let backup = format!("http://{addr}/backup");
+        assert!(fetch_stop_fallback(&client, "ETHTRY", &[&down, &stale])
+            .await
+            .is_none());
+        assert_eq!(
+            fetch_stop_fallback(&client, "ETHTRY", &[&down, &backup])
+                .await
+                .unwrap()
+                .price,
+            107.5
+        );
+        server.abort();
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn smart_stop_websocket_trigger_and_restart_with_partial_fill(pool: PgPool) {
+        let cfg = AppConfig::from_env();
+        let rt = AppRuntime::new(Some(pool.clone()), None, Arc::default(), &cfg).await;
+        rt.settings.write().await.binance_tr_api_key = "fixture-account".to_owned();
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut stop = SmartStop::new("ETHTRY", 100.0, 100.0, 1.0);
+        stop.bind_position("fixture-account", now - 60_000);
+        stop.arm_trailing(2.0, 1.0);
+        let original_position = stop.position_id.clone();
+        rt.save_stop(stop).await.unwrap();
+
+        // Feed the WebSocket consumer directly, with no scanner or REST prices.
+        observe_stop_price(&rt, ws_trade(104.0, now - 3, 10)).await;
+        observe_stop_price(&rt, ws_trade(100.0, now - 30_000, 11)).await;
+        assert!(rt.smart_stops.read().await["ETHTRY"].exit_reason.is_none());
+        observe_stop_price(&rt, ws_trade(100.0, now - 2, 12)).await;
+        let mut pending = rt.smart_stops.read().await["ETHTRY"].clone();
+        assert_eq!(pending.exit_reason.as_deref(), Some("TRAILING"));
+        let client_id = pending.start_sale();
+        rt.save_stop(pending).await.unwrap();
+
+        let restarted = AppRuntime::new(Some(pool), None, Arc::default(), &cfg).await;
+        let pending = restarted.smart_stops.read().await["ETHTRY"].clone();
+        assert_eq!(pending.sale_client_id.as_deref(), Some(client_id.as_str()));
+        let partial = binance_tr::TrSaleExecution {
+            executed_qty: 40.0,
+            terminal: false,
+        };
+        apply_sale_execution(&restarted, pending.clone(), partial)
+            .await
+            .unwrap();
+        let pending = restarted.smart_stops.read().await["ETHTRY"].clone();
+        assert_eq!(pending.qty, 60.0);
+        assert_eq!(pending.sale_client_id.as_deref(), Some(client_id.as_str()));
+        let cancelled = binance_tr::TrSaleExecution {
+            executed_qty: 40.0,
+            terminal: true,
+        };
+        apply_sale_execution(&restarted, pending, cancelled)
+            .await
+            .unwrap();
+        let mut remaining = restarted.smart_stops.read().await["ETHTRY"].clone();
+        assert_eq!(remaining.qty, 60.0);
+        assert!(remaining.has_unresolved_sale());
+        assert!(remaining.sale_client_id.is_none());
+
+        assert_ne!(client_id, remaining.start_sale());
+        restarted.save_stop(remaining.clone()).await.unwrap();
+        let filled = binance_tr::TrSaleExecution {
+            executed_qty: 60.0,
+            terminal: true,
+        };
+        apply_sale_execution(&restarted, remaining, filled)
+            .await
+            .unwrap();
+        assert!(!restarted.smart_stops.read().await.contains_key("ETHTRY"));
+        assert!(smart_stop::load_all(restarted.pool.as_ref())
+            .await
+            .unwrap()
+            .is_empty());
+
+        let mut new_stop = SmartStop::new("ETHTRY", 129.0, 100.0, 1.0);
+        new_stop.bind_position("fixture-account", now);
+        assert_ne!(new_stop.position_id, original_position);
+        assert!(!new_stop.has_unresolved_sale());
+    }
 }
 
 #[derive(Deserialize)]
@@ -385,110 +1033,21 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
 
     let rows = opportunity::evaluate_batch(&fresh_snaps, &mom_snapshot, &liq_summary.per_symbol_5m);
 
-    let (paper_dto, closed_batch) = {
+    let paper_dto = {
         let mut pf = rt.paper.write().await;
-        let closed = pf.tick(&rows, now_sec, &wall);
-        let dto = pf.summary();
-        (dto, closed)
-    };
-    if !closed_batch.is_empty() || !paper_dto.open_positions.is_empty() {
-        let pf = rt.paper.read().await;
-        pf.persist_state(rt.pool.as_ref()).await;
-        for c in &closed_batch {
-            PaperPortfolio::persist_closed_trade(rt.pool.as_ref(), c).await;
+        if pf.load_failed {
+            *pf = PaperPortfolio::load_from_db(rt.pool.as_ref()).await;
         }
-    }
+        let mut next = pf.clone();
+        let closed = next.tick(&rows, now_sec, &wall);
+        if let Err(e) = pf.commit_candidate(rt.pool.as_ref(), next, &closed, false).await {
+            tracing::error!("Paper işlemleri kaydedilemedi, önceki durum korunuyor: {e}");
+        }
+        pf.summary()
+    };
 
     let price_map = &all_prices;
     vector_memory::evaluate_due_predictions(rt.pool.as_ref(), price_map).await;
-
-    // 7/24 Akıllı Stop (BE + Trailing) canlı fiyat değerlendirmesi
-    {
-        let mut to_persist: Vec<SmartStop> = Vec::new();
-        let mut to_exit: Vec<(String, f64, f64, &'static str)> = Vec::new();
-        let mut events: Vec<(String, &'static str, String)> = Vec::new();
-        {
-            let mut sg = rt.smart_stops.write().await;
-            for (sym, st) in sg.iter_mut() {
-                let norm = if sym.ends_with("TRY") {
-                    sym.clone()
-                } else {
-                    format!("{sym}TRY")
-                };
-                if let Some(&px) = price_map.get(&norm) {
-                    let t = st.on_price(px);
-                    if t.activated_be {
-                        events.push((
-                            sym.clone(),
-                            "BE_AKTİF",
-                            format!("Fiyat {:.4} → Stop {:.4}", px, st.stop_price),
-                        ));
-                    }
-                    if t.activated_trail {
-                        events.push((
-                            sym.clone(),
-                            "TRL_AKTİF",
-                            format!("Fiyat {:.4} → Stop {:.4}", px, st.stop_price),
-                        ));
-                    }
-                    if let Some(ex) = t.exit {
-                        to_exit.push((sym.clone(), st.qty, px, ex.label()));
-                    } else if t.activated_be || t.activated_trail || t.peak_updated {
-                        to_persist.push(st.clone());
-                    }
-                }
-            }
-            for (sym, _, _, _) in &to_exit {
-                sg.remove(sym);
-            }
-        }
-        for s in to_persist {
-            smart_stop::upsert(rt.pool.as_ref(), &s).await;
-        }
-        for (sym, ev, det) in events {
-            smart_stop::log_event(rt.pool.as_ref(), &sym, &ev, &det).await;
-        }
-        if !to_exit.is_empty() {
-            let cfg_s = rt.settings.read().await.clone();
-            for (sym, qty, px, label) in to_exit {
-                smart_stop::delete_by_symbol(rt.pool.as_ref(), &sym).await;
-                if !cfg_s.binance_tr_api_key.trim().is_empty() {
-                    if let Ok(ords) = crate::binance_tr::list_open_orders(
-                        &rt.client,
-                        &cfg_s.binance_tr_api_key,
-                        &cfg_s.binance_tr_api_secret,
-                        Some(&sym),
-                    )
-                    .await
-                    {
-                        for o in ords {
-                            let _ = crate::binance_tr::cancel_order(
-                                &rt.client,
-                                &cfg_s.binance_tr_api_key,
-                                &cfg_s.binance_tr_api_secret,
-                                &o.symbol,
-                                &o.order_id,
-                            )
-                            .await;
-                        }
-                    }
-                    let res = crate::binance_tr::market_sell(
-                        &rt.client,
-                        &cfg_s.binance_tr_api_key,
-                        &cfg_s.binance_tr_api_secret,
-                        &sym,
-                        qty,
-                    )
-                    .await;
-                    let detail = match res {
-                        Ok(_) => format!("{label} @ {px:.4} → Piyasa satışı gönderildi (qty {qty:.4})"),
-                        Err(e) => format!("{label} @ {px:.4} satış hatası: {e}"),
-                    };
-                    smart_stop::log_event(rt.pool.as_ref(), &sym, "OTOMATİK_ÇIKIŞ", &detail).await;
-                }
-            }
-        }
-    }
 
     if let Some(pool) = &rt.pool {
         for r in rows.iter().take(25) {

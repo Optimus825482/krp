@@ -8,6 +8,7 @@ export function PaperView() {
   const openChart = useAppStore((s) => s.openChart);
   const [busy, setBusy] = useState(false);
 
+  const [error, setError] = useState<string | null>(null);
   const paper = snapshot?.paper;
   if (!paper) {
     return (
@@ -20,16 +21,21 @@ export function PaperView() {
   async function postAction(path: string, body?: unknown) {
     if (busy) return;
     setBusy(true);
+    setError(null);
     try {
       const res = await fetch(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: body ? JSON.stringify(body) : undefined,
       });
-      if (res.ok && snapshot) {
+      if (!res.ok) throw new Error();
+      const latest = useAppStore.getState().snapshot;
+      if (latest) {
         const nextPaper = await res.json();
-        setSnapshot({ ...snapshot, paper: nextPaper });
+        setSnapshot({ ...latest, paper: nextPaper });
       }
+    } catch {
+      setError('İşlem doğrulanamadı. Tekrar denemeden önce portföyü kontrol edin.');
     } finally {
       setBusy(false);
     }
@@ -37,6 +43,7 @@ export function PaperView() {
 
   return (
     <div className="space-y-3">
+      {error && <p role="alert" className="text-sm text-red-400">{error}</p>}
       {/* 4 KPI Kartı */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
         <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">

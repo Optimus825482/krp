@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { MarketSnapshotDto, OpportunityRow, TabKey } from './types';
+import { TAB_KEYS, type MarketSnapshotDto, type OpportunityRow, type TabKey } from './types';
 
 export type ThemeMode = 'dark' | 'light';
 export type FontScale = 'sm' | 'md' | 'lg' | 'xl';
@@ -26,6 +26,12 @@ export function applyFontScale(scale: FontScale) {
 export function getInitialTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'dark';
   return window.localStorage.getItem('csp_theme') === 'light' ? 'light' : 'dark';
+}
+
+function getInitialTab(): TabKey {
+  if (typeof window === 'undefined') return 'opp';
+  const tab = new URLSearchParams(window.location.search).get('tab');
+  return TAB_KEYS.find((key) => key === tab) ?? 'opp';
 }
 
 export function applyTheme(theme: ThemeMode) {
@@ -66,7 +72,7 @@ export const useAppStore = create<AppStore>((set) => ({
   authenticated: null,
   wsConnected: false,
   offline: typeof navigator !== 'undefined' ? !navigator.onLine : false,
-  tab: 'opp',
+  tab: getInitialTab(),
   theme: getInitialTheme(),
   fontScale: getInitialFontScale(),
   selectedSymbol: 'HOMETRY',

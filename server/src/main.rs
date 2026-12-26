@@ -12,6 +12,7 @@ mod scanner;
 mod settings;
 mod smart_stop;
 mod ta;
+mod trade_requests;
 mod v6_gate;
 mod vector_memory;
 
@@ -64,6 +65,7 @@ async fn main() {
     let rt = AppRuntime::new(pool, db_error, liq_state, &cfg).await;
     market::spawn_scanner_loop(rt.clone());
     market::spawn_live_price_ws(rt.clone());
+    market::spawn_smart_stops(rt.clone());
 
     let auth = AuthState::new(cfg.app_pin.clone(), cfg.session_secret.clone());
     let state = ServerState {
@@ -72,7 +74,16 @@ async fn main() {
         rt,
     };
 
+    let orders = Router::new()
+        .route("/api/tr/buy", post(api_tr_buy))
+        .route("/api/tr/limit-buy", post(api_tr_limit_buy))
+        .route("/api/tr/limit-sell", post(api_tr_limit_sell))
+        .route("/api/tr/stop-limit-sell", post(api_tr_stop_limit_sell))
+        .route("/api/tr/oco-sell", post(api_tr_oco_sell))
+        .route("/api/tr/rotate", post(api_tr_rotate))
+        .route_layer(middleware::from_fn_with_state(state.clone(), trade_requests::guard));
     let protected_api = Router::new()
+        .merge(orders)
         .route("/api/opportunities", get(api_opportunities))
         .route("/api/symbols", get(api_symbols))
         .route("/api/klines", get(api_klines))
@@ -87,14 +98,8 @@ async fn main() {
         .route("/api/settings/test-llm", post(api_settings_test_llm))
         .route("/api/tr/account", get(api_tr_account))
         .route("/api/tr/trades", get(api_tr_trades))
-        .route("/api/tr/buy", post(api_tr_buy))
         .route("/api/tr/sell", post(api_tr_sell))
-        .route("/api/tr/limit-buy", post(api_tr_limit_buy))
-        .route("/api/tr/limit-sell", post(api_tr_limit_sell))
-        .route("/api/tr/stop-limit-sell", post(api_tr_stop_limit_sell))
-        .route("/api/tr/oco-sell", post(api_tr_oco_sell))
         .route("/api/tr/cancel", post(api_tr_cancel))
-        .route("/api/tr/rotate", post(api_tr_rotate))
         .route("/api/tr/smart-stops", get(api_tr_smart_stops))
         .route("/api/tr/smart-stops/arm", post(api_tr_smart_stops_arm))
         .route("/api/tr/smart-stops/cancel", post(api_tr_smart_stops_cancel))
@@ -265,25 +270,27 @@ async fn api_paper(State(st): State<ServerState>) -> Json<paper::PaperSummaryDto
     Json(st.rt.paper.read().await.summary())
 }
 
-async fn api_paper_toggle(State(st): State<ServerState>) -> Json<paper::PaperSummaryDto> {
-    let dto = {
-        let mut pf = st.rt.paper.write().await;
-        pf.enabled = !pf.enabled;
-        pf.persist_state(st.rt.pool.as_ref()).await;
-        pf.summary()
-    };
-    Json(dto)
+type PaperResponse = Result<Json<paper::PaperSummaryDto>, (StatusCode, Json<serde_json::Value>)>;
+
+fn paper_error(e: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
+    tracing::error!("Paper portföy kaydedilemedi: {e}");
+    (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"Portföy kaydedilemedi."})))
 }
 
-async fn api_paper_reset(State(st): State<ServerState>) -> Json<paper::PaperSummaryDto> {
-    paper::PaperPortfolio::clear_closed_trades_db(st.rt.pool.as_ref()).await;
-    let dto = {
-        let mut pf = st.rt.paper.write().await;
-        pf.reset_10k();
-        pf.persist_state(st.rt.pool.as_ref()).await;
-        pf.summary()
-    };
-    Json(dto)
+async fn api_paper_toggle(State(st): State<ServerState>) -> PaperResponse {
+    let mut pf = st.rt.paper.write().await;
+    let mut next = pf.clone();
+    next.enabled = !next.enabled;
+    pf.commit_candidate(st.rt.pool.as_ref(), next, &[], false).await.map_err(paper_error)?;
+    Ok(Json(pf.summary()))
+}
+
+async fn api_paper_reset(State(st): State<ServerState>) -> PaperResponse {
+    let mut pf = st.rt.paper.write().await;
+    let mut next = pf.clone();
+    next.reset_10k();
+    pf.commit_candidate(st.rt.pool.as_ref(), next, &[], true).await.map_err(paper_error)?;
+    Ok(Json(pf.summary()))
 }
 
 #[derive(Deserialize)]
@@ -294,24 +301,21 @@ struct CloseReq {
 async fn api_paper_close(
     State(st): State<ServerState>,
     Json(req): Json<CloseReq>,
-) -> Json<paper::PaperSummaryDto> {
+) -> PaperResponse {
     let now_sec = chrono::Utc::now().timestamp();
     let wall = chrono::Utc::now()
         .with_timezone(&chrono::FixedOffset::east_opt(3 * 3600).unwrap())
         .format("%H:%M:%S")
         .to_string();
-    let dto = {
-        let mut pf = st.rt.paper.write().await;
-        if let Some(idx) = pf.open_positions.iter().position(|p| p.id == req.id) {
-            let sc = pf.open_positions[idx].last_exit_score;
-            if let Some(closed) = pf.close_position_idx(idx, now_sec, &wall, "Manuel Satış", sc, 0.12) {
-                paper::PaperPortfolio::persist_closed_trade(st.rt.pool.as_ref(), &closed).await;
-            }
-            pf.persist_state(st.rt.pool.as_ref()).await;
+    let mut pf = st.rt.paper.write().await;
+    if let Some(idx) = pf.open_positions.iter().position(|p| p.id == req.id) {
+        let sc = pf.open_positions[idx].last_exit_score;
+        let mut next = pf.clone();
+        if let Some(closed) = next.close_position_idx(idx, now_sec, &wall, "Manuel Satış", sc, 0.12) {
+            pf.commit_candidate(st.rt.pool.as_ref(), next, &[closed], false).await.map_err(paper_error)?;
         }
-        pf.summary()
-    };
-    Json(dto)
+    }
+    Ok(Json(pf.summary()))
 }
 
 #[derive(Serialize)]
@@ -707,7 +711,56 @@ async fn api_tr_sell(
     State(st): State<ServerState>,
     Json(req): Json<TrSellReq>,
 ) -> impl IntoResponse {
+    if st.rt.stop_load_failed {
+        return stop_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Akıllı stop kayıtları okunamadı.",
+        )
+        .into_response();
+    }
+    let _trade = st.rt.trade_lock.lock().await;
+    let _stop_state = st.rt.stop_state_lock.lock().await;
     let s = st.rt.settings.read().await.clone();
+    let symbol = smart_stop::normalize_symbol(&req.symbol);
+    let stop = st.rt.smart_stops.read().await.get(&symbol).cloned();
+    if let Some(mut stop) = stop {
+        if stop.has_unresolved_sale() {
+            return stop_error(
+                StatusCode::CONFLICT,
+                "Bu pozisyonun bekleyen satışı doğrulanıyor.",
+            )
+            .into_response();
+        }
+        if stop.belongs_to_account(&s.binance_tr_api_key) {
+            if let Err(e) = market::refresh_stop_quantity(&st.rt, &s, &mut stop).await {
+                return stop_error(StatusCode::BAD_GATEWAY, &e).into_response();
+            }
+            if stop.qty > 0.0 {
+                return match market::submit_tracked_sale(&st.rt, &s, stop, req.quantity).await {
+                    Ok(v) => (
+                        StatusCode::ACCEPTED,
+                        Json(serde_json::json!({
+                            "ok": true, "data": v, "pending": true
+                        })),
+                    )
+                        .into_response(),
+                    Err(e) => {
+                        let status = match &e {
+                            market::TrackedSaleError::Persistence(_) => {
+                                StatusCode::SERVICE_UNAVAILABLE
+                            }
+                            market::TrackedSaleError::Rejected(_) => StatusCode::BAD_REQUEST,
+                            market::TrackedSaleError::Unconfirmed(_) => StatusCode::BAD_GATEWAY,
+                        };
+                        stop_error(status, &e.to_string()).into_response()
+                    }
+                };
+            }
+            if let Err(e) = st.rt.remove_stop(&symbol).await {
+                return stop_error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()).into_response();
+            }
+        }
+    }
     match binance_tr::market_sell(
         &st.rt.client,
         &s.binance_tr_api_key,
@@ -718,7 +771,11 @@ async fn api_tr_sell(
     .await
     {
         Ok(v) => Json(serde_json::json!({ "ok": true, "data": v })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
     }
 }
 
@@ -829,11 +886,40 @@ async fn api_tr_oco_sell(
     }
 }
 
-async fn api_tr_smart_stops(State(st): State<ServerState>) -> Json<serde_json::Value> {
-    let stops: Vec<smart_stop::SmartStop> =
+async fn api_tr_smart_stops(
+    State(st): State<ServerState>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if st.rt.stop_load_failed {
+        return stop_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Akıllı stop kayıtları okunamadı.",
+        );
+    }
+    let tracked: Vec<smart_stop::SmartStop> =
         st.rt.smart_stops.read().await.values().cloned().collect();
+    let key = st.rt.settings.read().await.binance_tr_api_key.clone();
+    let mut stops = Vec::with_capacity(tracked.len());
+    for stop in tracked {
+        let age = st.rt.stop_price_age_ms(&stop).await;
+        let mut row = serde_json::json!(stop);
+        row["needs_rearm"] = serde_json::json!(!stop.belongs_to_account(&key));
+        row["price_age_ms"] = serde_json::json!(age);
+        row["price_stale"] =
+            serde_json::json!(age.is_none_or(|ms| ms > market::STOP_PRICE_MAX_AGE_MS));
+        stops.push(row);
+    }
     let logs = smart_stop::list_logs(st.rt.pool.as_ref()).await;
-    Json(serde_json::json!({ "stops": stops, "logs": logs }))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "stops": stops, "logs": logs })),
+    )
+}
+
+fn stop_error(status: StatusCode, error: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        status,
+        Json(serde_json::json!({ "ok": false, "error": error })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -849,32 +935,101 @@ struct ArmStopReq {
 async fn api_tr_smart_stops_arm(
     State(st): State<ServerState>,
     Json(req): Json<ArmStopReq>,
-) -> Json<serde_json::Value> {
-    let sym = req.symbol.replace('_', "").to_uppercase();
+) -> (StatusCode, Json<serde_json::Value>) {
+    let sym = smart_stop::normalize_symbol(&req.symbol);
     let dist = req.dist_pct.unwrap_or(1.0);
-    let updated = {
-        let mut g = st.rt.smart_stops.write().await;
-        let entry = g
-            .entry(sym.clone())
-            .or_insert_with(|| smart_stop::SmartStop::new(&sym, req.entry_price, req.qty, dist));
-        if req.entry_price > 0.0 && entry.entry_price <= 0.0 {
-            entry.entry_price = req.entry_price;
+    let is_try_symbol = sym.strip_suffix("TRY").is_some_and(|base| {
+        !base.is_empty() && base != "TRY" && base.bytes().all(|ch| ch.is_ascii_alphanumeric())
+    });
+    if !is_try_symbol
+        || !matches!(req.mode.as_str(), "be" | "trail")
+        || !req.entry_price.is_finite()
+        || req.entry_price <= 0.0
+        || !req.qty.is_finite()
+        || req.qty <= 0.0
+        || !dist.is_finite()
+        || req
+            .trigger_pct
+            .is_some_and(|pct| !pct.is_finite() || pct < 0.0)
+    {
+        return stop_error(
+            StatusCode::BAD_REQUEST,
+            "Akıllı stop parametreleri geçersiz.",
+        );
+    }
+    let _trade = st.rt.trade_lock.lock().await;
+    let _stop_state = st.rt.stop_state_lock.lock().await;
+    if st.rt.stop_load_failed || st.rt.pool.is_none() {
+        return stop_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Akıllı stop için PostgreSQL bağlantısı gerekli.",
+        );
+    }
+    let settings = st.rt.settings.read().await.clone();
+    let key = &settings.binance_tr_api_key;
+    let secret = &settings.binance_tr_api_secret;
+    if key.trim().is_empty() || secret.trim().is_empty() {
+        return stop_error(StatusCode::BAD_REQUEST, "Binance TR API anahtarları eksik.");
+    }
+    let mut existing = st.rt.smart_stops.read().await.get(&sym).cloned();
+    if existing
+        .as_ref()
+        .is_some_and(smart_stop::SmartStop::has_unresolved_sale)
+    {
+        return stop_error(
+            StatusCode::CONFLICT,
+            "Bu pozisyonun bekleyen satışı doğrulanıyor.",
+        );
+    }
+    if let Some(stop) = existing
+        .as_mut()
+        .filter(|stop| stop.belongs_to_account(key))
+    {
+        if let Err(e) = market::refresh_stop_quantity(&st.rt, &settings, stop).await {
+            return stop_error(StatusCode::BAD_GATEWAY, &e);
         }
-        if req.qty > 0.0 {
-            entry.qty = req.qty;
+    }
+    let mut updated = if let Some(stop) =
+        existing.filter(|stop| stop.belongs_to_account(key) && stop.qty > 0.0)
+    {
+        stop
+    } else {
+        let balance = match binance_tr::fetch_asset_quantity(&st.rt.client, key, secret, &sym).await
+        {
+            Ok(balance) => balance,
+            Err(e) => return stop_error(StatusCode::BAD_GATEWAY, &e),
+        };
+        if balance.total() <= 0.0 {
+            return stop_error(
+                StatusCode::BAD_REQUEST,
+                "Akıllı stop için Binance TR üzerinde açık pozisyon bulunamadı.",
+            );
         }
-        if req.mode == "be" {
-            entry.arm_breakeven(req.trigger_pct.unwrap_or(1.0));
-        } else {
-            entry.arm_trailing(req.trigger_pct.unwrap_or(2.5), dist);
-        }
-        entry.clone()
+        let mut stop =
+            smart_stop::SmartStop::new(&sym, req.entry_price, req.qty.min(balance.total()), dist);
+        stop.bind_position(key, balance.observed_at_ms);
+        stop
     };
-    smart_stop::upsert(st.rt.pool.as_ref(), &updated).await;
+    updated.qty = updated.qty.min(req.qty);
+    if req.mode == "be" {
+        updated.arm_breakeven(req.trigger_pct.unwrap_or(1.0));
+    } else {
+        updated.arm_trailing(req.trigger_pct.unwrap_or(2.5), dist);
+    }
+    if let Err(e) = st.rt.save_stop(updated.clone()).await {
+        return stop_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("Akıllı stop kaydedilemedi: {e}"),
+        );
+    }
     smart_stop::log_event(
         st.rt.pool.as_ref(),
         &sym,
-        if req.mode == "be" { "BE_SİLAH" } else { "TRL_SİLAH" },
+        if req.mode == "be" {
+            "BE_SİLAH"
+        } else {
+            "TRL_SİLAH"
+        },
         &format!(
             "Giriş {:.4} · Tetik %{:.1} · Mesafe %{:.1}",
             updated.entry_price,
@@ -887,7 +1042,10 @@ async fn api_tr_smart_stops_arm(
         ),
     )
     .await;
-    Json(serde_json::json!({ "ok": true, "stop": updated }))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "stop": updated })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -899,36 +1057,54 @@ struct CancelStopReq {
 async fn api_tr_smart_stops_cancel(
     State(st): State<ServerState>,
     Json(req): Json<CancelStopReq>,
-) -> Json<serde_json::Value> {
-    let sym = req.symbol.replace('_', "").to_uppercase();
-    let mut remove_db = false;
-    let mut updated_opt = None;
-    {
-        let mut g = st.rt.smart_stops.write().await;
-        if let Some(entry) = g.get_mut(&sym) {
-            if req.mode == "be" {
-                entry.cancel_breakeven();
-            } else if req.mode == "trail" {
-                entry.cancel_trailing();
-            } else {
-                entry.cancel_breakeven();
-                entry.cancel_trailing();
-            }
-            if !entry.is_any_armed_or_active() {
-                g.remove(&sym);
-                remove_db = true;
-            } else {
-                updated_opt = Some(entry.clone());
-            }
+) -> (StatusCode, Json<serde_json::Value>) {
+    if st.rt.stop_load_failed {
+        return stop_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Akıllı stop kayıtları okunamadı.",
+        );
+    }
+    if !matches!(req.mode.as_str(), "be" | "trail" | "all") {
+        return stop_error(StatusCode::BAD_REQUEST, "Akıllı stop iptal modu geçersiz.");
+    }
+    let sym = smart_stop::normalize_symbol(&req.symbol);
+    let _trade = st.rt.trade_lock.lock().await;
+    let _stop_state = st.rt.stop_state_lock.lock().await;
+    let existing = st.rt.smart_stops.read().await.get(&sym).cloned();
+    let Some(mut stop) = existing else {
+        return (StatusCode::OK, Json(serde_json::json!({ "ok": true })));
+    };
+    if stop.sale_client_id.is_some() {
+        return stop_error(
+            StatusCode::CONFLICT,
+            "İptalden önce Binance TR satışının sonucu doğrulanmalı.",
+        );
+    }
+    if matches!(req.mode.as_str(), "be" | "all") {
+        stop.cancel_breakeven();
+        if stop.exit_reason.as_deref() == Some(smart_stop::SmartStopExit::Breakeven.label()) {
+            stop.exit_reason = None;
         }
     }
-    if remove_db {
-        smart_stop::delete_by_symbol(st.rt.pool.as_ref(), &sym).await;
-    } else if let Some(u) = updated_opt {
-        smart_stop::upsert(st.rt.pool.as_ref(), &u).await;
+    if matches!(req.mode.as_str(), "trail" | "all") {
+        stop.cancel_trailing();
+        if stop.exit_reason.as_deref() == Some(smart_stop::SmartStopExit::Trailing.label()) {
+            stop.exit_reason = None;
+        }
+    }
+    let result = if stop.is_any_armed_or_active() {
+        st.rt.save_stop(stop).await
+    } else {
+        st.rt.remove_stop(&sym).await
+    };
+    if let Err(e) = result {
+        return stop_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("Akıllı stop iptali kaydedilemedi: {e}"),
+        );
     }
     smart_stop::log_event(st.rt.pool.as_ref(), &sym, "İPTAL", &req.mode).await;
-    Json(serde_json::json!({ "ok": true }))
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -941,6 +1117,9 @@ async fn api_tr_cancel(
     State(st): State<ServerState>,
     Json(req): Json<TrCancelReq>,
 ) -> impl IntoResponse {
+    let Ok(_trade) = st.rt.trade_lock.try_lock() else {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({"ok":false,"error":"Başka bir işlem devam ediyor."}))).into_response();
+    };
     let s = st.rt.settings.read().await.clone();
     match binance_tr::cancel_order(
         &st.rt.client,

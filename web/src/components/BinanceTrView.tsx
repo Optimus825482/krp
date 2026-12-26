@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Bot, Plus, RefreshCw, Search, ShieldAlert, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
+import { confirmRotation, postTrAction, sendRotation, sendTrade } from '../tradeRequests';
 import { ChartView } from './ChartView';
 import { ScannerAiView } from './ScannerAiView';
 
@@ -60,6 +61,11 @@ interface SmartStopDto {
   trail_dist_pct: number;
   peak_price: number;
   stop_price: number;
+  price_stale?: boolean;
+  price_age_ms?: number | null;
+  needs_rearm?: boolean;
+  exit_reason?: string | null;
+  sale_client_id?: string | null;
 }
 
 interface SmartStopLogDto {
@@ -71,6 +77,9 @@ interface SmartStopLogDto {
 }
 
 type OrderMode = 'market_buy' | 'limit_buy' | 'limit_sell' | 'stop_limit' | 'oco';
+type TradeHistory =
+  | { symbol: string; status: 'loading' | 'error' }
+  | { symbol: string; status: 'ready'; trades: TrTradeRecord[] };
 
 function fmtPx(px: number): string {
   if (!(px > 0)) return '—';
@@ -87,6 +96,18 @@ function fmtQty(q: number): string {
   return q.toFixed(6);
 }
 
+function stopWarnings(stop: SmartStopDto): string[] {
+  const warnings: string[] = [];
+  if (stop.exit_reason || stop.sale_client_id) warnings.push('Stop çıkışı bekleniyor.');
+  if (stop.needs_rearm) warnings.push('Akıllı stopu yeniden kurun.');
+  if (stop.price_stale) {
+    warnings.push(stop.price_age_ms == null
+      ? 'Güncel stop fiyatı alınamadı.'
+      : `Stop fiyatı güncel değil (son veri ${Math.floor(stop.price_age_ms / 1000).toLocaleString('tr-TR')} sn önce).`);
+  }
+  return warnings;
+}
+
 export function BinanceTrView() {
   const snapshot = useAppStore((s) => s.snapshot);
   const livePrices = useAppStore((s) => s.livePrices);
@@ -101,7 +122,7 @@ export function BinanceTrView() {
   const [assistantOpen, setAssistantOpen] = useState(false);
 
   const [orderMode, setOrderMode] = useState<OrderMode>('market_buy');
-  const [orderSymbol, setOrderSymbol] = useState(selectedSymbol || 'BTCTRY');
+  const [orderSymbol, setOrderSymbol] = useState<string | null>(selectedSymbol || 'BTCTRY');
   const [symQuery, setSymQuery] = useState(selectedSymbol || 'BTCTRY');
   const [symFocused, setSymFocused] = useState(false);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
@@ -116,12 +137,18 @@ export function BinanceTrView() {
   const [trailTriggerPct, setTrailTriggerPct] = useState('2.5');
   const [trailDistPct, setTrailDistPct] = useState('1.0');
 
-  const [trades, setTrades] = useState<TrTradeRecord[]>([]);
+  const [history, setHistory] = useState<TradeHistory | null>(null);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
   const [stops, setStops] = useState<SmartStopDto[]>([]);
   const [stopLogs, setStopLogs] = useState<SmartStopLogDto[]>([]);
   const [allSymbols, setAllSymbols] = useState<string[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const stopListRequest = useRef(0);
+  const [stopPending, setStopPending] = useState(false);
+  const stopPendingRef = useRef(false);
 
   const rowMap = useMemo(() => {
     const m = new Map<string, { price: number; chg5m: number; ml15: number; rev: number }>();
@@ -150,7 +177,7 @@ export function BinanceTrView() {
     for (const b of tr?.balances ?? []) {
       if (b.asset !== 'TRY') set.add(`${b.asset}TRY`);
     }
-    set.add(orderSymbol);
+    if (orderSymbol) set.add(orderSymbol);
     return Array.from(set).sort();
   }, [allSymbols, snapshot, tr, orderSymbol]);
 
@@ -169,27 +196,30 @@ export function BinanceTrView() {
   async function refreshAccount(manual = false) {
     if (manual) setBusy(true);
     try {
-      const [accRes, ssRes] = await Promise.all([
-        fetch('/api/tr/account'),
-        fetch('/api/tr/smart-stops'),
+      await Promise.allSettled([
+        fetch('/api/tr/account').then(async (response) => {
+          if (response.ok) setTr(await response.json());
+        }),
+        refreshSmartStops(),
       ]);
-      if (accRes.ok) setTr(await accRes.json());
-      if (ssRes.ok) {
-        const d = await ssRes.json();
-        setStops(d.stops ?? []);
-        setStopLogs(d.logs ?? []);
-      }
     } finally {
       if (manual) setBusy(false);
     }
   }
 
-  async function refreshTrades(sym: string) {
-    const res = await fetch(`/api/tr/trades?symbol=${encodeURIComponent(sym)}`);
-    if (res.ok) {
-      const d = await res.json();
-      setTrades(d.trades ?? []);
+  async function refreshSmartStops(): Promise<SmartStopDto[]> {
+    const request = ++stopListRequest.current;
+    const response = await fetch('/api/tr/smart-stops');
+    if (!response.ok) throw new Error('Akıllı stop listesi alınamadı.');
+    const data: { stops: SmartStopDto[]; logs: SmartStopLogDto[] } = await response.json();
+    if (!Array.isArray(data?.stops) || !Array.isArray(data?.logs)) {
+      throw new Error('Akıllı stop listesi alınamadı.');
     }
+    if (request === stopListRequest.current) {
+      setStops(data.stops);
+      setStopLogs(data.logs);
+    }
+    return data.stops;
   }
 
   useEffect(() => {
@@ -215,10 +245,49 @@ export function BinanceTrView() {
   }, []);
 
   useEffect(() => {
-    if (subTab === 'history') refreshTrades(orderSymbol);
-  }, [subTab, orderSymbol]);
+    if (subTab !== 'history' || !orderSymbol) {
+      setHistory(null);
+      return;
+    }
+    const abort = new AbortController();
+    const symbol = orderSymbol;
+    setHistory({ symbol, status: 'loading' });
+
+    async function refreshHistory() {
+      try {
+        const response = await fetch(`/api/tr/trades?symbol=${encodeURIComponent(symbol)}`, { signal: abort.signal });
+        if (!response.ok) throw new Error('İşlem geçmişi alınamadı.');
+        const data: { ok?: boolean; trades: TrTradeRecord[] } = await response.json();
+        if (data?.ok === false || !Array.isArray(data?.trades)) {
+          throw new Error('İşlem geçmişi alınamadı.');
+        }
+        if (!abort.signal.aborted) setHistory({ symbol, status: 'ready', trades: data.trades });
+      } catch {
+        if (!abort.signal.aborted) setHistory({ symbol, status: 'error' });
+      }
+    }
+
+    void refreshHistory();
+    return () => abort.abort();
+  }, [subTab, orderSymbol, historyRefresh]);
+
+  const currentHistory = history?.symbol === orderSymbol ? history : null;
+  const trades = currentHistory?.status === 'ready' ? currentHistory.trades : [];
+
+  function changeSymbolQuery(query: string) {
+    setSymQuery(query.toUpperCase());
+    setSymFocused(true);
+    setOrderSymbol(null);
+    setHistory(null);
+    setBuyTry('');
+    setQtyInput('');
+    setPriceInput('');
+    setStopInput('');
+    setTpInput('');
+  }
 
   function fillFromLive(sym: string, modeOverride?: OrderMode) {
+    if (submittingRef.current) return;
     const up = sym.toUpperCase();
     setOrderSymbol(up);
     setSymQuery(up);
@@ -226,106 +295,137 @@ export function BinanceTrView() {
     const base = up.replace(/TRY$/i, '');
     const bal = tr?.balances.find((b) => b.asset.toUpperCase() === base);
     const live = (bal?.live_price && bal.live_price > 0 ? bal.live_price : 0) || rowMap.get(up)?.price || 0;
-    if (bal && bal.free > 0) setQtyInput(bal.free.toString());
-    if (live > 0) {
-      setPriceInput(live.toFixed(live >= 1 ? 4 : 6));
-      setStopInput((live * 0.985).toFixed(live >= 1 ? 4 : 6));
-      setTpInput((live * 1.03).toFixed(live >= 1 ? 4 : 6));
+    const digits = live >= 1 ? 4 : 6;
+    setQtyInput(bal && bal.free > 0 ? bal.free.toString() : '');
+    setPriceInput(live > 0 ? live.toFixed(digits) : '');
+    setStopInput(live > 0 ? (live * 0.985).toFixed(digits) : '');
+    setTpInput(live > 0 ? (live * 1.03).toFixed(digits) : '');
+  }
+
+  async function runFormAction(action: () => Promise<{ text: string }>, progress: string) {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    setSymFocused(false);
+    setMsg(progress);
+    try {
+      const result = await action();
+      setMsg(result.text);
+      void refreshAccount(true);
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
   }
 
   async function submitOrder(e: FormEvent) {
     e.preventDefault();
-    setMsg(null);
-    let url = '/api/tr/buy';
-    let body: Record<string, unknown> = {};
+    if (!orderSymbol || submittingRef.current) return;
+    let url: Parameters<typeof sendTrade>[0];
+    let values: Record<string, number>;
     const qty = Number(qtyInput) || 0;
     const price = Number(priceInput) || 0;
     const stopPx = Number(stopInput) || 0;
     const tpPx = Number(tpInput) || 0;
 
-    if (orderMode === 'market_buy') {
-      url = '/api/tr/buy';
-      body = { symbol: orderSymbol, try_amount: Number(buyTry) || 0 };
-    } else if (orderMode === 'limit_buy') {
-      url = '/api/tr/limit-buy';
-      body = { symbol: orderSymbol, quantity: qty, price };
-    } else if (orderMode === 'limit_sell') {
-      url = '/api/tr/limit-sell';
-      body = { symbol: orderSymbol, quantity: qty, price };
-    } else if (orderMode === 'stop_limit') {
-      url = '/api/tr/stop-limit-sell';
-      body = { symbol: orderSymbol, quantity: qty, stop_price: stopPx, limit_price: price };
-    } else if (orderMode === 'oco') {
-      url = '/api/tr/oco-sell';
-      body = {
-        symbol: orderSymbol,
-        quantity: qty,
-        tp_price: tpPx,
-        sl_stop_price: stopPx,
-        sl_limit_price: price || stopPx * 0.995,
-      };
+    switch (orderMode) {
+      case 'market_buy':
+        url = '/api/tr/buy';
+        values = { try_amount: Number(buyTry) };
+        break;
+      case 'limit_buy':
+      case 'limit_sell':
+        url = orderMode === 'limit_buy' ? '/api/tr/limit-buy' : '/api/tr/limit-sell';
+        values = { quantity: qty, price };
+        break;
+      case 'stop_limit':
+        url = '/api/tr/stop-limit-sell';
+        values = { quantity: qty, stop_price: stopPx, limit_price: price };
+        break;
+      case 'oco':
+        url = '/api/tr/oco-sell';
+        values = {
+          quantity: qty,
+          tp_price: tpPx,
+          sl_stop_price: stopPx,
+          sl_limit_price: priceInput === '' ? stopPx * 0.995 : price,
+        };
+        break;
     }
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const d = await res.json();
-    setMsg(d.ok ? `${orderSymbol} emri borsaya iletildi.` : d.error || 'Emir hatası');
-    refreshAccount(true);
+    if (!Object.values(values).every((value) => Number.isFinite(value) && value > 0)) {
+      setMsg('Emir için gerekli tutar, miktar ve fiyatları sıfırdan büyük girin.');
+      return;
+    }
+    await runFormAction(
+      () => sendTrade(url, { symbol: orderSymbol, ...values }, `${orderSymbol} emri borsaya iletildi.`),
+      `${orderSymbol} emri gönderiliyor…`,
+    );
   }
 
   async function rotateBuy() {
-    setMsg('Mevcut pozisyonlar satılıp rotasyon alımı yapılıyor...');
-    const res = await fetch('/api/tr/rotate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbol: orderSymbol }),
-    });
-    const d = await res.json();
-    setMsg(d.ok ? d.message : d.error);
-    refreshAccount(true);
+    if (!orderSymbol || submittingRef.current || !confirmRotation(orderSymbol)) return;
+    await runFormAction(() => sendRotation(orderSymbol), `${orderSymbol} rotasyonu yürütülüyor…`);
   }
 
   async function marketSell(asset: string, qty: number) {
-    setMsg(null);
-    const res = await fetch('/api/tr/sell', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbol: asset, quantity: qty }),
-    });
-    const d = await res.json();
-    setMsg(d.ok ? `${asset} piyasa satışı gönderildi.` : d.error);
-    refreshAccount(true);
+    await runFormAction(async () => {
+      try {
+        const { response, result } = await postTrAction('/api/tr/sell', { symbol: asset, quantity: qty });
+        if (!response.ok || result?.ok !== true) {
+          return { text: result?.error ?? `${asset} piyasa satışı doğrulanamadı.` };
+        }
+        return {
+          text: result.pending
+            ? `${asset} piyasa satışının sonucu doğrulanıyor.`
+            : `${asset} piyasa satışı gönderildi.`,
+        };
+      } catch {
+        return { text: `${asset} piyasa satışı doğrulanamadı.` };
+      }
+    }, `${asset} piyasa satışı gönderiliyor…`);
   }
 
-  async function toggleSmartStop(asset: string, qty: number, entryPrice: number, mode: 'be' | 'trail', isSet: boolean) {
+  async function toggleSmartStop(asset: string, qty: number, entryPrice: number, mode: 'be' | 'trail' | 'all', isSet: boolean) {
+    if (stopPendingRef.current) return;
+    stopPendingRef.current = true;
+    setStopPending(true);
+    setMsg(null);
     const sym = `${asset}TRY`;
-    if (isSet) {
-      await fetch('/api/tr/smart-stops/cancel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ symbol: sym, mode }),
-      });
-      setMsg(`${sym} ${mode.toUpperCase()} iptal edildi.`);
-    } else {
-      await fetch('/api/tr/smart-stops/arm', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+    const label = mode === 'all' ? 'stopları' : mode === 'be' ? 'BE' : 'TRL';
+    const body = isSet
+      ? { symbol: sym, mode }
+      : {
           symbol: sym,
           entry_price: entryPrice,
           qty,
           mode,
           trigger_pct: mode === 'be' ? Number(beTriggerPct) || 1.0 : Number(trailTriggerPct) || 2.5,
           dist_pct: Number(trailDistPct) || 1.0,
-        }),
-      });
-      setMsg(`${sym} 7/24 sunucu ${mode.toUpperCase()} silahlandırıldı.`);
+        };
+    try {
+      const { response, result } = await postTrAction(
+        isSet ? '/api/tr/smart-stops/cancel' : '/api/tr/smart-stops/arm', body,
+      );
+      if (!response.ok || result?.ok !== true) {
+        const status = response.ok ? '' : ` (HTTP ${response.status})`;
+        setMsg(result?.error || `${sym} ${label} işlemi başarısız${status}.`);
+        await refreshSmartStops().catch(() => {});
+        return;
+      }
+      const verified = (await refreshSmartStops()).find((stop) => stop.symbol.toUpperCase() === sym);
+      const armed = mode === 'all' ? Boolean(verified) : mode === 'be'
+        ? Boolean(verified?.be_armed || verified?.be_active)
+        : Boolean(verified?.trail_armed || verified?.trail_active);
+      setMsg(armed === isSet
+        ? `${sym} ${label} durumu sunucuda doğrulanamadı.`
+        : `${sym} ${label} ${isSet ? 'iptal edildi' : 'etkinleştirildi'}.`);
+    } catch {
+      setMsg(`${sym} ${label} durumu sunucuda doğrulanamadı.`);
+    } finally {
+      stopPendingRef.current = false;
+      setStopPending(false);
     }
-    refreshAccount(true);
   }
 
   async function cancelOrder(symbol: string, order_id: string) {
@@ -403,7 +503,7 @@ export function BinanceTrView() {
                 : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)] hover:text-[var(--text)]'
             }`}
           >
-            Açık Emirler [{tr?.open_orders.length ?? 0}]
+            Açık Emirler [{tr?.error ? '—' : tr?.open_orders.length ?? 0}]
           </button>
           <button
             type="button"
@@ -419,7 +519,9 @@ export function BinanceTrView() {
           <button
             type="button"
             onClick={() => setShowOrderPanel((v) => !v)}
-            className="touch-target rounded-md bg-[#0ECB81] px-3 py-1.5 text-xs font-bold text-[#0B0E11] flex items-center gap-1 hover:opacity-90"
+            disabled={submitting}
+            aria-expanded={showOrderPanel}
+            className="touch-target rounded-md bg-[#0ECB81] px-3 py-1.5 text-xs font-bold text-[#0B0E11] flex items-center gap-1 hover:opacity-90 disabled:opacity-50"
           >
             <Plus className="w-3.5 h-3.5" />
             Alım Yap
@@ -501,9 +603,9 @@ export function BinanceTrView() {
           )}
 
           {msg && (
-            <div className="rounded-lg border border-[#F0B90B]/40 bg-[#F0B90B]/10 px-3 py-2 text-xs text-[var(--gold)] flex items-center justify-between">
-              <span>{msg}</span>
-              <button type="button" onClick={() => setMsg(null)} className="text-[var(--muted)] hover:text-[var(--text)]">
+            <div className="rounded-lg border border-[#F0B90B]/40 bg-[#F0B90B]/10 px-3 py-2 text-xs text-[var(--gold)] flex items-center justify-between gap-2">
+              <span role="status" className="min-w-0 [overflow-wrap:anywhere]">{msg}</span>
+              <button type="button" onClick={() => setMsg(null)} aria-label="İşlem mesajını kapat" className="shrink-0 text-[var(--muted)] hover:text-[var(--text)]">
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -513,176 +615,198 @@ export function BinanceTrView() {
           {showOrderPanel && (
             <form
               onSubmit={submitOrder}
-              className="rounded-lg border border-[#F0B90B]/50 bg-[var(--surface)] p-3 space-y-2.5"
+              aria-label="Binance TR emir formu"
+              aria-busy={submitting}
+              className="rounded-lg border border-[#F0B90B]/50 bg-[var(--surface)] p-3"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap gap-1">
-                  {(
-                    [
-                      ['market_buy', 'Piyasa Al'],
-                      ['limit_buy', 'Limit Al'],
-                      ['limit_sell', 'Limit Sat'],
-                      ['stop_limit', 'Stop-Limit Sat'],
-                      ['oco', 'OCO (TP+SL)'],
-                    ] as Array<[OrderMode, string]>
-                  ).map(([m, lbl]) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setOrderMode(m)}
-                      className={`rounded px-2.5 py-1 text-xs font-medium ${
-                        orderMode === m
-                          ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
-                          : 'bg-[var(--subbar)] text-[var(--muted)]'
-                      }`}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={rotateBuy}
-                    className="touch-target rounded-md bg-[#F0B90B] px-3 py-1 text-xs font-semibold text-[#0B0E11] flex items-center gap-1"
-                  >
-                    <Zap className="w-3.5 h-3.5" />
-                    Tümüyle Rotasyon Al ({orderSymbol})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowOrderPanel(false)}
-                    className="text-[var(--muted)] hover:text-[var(--text)]"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {/* 2+ Harf Otomatik Tamamlama SearchBox */}
-                <div ref={searchWrapRef} className="relative w-44">
-                  <div className="flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 focus-within:border-[#F0B90B]">
-                    <Search className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
-                    <input
-                      value={symQuery}
-                      onFocus={() => {
-                        setSymFocused(true);
-                        if (symQuery === orderSymbol) setSymQuery('');
-                      }}
-                      onChange={(e) => {
-                        setSymQuery(e.target.value.toUpperCase());
-                        setSymFocused(true);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && suggestions.length > 0) {
-                          e.preventDefault();
-                          fillFromLive(suggestions[0]);
-                          setSymFocused(false);
-                        } else if (e.key === 'Escape') {
-                          setSymQuery(orderSymbol);
-                          setSymFocused(false);
-                        }
-                      }}
-                      placeholder="Sembol ara..."
-                      className="w-full bg-transparent text-base sm:text-sm font-semibold text-[var(--text)] outline-none placeholder:text-[var(--muted)]"
-                    />
+              <fieldset disabled={submitting} className="min-w-0 space-y-2.5 disabled:opacity-75">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap gap-1">
+                    {(
+                      [
+                        ['market_buy', 'Piyasa Al'],
+                        ['limit_buy', 'Limit Al'],
+                        ['limit_sell', 'Limit Sat'],
+                        ['stop_limit', 'Stop-Limit Sat'],
+                        ['oco', 'OCO (TP+SL)'],
+                      ] as Array<[OrderMode, string]>
+                    ).map(([m, lbl]) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setOrderMode(m)}
+                        className={`rounded px-2.5 py-1 text-xs font-medium ${
+                          orderMode === m
+                            ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
+                            : 'bg-[var(--subbar)] text-[var(--muted)]'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
                   </div>
-                  {symFocused && symQuery.trim().length >= 2 && (
-                    <div className="absolute left-0 right-0 top-full mt-1 z-40 max-h-60 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-xl">
-                      {suggestions.length === 0 ? (
-                        <div className="px-3 py-2 text-xs text-[var(--muted)]">Eşleşen sembol yok</div>
-                      ) : (
-                        suggestions.map((sym) => (
-                          <button
-                            key={sym}
-                            type="button"
-                            onClick={() => {
-                              fillFromLive(sym);
-                              setSymFocused(false);
-                            }}
-                            className="hover-row w-full px-3 py-2 text-left text-xs font-semibold text-[var(--text)] border-b border-[var(--border)]/50 last:border-0"
-                          >
-                            {sym}
-                          </button>
-                        ))
-                      )}
-                    </div>
-                  )}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={rotateBuy}
+                      disabled={!orderSymbol}
+                      className="touch-target rounded-md bg-[#F0B90B] px-3 py-1 text-xs font-semibold text-[#0B0E11] flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <Zap className="w-3.5 h-3.5 shrink-0" />
+                      Tümüyle Rotasyon Al{orderSymbol ? ` (${orderSymbol})` : ''}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowOrderPanel(false)}
+                      aria-label="Emir formunu kapat"
+                      className="text-[var(--muted)] hover:text-[var(--text)]"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
 
-                {orderMode === 'market_buy' ? (
-                  <input
-                    type="number"
-                    inputMode="decimal"
-                    value={buyTry}
-                    onChange={(e) => setBuyTry(e.target.value)}
-                    placeholder="Tutar (TRY)"
-                    className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
-                  />
-                ) : (
-                  <>
-                    <input
-                      type="number"
-                      step="any"
-                      inputMode="decimal"
-                      value={qtyInput}
-                      onChange={(e) => setQtyInput(e.target.value)}
-                      placeholder="Miktar (Adet)"
-                      className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
-                    />
-                    {orderMode === 'oco' && (
-                      <input
-                        type="number"
-                        step="any"
-                        inputMode="decimal"
-                        value={tpInput}
-                        onChange={(e) => setTpInput(e.target.value)}
-                        placeholder="TP Fiyatı"
-                        className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
-                      />
-                    )}
-                    {(orderMode === 'stop_limit' || orderMode === 'oco') && (
-                      <input
-                        type="number"
-                        step="any"
-                        inputMode="decimal"
-                        value={stopInput}
-                        onChange={(e) => setStopInput(e.target.value)}
-                        placeholder="Stop Tetik Fiyat"
-                        className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
-                      />
-                    )}
-                    <input
-                      type="number"
-                      step="any"
-                      inputMode="decimal"
-                      value={priceInput}
-                      onChange={(e) => setPriceInput(e.target.value)}
-                      placeholder={orderMode === 'oco' ? 'SL Limit Fiyat' : 'Limit Fiyat'}
-                      className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
-                    />
-                  </>
+                {!orderSymbol && (
+                  <p id="tr-order-symbol-help" role="status" className="text-xs text-[var(--muted)]">
+                    Emir veya rotasyon için arama sonucundan bir sembol seçin.
+                  </p>
                 )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div ref={searchWrapRef} className="relative w-44">
+                    <div className="flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 focus-within:border-[#F0B90B]">
+                      <Search className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+                      <input
+                        value={symQuery}
+                        onFocus={(e) => {
+                          setSymFocused(true);
+                          if (orderSymbol) e.currentTarget.select();
+                        }}
+                        onChange={(e) => changeSymbolQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                            e.preventDefault();
+                            const match = suggestions.find((sym) => sym === symQuery.trim()) ??
+                              (suggestions.length === 1 ? suggestions[0] : null);
+                            if (symFocused && match) {
+                              fillFromLive(match);
+                              setSymFocused(false);
+                            }
+                          } else if (e.key === 'Escape') {
+                            setSymFocused(false);
+                          }
+                        }}
+                        aria-label="Emir sembolü"
+                        aria-describedby={orderSymbol ? undefined : 'tr-order-symbol-help'}
+                        placeholder="Sembol ara..."
+                        enterKeyHint="search"
+                        autoComplete="off"
+                        className="w-full bg-transparent text-base sm:text-sm font-semibold text-[var(--text)] outline-none placeholder:text-[var(--muted)]"
+                      />
+                    </div>
+                    {symFocused && symQuery.trim().length >= 2 && (
+                      <div className="absolute left-0 right-0 top-full mt-1 z-40 max-h-60 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-xl">
+                        {suggestions.length === 0 ? (
+                          <div className="px-3 py-2 text-xs text-[var(--muted)]">Eşleşen sembol yok</div>
+                        ) : (
+                          suggestions.map((sym) => (
+                            <button
+                              key={sym}
+                              type="button"
+                              onClick={() => {
+                                fillFromLive(sym);
+                                setSymFocused(false);
+                              }}
+                              className="touch-target hover-row w-full px-3 py-2 text-left text-xs font-semibold text-[var(--text)] border-b border-[var(--border)]/50 last:border-0"
+                            >
+                              {sym}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
 
-                <button
-                  type="submit"
-                  className={`touch-target rounded-md px-3.5 py-1.5 text-xs font-semibold ${
-                    orderMode === 'market_buy' || orderMode === 'limit_buy'
-                      ? 'bg-[#0ECB81] text-[#0B0E11]'
-                      : 'bg-[#F6465D] text-white'
-                  }`}
-                >
-                  Emir Gönder
-                </button>
-                <button
-                  type="button"
-                  onClick={() => fillFromLive(orderSymbol)}
-                  className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 text-[11px] text-[var(--muted)]"
-                >
-                  Anlıktan Doldur
-                </button>
-              </div>
+                  {orderMode === 'market_buy' ? (
+                    <input
+                      type="number"
+                      step="any"
+                      inputMode="decimal"
+                      value={buyTry}
+                      onChange={(e) => setBuyTry(e.target.value)}
+                      aria-label="Tutar (TRY)"
+                      placeholder="Tutar (TRY)"
+                      className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
+                    />
+                  ) : (
+                    <>
+                      <input
+                        type="number"
+                        step="any"
+                        inputMode="decimal"
+                        value={qtyInput}
+                        onChange={(e) => setQtyInput(e.target.value)}
+                        aria-label="Miktar (Adet)"
+                        placeholder="Miktar (Adet)"
+                        className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
+                      />
+                      {orderMode === 'oco' && (
+                        <input
+                          type="number"
+                          step="any"
+                          inputMode="decimal"
+                          value={tpInput}
+                          onChange={(e) => setTpInput(e.target.value)}
+                          aria-label="TP Fiyatı"
+                          placeholder="TP Fiyatı"
+                          className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
+                        />
+                      )}
+                      {(orderMode === 'stop_limit' || orderMode === 'oco') && (
+                        <input
+                          type="number"
+                          step="any"
+                          inputMode="decimal"
+                          value={stopInput}
+                          onChange={(e) => setStopInput(e.target.value)}
+                          aria-label="Stop Tetik Fiyat"
+                          placeholder="Stop Tetik Fiyat"
+                          className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
+                        />
+                      )}
+                      <input
+                        type="number"
+                        step="any"
+                        inputMode="decimal"
+                        value={priceInput}
+                        onChange={(e) => setPriceInput(e.target.value)}
+                        aria-label={orderMode === 'oco' ? 'SL Limit Fiyat' : 'Limit Fiyat'}
+                        placeholder={orderMode === 'oco' ? 'SL Limit Fiyat' : 'Limit Fiyat'}
+                        className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
+                      />
+                    </>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={!orderSymbol}
+                    className={`touch-target rounded-md px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50 ${
+                      orderMode === 'market_buy' || orderMode === 'limit_buy'
+                        ? 'bg-[#0ECB81] text-[#0B0E11]'
+                        : 'bg-[#F6465D] text-white'
+                    }`}
+                  >
+                    Emir Gönder
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => orderSymbol && fillFromLive(orderSymbol)}
+                    disabled={!orderSymbol}
+                    className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 text-[11px] text-[var(--muted)] disabled:opacity-50"
+                  >
+                    Anlıktan Doldur
+                  </button>
+                </div>
+              </fieldset>
             </form>
           )}
 
@@ -719,8 +843,10 @@ export function BinanceTrView() {
                         (b.live_price > 0 ? b.live_price : (market?.price ?? 0));
                       const tryValue = livePx > 0 ? held * livePx : b.try_value;
                       const ss = stopMap.get(sym.toUpperCase());
-                      const beSet = Boolean(ss && (ss.be_armed || ss.be_active));
-                      const trlSet = Boolean(ss && (ss.trail_armed || ss.trail_active));
+                      const warnings = ss ? stopWarnings(ss) : [];
+                      const exitPending = Boolean(ss?.exit_reason || ss?.sale_client_id);
+                      const beSet = Boolean(ss && !ss.needs_rearm && (ss.be_armed || ss.be_active));
+                      const trlSet = Boolean(ss && !ss.needs_rearm && (ss.trail_armed || ss.trail_active));
                       const exitScore = market ? Math.round(market.rev * 100) : 0;
                       const exitLabel =
                         exitScore >= 64
@@ -823,15 +949,16 @@ export function BinanceTrView() {
                                 onClick={() =>
                                   toggleSmartStop(
                                     b.asset,
-                                    b.free,
+                                    held,
                                     b.avg_cost && b.avg_cost > 0 ? b.avg_cost : livePx,
                                     'be',
                                     beSet
                                   )
                                 }
                                 title="Başabaş (BE) Akıllı Stop"
-                                className={`rounded px-2 py-1 text-[10px] font-semibold ${
-                                  ss?.be_active
+                                disabled={stopPending || exitPending}
+                                className={`rounded px-2 py-1 text-[10px] font-semibold disabled:opacity-50 ${
+                                  beSet && ss?.be_active
                                     ? 'bg-[#0ECB81] text-[#0B0E11]'
                                     : beSet
                                       ? 'bg-[#F0B90B] text-[#0B0E11]'
@@ -845,15 +972,16 @@ export function BinanceTrView() {
                                 onClick={() =>
                                   toggleSmartStop(
                                     b.asset,
-                                    b.free,
+                                    held,
                                     b.avg_cost && b.avg_cost > 0 ? b.avg_cost : livePx,
                                     'trail',
                                     trlSet
                                   )
                                 }
                                 title="Trailing Akıllı Stop"
-                                className={`rounded px-2 py-1 text-[10px] font-semibold ${
-                                  ss?.trail_active
+                                disabled={stopPending || exitPending}
+                                className={`rounded px-2 py-1 text-[10px] font-semibold disabled:opacity-50 ${
+                                  trlSet && ss?.trail_active
                                     ? 'bg-[#0ECB81] text-[#0B0E11]'
                                     : trlSet
                                       ? 'bg-[#F0B90B] text-[#0B0E11]'
@@ -868,19 +996,26 @@ export function BinanceTrView() {
                                   fillFromLive(sym, 'limit_sell');
                                   setShowOrderPanel(true);
                                 }}
+                                disabled={submitting}
                                 className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[10px] text-[var(--text)]"
                               >
                                 EMİR
                               </button>
                             </div>
+                            {warnings.length > 0 && (
+                              <div className="mt-1 max-w-52 whitespace-normal text-[11px] text-[var(--gold)]">
+                                {warnings.join(' ')}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 text-right">
                             {b.free > 0 && (
                               <button
                                 type="button"
                                 onClick={() => marketSell(b.asset, b.free)}
+                                disabled={submitting || exitPending}
                                 title="Tümünü Piyasa Sat"
-                                className="rounded bg-[#F6465D] px-2.5 py-1 text-[10px] font-bold text-white hover:opacity-90"
+                                className="rounded bg-[#F6465D] px-2.5 py-1 text-[10px] font-bold text-white hover:opacity-90 disabled:opacity-50"
                               >
                                 KAPAT
                               </button>
@@ -960,7 +1095,9 @@ export function BinanceTrView() {
           {/* 2) Açık Emirler */}
           {subTab === 'orders' && (
             <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2">
-              {tr.open_orders.length === 0 ? (
+              {tr.error ? (
+                  <div role="alert" className="text-xs text-red-400">Açık emirler doğrulanamadı.</div>
+                ) : tr.open_orders.length === 0 ? (
                 <div className="text-xs text-[var(--muted)]">Açık emir yok.</div>
               ) : (
                 tr.open_orders.map((o) => (
@@ -992,17 +1129,26 @@ export function BinanceTrView() {
           {subTab === 'history' && (
             <div className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
               <div className="border-b border-[var(--border)] bg-[var(--subbar)] px-3 py-2 flex items-center justify-between text-xs">
-                <span className="font-semibold text-[var(--text)]">{orderSymbol} — Son Emir Geçmişi</span>
+                <span className="font-semibold text-[var(--text)]">
+                  {orderSymbol ? `${orderSymbol} — Son Emir Geçmişi` : 'Son Emir Geçmişi'}
+                </span>
                 <button
                   type="button"
-                  onClick={() => refreshTrades(orderSymbol)}
-                  className="text-[var(--gold)] font-medium"
+                  onClick={() => setHistoryRefresh((revision) => revision + 1)}
+                  disabled={!orderSymbol || currentHistory?.status === 'loading'}
+                  className="touch-target text-[var(--gold)] font-medium disabled:opacity-50"
                 >
                   Yenile
                 </button>
               </div>
-              {trades.length === 0 ? (
-                <div className="p-4 text-xs text-[var(--muted)]">Seçili sembolde kayıtlı emir yok.</div>
+              {!orderSymbol ? (
+                <div role="status" className="p-4 text-xs text-[var(--muted)]">Geçmişi görmek için bir sembol seçin.</div>
+              ) : !currentHistory || currentHistory.status === 'loading' ? (
+                <div role="status" className="p-4 text-xs text-[var(--muted)]">İşlem geçmişi yükleniyor…</div>
+              ) : currentHistory.status === 'error' ? (
+                <div role="alert" className="p-4 text-xs text-[var(--red)]">İşlem geçmişi alınamadı.</div>
+              ) : trades.length === 0 ? (
+                <div role="status" className="p-4 text-xs text-[var(--muted)]">Seçili sembolde kayıtlı emir yok.</div>
               ) : (
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
@@ -1079,6 +1225,32 @@ export function BinanceTrView() {
                   />
                 </label>
               </div>
+              {stops.length > 0 && (
+                <ul aria-label="Akıllı stop durumları" className="space-y-1.5">
+                  {stops.map((stop) => {
+                    const warnings = stopWarnings(stop);
+                    return (
+                      <li key={stop.symbol} className="flex flex-wrap gap-x-2 rounded border border-[var(--gold)]/40 bg-[var(--gold)]/10 px-2.5 py-1.5 text-xs text-[var(--gold)]">
+                        <strong>{stop.symbol}</strong>
+                        <span>{warnings.join(' ') || 'Takipte'}</span>
+                        <button
+                          type="button"
+                          disabled={stopPending || Boolean(stop.sale_client_id)}
+                          aria-label={stop.symbol + ' tüm akıllı stopları iptal et'}
+                          className="touch-target ml-auto rounded border border-current px-2 py-1 disabled:opacity-50"
+                          onClick={() => {
+                            if (window.confirm(stop.symbol + ' için tüm akıllı stoplar iptal edilsin mi?')) {
+                              void toggleSmartStop(stop.symbol.replace(/TRY$/, ''), 0, 0, 'all', true);
+                            }
+                          }}
+                        >
+                          Stopları iptal et
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
               <div className="space-y-1.5 max-h-64 overflow-y-auto">
                 {stopLogs.length === 0 ? (
                   <div className="text-xs text-[var(--muted)]">Henüz akıllı stop günlüğü yok.</div>

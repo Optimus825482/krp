@@ -16,3 +16,13 @@ cp .env.example .env
 docker compose up -d --build
 ```
 Tarayıcıdan `https://alanadiniz.com` (veya `http://localhost:8080`) adresini açıp **"Ana Ekrana Ekle"** ile telefon/masaüstüne kurabilirsiniz.
+
+## Emir ve stop güncellemesi
+
+Sunucu ve PWA sürümlerini birlikte güncelleyin. Önceden açık bir tarayıcı sekmesinde eski sürüm görünüyorsa sayfayı yenileyin. Sunucu açılışta 0006 ve 0007 PostgreSQL geçişlerini çalıştırır. Geçiş öncesinde veritabanı yedeği alın.
+
+**Eski akıllı stoplar yeniden kurulmalıdır.** Eski kayıtlar hesabı ve pozisyonu doğrulamaya yetmez. Uygulama bunları uyarıyla gösterir. Binance TR bölümünde ilgili açık pozisyonun miktarını ve giriş fiyatını kontrol edip istediğiniz BE ve TRL korumalarını ayrı ayrı yeniden kurun. Artık kullanılmayan kayıtları Akıllı Stop Günlüğü üzerinden kaldırabilirsiniz. Sonucu belirsiz bir satışta borsa teyidi gelene kadar ikinci satış gönderilmez.
+
+Emir formu ve rotasyon isteklerinde her yeni işlem için benzersiz bir request_id zorunludur. Bağlantı kesilirse aynı işlem kimliği kullanılmalıdır. Bekleyen yanıtta borsa emir geçmişini kontrol edin. PostgreSQL tanımlanmamışsa tekrar koruması yalnız sunucu süreci boyunca geçerlidir ve akıllı stop kurulamaz. Yapılandırılmış veritabanına erişilemezse ilgili işlemler durdurulur.
+
+Testler için web klasöründe Node 24 ile `node --test tests/tradeRequests.test.mjs` ve `npm run build` çalıştırın. Sunucu klasöründe `cargo test --locked` kullanın. PostgreSQL testlerini dahil etmek için DATABASE_URL değerini veritabanı oluşturma yetkili ayrı bir test sunucusuna yönlendirdikten sonra `cargo test --locked -- --include-ignored` çalıştırın.

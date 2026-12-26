@@ -199,6 +199,34 @@ async fn signed_request(
     path: &str,
     params: &[(&str, String)],
 ) -> Result<Value, String> {
+    signed_request_with_outcome(client, api_key, api_secret, is_post, path, params)
+        .await
+        .map_err(|e| request_message(e, is_post))
+}
+
+pub const UNCERTAIN_ORDER: &str = "Emir sonucu belirsiz. Emir geçmişini kontrol edin.";
+
+fn request_message(e: TrRequestError, is_post: bool) -> String {
+    if is_post && !e.rejected {
+        format!("{UNCERTAIN_ORDER} {}", e.message)
+    } else {
+        e.message
+    }
+}
+
+pub struct TrRequestError {
+    pub message: String,
+    pub rejected: bool,
+}
+
+async fn signed_request_with_outcome(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    is_post: bool,
+    path: &str,
+    params: &[(&str, String)],
+) -> Result<Value, TrRequestError> {
     let ts = chrono::Utc::now().timestamp_millis();
     let mut all: Vec<(&str, String)> = params.to_vec();
     all.push(("timestamp", ts.to_string()));
@@ -227,20 +255,37 @@ async fn signed_request(
             .header("X-MBX-APIKEY", api_key)
     };
 
-    let resp = req.send().await.map_err(|e| format!("Binance TR ağ hatası: {e}"))?;
-    let v: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Binance TR JSON hatası: {e}"))?;
-    let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
-    if code != 0 {
-        let msg = v
-            .get("msg")
-            .and_then(|m| m.as_str())
-            .unwrap_or("Bilinmeyen API hatası");
-        return Err(format!("Binance TR ({code}): {msg}"));
+    let resp = req.send().await.map_err(|e| TrRequestError {
+        message: format!("Binance TR ağ hatası: {}", e.without_url()),
+        rejected: false,
+    })?;
+    let status = resp.status();
+    let body: Value = resp.json().await.map_err(|e| TrRequestError {
+        message: format!("Binance TR HTTP {status}, JSON hatası: {}", e.without_url()),
+        rejected: false,
+    })?;
+    parse_signed_result(status, body)
+}
+
+fn parse_signed_result(status: reqwest::StatusCode, body: Value) -> Result<Value, TrRequestError> {
+    let code = body.get("code").and_then(Value::as_i64);
+    if status.is_success() && code == Some(0) {
+        return Ok(body);
     }
-    Ok(v)
+    let msg = body
+        .get("msg")
+        .and_then(Value::as_str)
+        .unwrap_or("Bilinmeyen API hatası");
+    // A 5xx or malformed response can follow an accepted order. Only explicit
+    // request rejections may release a persisted sale attempt for another POST.
+    let rejected = !status.is_server_error()
+        && (matches!(status.as_u16(), 400 | 401 | 403 | 429)
+            && code.is_some_and(|code| !matches!(code, 0 | -1000 | -1001 | -1006 | -1007))
+            || matches!(code, Some(-1013 | -1021 | -2010 | -2014 | -2015)));
+    Err(TrRequestError {
+        message: format!("Binance TR HTTP {status} ({code:?}): {msg}"),
+        rejected,
+    })
 }
 
 pub async fn fetch_account_summary(
@@ -354,9 +399,10 @@ pub async fn fetch_account_summary(
             } else {
                 None
             };
-            let open_orders = list_open_orders(client, api_key, api_secret, None)
-                .await
-                .unwrap_or_default();
+            let (open_orders, error) = match list_open_orders(client, api_key, api_secret, None).await {
+                Ok(orders) => (orders, None),
+                Err(e) => (Vec::new(), Some(format!("Açık emirler doğrulanamadı: {e}"))),
+            };
             TrAccountSummary {
                 configured: true,
                 free_try,
@@ -366,7 +412,7 @@ pub async fn fetch_account_summary(
                 updated_at_wall,
                 balances,
                 open_orders,
-                error: None,
+                error,
             }
         }
         Err(e) => TrAccountSummary {
@@ -395,6 +441,9 @@ pub async fn list_open_orders(
     }
     let v = signed_request(client, api_key, api_secret, false, "/open/v1/orders", &params).await?;
     let mut out = Vec::new();
+    if !v.pointer("/data/list").is_some_and(Value::is_array) {
+        return Err("Açık emir listesi doğrulanamadı.".into());
+    }
     if let Some(arr) = v.pointer("/data/list").and_then(|x| x.as_array()) {
         for o in arr {
             let order_id = o
@@ -670,29 +719,249 @@ pub async fn market_sell(
     symbol: &str,
     quantity: f64,
 ) -> Result<Value, String> {
-    if quantity <= 0.0 {
-        return Err("Satılacak miktar sıfırdan büyük olmalı.".to_string());
+    market_sell_with_client_id(client, api_key, api_secret, symbol, quantity, None)
+        .await
+        .map_err(|e| request_message(e, true))
+}
+
+pub async fn market_sell_with_client_id(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+    quantity: f64,
+    client_id: Option<&str>,
+) -> Result<Value, TrRequestError> {
+    let rejected = |message: &str| TrRequestError {
+        message: message.to_owned(),
+        rejected: true,
+    };
+    if !quantity.is_finite() || quantity <= 0.0 {
+        return Err(rejected("Satılacak miktar sıfırdan büyük olmalı."));
     }
     let tr_sym = to_tr_symbol(symbol);
     let flt = get_symbol_filter(client, &tr_sym).await;
     let q_str = format_step(quantity, flt.step_size, true);
     if q_str.parse::<f64>().unwrap_or(0.0) <= 0.0 {
-        return Err("Satılabilir miktar minimum adımın altında.".to_string());
+        return Err(rejected("Satılabilir miktar minimum adımın altında."));
     }
-    signed_request(
+    let mut params = vec![
+        ("symbol", tr_sym),
+        ("side", "1".to_owned()),
+        ("type", "2".to_owned()),
+        ("quantity", q_str),
+    ];
+    if let Some(id) = client_id {
+        params.push(("clientId", id.to_owned()));
+    }
+    signed_request_with_outcome(
         client,
         api_key,
         api_secret,
         true,
         "/open/v1/orders",
-        &[
-            ("symbol", tr_sym),
-            ("side", "1".to_string()),
-            ("type", "2".to_string()),
-            ("quantity", q_str),
-        ],
+        &params,
     )
     .await
+}
+
+fn number(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| n.is_finite())
+}
+
+fn integer(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_str()?.parse().ok())
+}
+
+#[derive(Default)]
+pub struct TrAssetQuantity {
+    pub free: f64,
+    pub locked: f64,
+    pub observed_at_ms: i64,
+}
+
+impl TrAssetQuantity {
+    pub fn total(&self) -> f64 {
+        self.free + self.locked
+    }
+}
+
+pub async fn fetch_asset_quantity(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+) -> Result<TrAssetQuantity, String> {
+    let tr_symbol = to_tr_symbol(symbol);
+    let asset = tr_symbol
+        .strip_suffix("_TRY")
+        .ok_or("Geçersiz TRY sembolü.")?;
+    let body = signed_request(
+        client,
+        api_key,
+        api_secret,
+        false,
+        "/open/v1/account/spot",
+        &[],
+    )
+    .await?;
+    let timestamp = integer(&body["timestamp"])
+        .filter(|ts| *ts > 0)
+        .ok_or("Binance TR bakiye zaman damgası eksik.")?;
+    let assets = body
+        .pointer("/data/accountAssets")
+        .and_then(Value::as_array)
+        .ok_or("Binance TR bakiye listesi eksik.")?;
+    for item in assets {
+        let name = item["asset"]
+            .as_str()
+            .ok_or("Binance TR bakiye satırı geçersiz.")?;
+        if name == asset {
+            return Ok(TrAssetQuantity {
+                free: number(&item["free"])
+                    .filter(|n| *n >= 0.0)
+                    .ok_or("Serbest bakiye geçersiz.")?,
+                locked: number(&item["locked"])
+                    .filter(|n| *n >= 0.0)
+                    .ok_or("Kilitli bakiye geçersiz.")?,
+                observed_at_ms: timestamp,
+            });
+        }
+    }
+    Ok(TrAssetQuantity {
+        observed_at_ms: timestamp,
+        ..Default::default()
+    })
+}
+
+pub async fn sold_quantity_since(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+    since_ms: i64,
+) -> Result<f64, String> {
+    const LIMIT: usize = 1000;
+    let symbol = to_tr_symbol(symbol);
+    let mut total = 0.0;
+    let mut cursor: Option<i64> = None;
+    loop {
+        let mut params = vec![
+            ("symbol", symbol.clone()),
+            ("startTime", since_ms.to_string()),
+            ("limit", LIMIT.to_string()),
+        ];
+        if let Some(from_id) = cursor {
+            params.push(("fromId", from_id.to_string()));
+            params.push(("direct", "next".to_owned()));
+        }
+        let body = signed_request(
+            client,
+            api_key,
+            api_secret,
+            false,
+            "/open/v1/orders/trades",
+            &params,
+        )
+        .await?;
+        let trades = body
+            .pointer("/data/list")
+            .and_then(Value::as_array)
+            .ok_or("Binance TR işlem listesi eksik.")?;
+        let mut oldest = i64::MAX;
+        let mut seen = std::collections::HashSet::new();
+        for trade in trades {
+            let id = integer(&trade["tradeId"])
+                .filter(|id| *id >= 0)
+                .ok_or("İşlem kimliği eksik.")?;
+            if cursor.is_some_and(|from_id| from_id < id)
+                || trade["symbol"].as_str() != Some(symbol.as_str())
+            {
+                return Err("Binance TR işlem geçmişi doğrulanamadı.".to_owned());
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            oldest = oldest.min(id);
+            let time = integer(&trade["time"]).ok_or("İşlem zamanı eksik.")?;
+            let buyer = trade["isBuyer"]
+                .as_bool()
+                .or_else(|| match integer(&trade["isBuyer"]) {
+                    Some(0) => Some(false),
+                    Some(1) => Some(true),
+                    _ => None,
+                })
+                .ok_or("İşlem yönü eksik.")?;
+            if !buyer && time >= since_ms {
+                total += number(&trade["qty"])
+                    .filter(|n| *n >= 0.0)
+                    .ok_or("İşlem miktarı eksik.")?;
+            }
+        }
+        if trades.len() < LIMIT || oldest == 0 {
+            return Ok(total);
+        }
+        cursor = Some(oldest - 1);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct TrSaleExecution {
+    pub executed_qty: f64,
+    pub terminal: bool,
+}
+
+fn parse_sale_execution(
+    body: &Value,
+    symbol: &str,
+    client_id: &str,
+) -> Result<TrSaleExecution, String> {
+    let order = &body["data"];
+    let matches_sale = order["clientId"].as_str() == Some(client_id)
+        && order["symbol"]
+            .as_str()
+            .is_some_and(|s| to_tr_symbol(s) == to_tr_symbol(symbol))
+        && integer(&order["side"]) == Some(1);
+    if !matches_sale {
+        return Err("Binance TR satış kimliği doğrulanamadı.".to_owned());
+    }
+    let terminal = match integer(&order["status"]) {
+        Some(2 | 3 | 5 | 6) => true,
+        Some(-2 | 0 | 1 | 4) => false,
+        _ => return Err("Binance TR emir durumu doğrulanamadı.".to_owned()),
+    };
+    let executed_qty = number(&order["executedQty"])
+        .filter(|n| *n >= 0.0)
+        .ok_or("Binance TR gerçekleşen miktarı bildirmedi.")?;
+    if integer(&order["status"]) == Some(2) && executed_qty <= 0.0 {
+        return Err("Binance TR tam dolum için geçerli miktar bildirmedi.".to_owned());
+    }
+    Ok(TrSaleExecution {
+        executed_qty,
+        terminal,
+    })
+}
+
+pub async fn tracked_sale_execution(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+    client_id: &str,
+) -> Result<TrSaleExecution, String> {
+    let body = signed_request(
+        client,
+        api_key,
+        api_secret,
+        false,
+        "/open/v1/orders/detail",
+        &[("clientId", client_id.to_owned())],
+    )
+    .await?;
+    parse_sale_execution(&body, symbol, client_id)
 }
 
 pub async fn limit_buy(
@@ -841,126 +1110,64 @@ pub async fn cancel_order(
     .map(|_| ())
 }
 
-pub async fn quick_rotate_buy(
-    client: &reqwest::Client,
-    api_key: &str,
-    api_secret: &str,
-    target_symbol: &str,
-    live_prices: &HashMap<String, f64>,
-) -> Result<String, String> {
-    if api_key.trim().is_empty() || api_secret.trim().is_empty() {
-        return Err("Binance TR API Key / Secret tanımlı değil.".to_string());
-    }
-    let open_orders = list_open_orders(client, api_key, api_secret, None)
-        .await
-        .unwrap_or_default();
-    let mut canceled = 0usize;
-    for ord in &open_orders {
-        if cancel_order(client, api_key, api_secret, &ord.symbol, &ord.order_id)
-            .await
-            .is_ok()
-        {
-            canceled += 1;
-        }
-    }
-    if canceled > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-    }
-
-    let summary = fetch_account_summary(client, api_key, api_secret, live_prices).await;
-    if let Some(err) = summary.error {
-        return Err(err);
-    }
-
-    let target_base = target_symbol
-        .replace('_', "")
-        .to_uppercase()
-        .strip_suffix("TRY")
-        .unwrap_or(&target_symbol.to_uppercase())
-        .to_string();
-
-    let mut sold = Vec::new();
-    let mut sold_any = false;
-    for b in &summary.balances {
-        if b.asset != "TRY" && b.asset != target_base && b.try_value >= 10.0 && b.free > 0.0 {
-            let mut sold_ok = false;
-            if b.live_price > 0.0 {
-                let limit_px = b.live_price * 0.996;
-                if limit_sell(client, api_key, api_secret, &b.asset, b.free, limit_px)
-                    .await
-                    .is_ok()
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
-                    let check = fetch_account_summary(client, api_key, api_secret, live_prices).await;
-                    let rem_total = check
-                        .balances
-                        .iter()
-                        .find(|x| x.asset == b.asset)
-                        .map(|x| x.free + x.locked)
-                        .unwrap_or(0.0);
-                    if rem_total > b.free * 0.01 {
-                        if let Ok(ords) = list_open_orders(client, api_key, api_secret, Some(&b.asset)).await {
-                            for o in ords {
-                                let _ = cancel_order(client, api_key, api_secret, &o.symbol, &o.order_id).await;
-                            }
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                        let after = fetch_account_summary(client, api_key, api_secret, live_prices).await;
-                        let rem_free = after
-                            .balances
-                            .iter()
-                            .find(|x| x.asset == b.asset)
-                            .map(|x| x.free)
-                            .unwrap_or(0.0);
-                        if rem_free > 0.0 {
-                            if market_sell(client, api_key, api_secret, &b.asset, rem_free).await.is_ok() {
-                                sold_ok = true;
-                            }
-                        } else {
-                            sold_ok = true;
-                        }
-                    } else {
-                        sold_ok = true;
-                    }
-                }
-            }
-            if !sold_ok && market_sell(client, api_key, api_secret, &b.asset, b.free).await.is_ok() {
-                sold_ok = true;
-            }
-            if sold_ok {
-                sold_any = true;
-                sold.push(format!("{} ({:.0} TL)", b.asset, b.try_value));
-            }
-        }
-    }
-
-    let mut free_now = summary.free_try;
-    for attempt in 0..8 {
-        if sold_any || attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        }
-        let refreshed = fetch_account_summary(client, api_key, api_secret, live_prices).await;
-        free_now = refreshed.free_try;
-        if free_now >= 20.0 && (!sold_any || attempt >= 1) {
-            break;
-        }
-    }
-
-    let spend = (free_now * 0.992 * 100.0).floor() / 100.0;
-    if spend < 15.0 {
-        return Err(format!("Yeterli serbest TRY yok ({:.2} TL).", free_now));
-    }
-    market_buy(client, api_key, api_secret, target_symbol, spend).await?;
-    Ok(format!(
-        "{} için {:.2} TL piyasa alımı yapıldı. Satılanlar: {}",
-        to_tr_symbol(target_symbol),
-        spend,
-        if sold.is_empty() { "yok".to_string() } else { sold.join(", ") }
-    ))
-}
+mod rotation;
+pub use rotation::quick_rotate_buy;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn smart_stop_exchange_reject_and_timeout_are_distinct() {
+        use super::parse_signed_result;
+        use reqwest::StatusCode;
+        use serde_json::json;
+
+        for (status, body, rejected) in [
+            (
+                StatusCode::OK,
+                json!({"code": -2010, "msg": "Rejected"}),
+                true,
+            ),
+            (StatusCode::BAD_REQUEST, json!({"code": -1013}), true),
+            (StatusCode::GATEWAY_TIMEOUT, json!({"code": -2010}), false),
+            (StatusCode::OK, json!({"code": -1007}), false),
+            (StatusCode::OK, json!({"data": {}}), false),
+        ] {
+            assert_eq!(
+                parse_signed_result(status, body).unwrap_err().rejected,
+                rejected
+            );
+        }
+    }
+
+    #[test]
+    fn smart_stop_only_uses_confirmed_executed_quantity() {
+        use super::parse_sale_execution;
+        use serde_json::json;
+
+        let mut body = json!({"data": {
+            "clientId": "ss123", "symbol": "ETH_TRY", "side": 1,
+            "status": 1, "origQty": "100", "executedQty": "45.5"
+        }});
+        let partial = parse_sale_execution(&body, "ETHTRY", "ss123").unwrap();
+        assert_eq!(partial.executed_qty, 45.5);
+        assert!(!partial.terminal);
+        body["data"]["status"] = json!("6");
+        assert!(
+            parse_sale_execution(&body, "ETHTRY", "ss123")
+                .unwrap()
+                .terminal
+        );
+        body["data"]["executedQty"] = json!(null);
+        assert!(parse_sale_execution(&body, "ETHTRY", "ss123").is_err());
+        body["data"]["executedQty"] = json!(0);
+        assert_eq!(
+            parse_sale_execution(&body, "ETHTRY", "ss123")
+                .unwrap()
+                .executed_qty,
+            0.0
+        );
+        assert!(parse_sale_execution(&body, "ETHTRY", "wrong").is_err());
+    }
     use super::compute_avg_cost_from_fills;
 
     #[test]

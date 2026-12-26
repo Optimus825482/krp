@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Flame, Search, TrendingUp, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
+import { confirmRotation, sendRotation } from '../tradeRequests';
 import type { OpportunityRow } from '../types';
 
 type FilterKind = 'best' | 'liq' | 'all';
@@ -20,25 +21,14 @@ export function OpportunityView() {
   const [buyingSym, setBuyingSym] = useState<string | null>(null);
 
   async function instantRotateBuy(symbol: string) {
-    if (buyingSym) return;
+    if (buyingSym || !confirmRotation(symbol)) return;
     setBuyingSym(symbol);
     setRotateStatus({
       ok: true,
-      text: `${symbol}: açık emirler iptal ediliyor, limit+piyasa satış sonrası alım yapılıyor...`,
+      text: `${symbol} rotasyonu yürütülüyor…`,
     });
     try {
-      const res = await fetch('/api/tr/rotate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ symbol }),
-      });
-      const d = await res.json().catch(() => ({}));
-      setRotateStatus({
-        ok: Boolean(d.ok),
-        text: d.ok ? d.message : d.error || 'İşlem başarısız',
-      });
-    } catch {
-      setRotateStatus({ ok: false, text: 'Sunucu bağlantı hatası' });
+      setRotateStatus(await sendRotation(symbol));
     } finally {
       setBuyingSym(null);
     }
@@ -69,7 +59,7 @@ export function OpportunityView() {
               : 'border-[#F6465D]/40 bg-[#F6465D]/15 text-[var(--red)]'
           }`}
         >
-          <span>{rotateStatus.text}</span>
+          <span role="status" className="min-w-0 [overflow-wrap:anywhere]">{rotateStatus.text}</span>
           <button type="button" onClick={() => setRotateStatus(null)} className="shrink-0">
             <X className="w-3.5 h-3.5" />
           </button>
@@ -89,6 +79,7 @@ export function OpportunityView() {
               rank={i + 1}
               row={r}
               busy={buyingSym === r.symbol}
+              rotationPending={buyingSym !== null}
               onClick={() => openChart(r.symbol)}
               onBuy={() => instantRotateBuy(r.symbol)}
             />
@@ -227,12 +218,14 @@ function TopCard({
   rank,
   row,
   busy,
+  rotationPending,
   onClick,
   onBuy,
 }: {
   rank: number;
   row: OpportunityRow;
   busy: boolean;
+  rotationPending: boolean;
   onClick: () => void;
   onBuy: () => void;
 }) {
@@ -243,6 +236,7 @@ function TopCard({
       role="button"
       tabIndex={0}
       onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           onClick();
@@ -278,7 +272,7 @@ function TopCard({
           <span>{row.short_liq_usdt > 0 ? `Liq $${Math.round(row.short_liq_usdt)}` : row.eta_label}</span>
           <button
             type="button"
-            disabled={busy}
+            disabled={rotationPending}
             onClick={(e) => {
               e.stopPropagation();
               onBuy();

@@ -14,6 +14,7 @@ import {
 } from 'lightweight-charts';
 import { Bot, Clock, Eye, EyeOff, Palette, Plus, RotateCcw, Search, Settings2, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
+import { confirmRotation, sendRotation } from '../tradeRequests';
 import type { KlineCandleDto } from '../types';
 import {
   DEFAULT_INDICATORS,
@@ -135,6 +136,7 @@ export function ChartView({
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [rotating, setRotating] = useState(false);
 
   const [indicators, setIndicators] = useState<ChartIndicator[]>(() => loadSavedIndicators());
   const [showPicker, setShowPicker] = useState(false);
@@ -546,14 +548,14 @@ export function ChartView({
   }, [activePositions, symbol, interval, theme, indicators, chartStyle]);
 
   async function quickRotate() {
-    setActionMsg('Rotasyon emri gönderiliyor...');
-    const res = await fetch('/api/tr/rotate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbol }),
-    });
-    const d = await res.json().catch(() => ({}));
-    setActionMsg(d.ok ? d.message : d.error || 'İşlem başarısız');
+    if (symQuery !== symbol || rotating || !confirmRotation(symbol)) return;
+    setRotating(true);
+    setActionMsg(`${symbol} rotasyonu yürütülüyor…`);
+    try {
+      setActionMsg((await sendRotation(symbol)).text);
+    } finally {
+      setRotating(false);
+    }
   }
 
   const editingInd = indicators.find((i) => i.id === editingId) ?? null;
@@ -575,9 +577,9 @@ export function ChartView({
                 <Search className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
                 <input
                   value={symQuery}
-                  onFocus={() => {
+                  onFocus={(e) => {
                     setSymFocused(true);
-                    if (symQuery === symbol) setSymQuery('');
+                    if (symQuery === symbol) e.currentTarget.select();
                   }}
                   onChange={(e) => {
                     setSymQuery(e.target.value.toUpperCase());
@@ -691,7 +693,8 @@ export function ChartView({
             <>
               <button
                 onClick={quickRotate}
-                className="touch-target rounded bg-[#0ECB81] px-2.5 py-1 text-xs font-semibold text-[#0B0E11] flex items-center gap-1"
+                disabled={rotating || symQuery !== symbol}
+                className="touch-target rounded bg-[#0ECB81] px-2.5 py-1 text-xs font-semibold text-[#0B0E11] flex items-center gap-1 disabled:opacity-50"
               >
                 <Zap className="w-3.5 h-3.5" />
                 TR Hızlı Al
@@ -975,7 +978,7 @@ export function ChartView({
       )}
 
       {actionMsg && (
-        <div className="rounded-lg border border-[#F0B90B]/40 bg-[#F0B90B]/10 px-3 py-2 text-xs text-[var(--text)]">
+        <div role="status" className="rounded-lg border border-[#F0B90B]/40 bg-[#F0B90B]/10 px-3 py-2 text-xs text-[var(--text)] [overflow-wrap:anywhere]">
           {actionMsg}
         </div>
       )}

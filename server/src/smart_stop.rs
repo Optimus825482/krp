@@ -41,6 +41,16 @@ pub struct SmartStop {
     pub trail_dist_pct: f64,
     pub peak_price: f64,
     pub stop_price: f64,
+    pub position_id: Option<String>,
+    #[serde(skip)]
+    account_tag: Option<String>,
+    pub opened_at_ms: Option<i64>,
+    #[serde(skip)]
+    initial_qty: Option<f64>,
+    pub exit_reason: Option<String>,
+    pub sale_client_id: Option<String>,
+    #[serde(skip)]
+    pub sale_accounted_qty: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +77,51 @@ impl SmartStop {
             trail_dist_pct: trail_dist_pct.clamp(0.2, 5.0),
             peak_price: entry_price,
             stop_price: 0.0,
+            position_id: None,
+            account_tag: None,
+            opened_at_ms: None,
+            initial_qty: None,
+            exit_reason: None,
+            sale_client_id: None,
+            sale_accounted_qty: 0.0,
+        }
+    }
+
+    pub fn bind_position(&mut self, api_key: &str, opened_at_ms: i64) {
+        self.position_id = Some(hex::encode(rand::random::<[u8; 16]>()));
+        self.account_tag = Some(account_tag(api_key));
+        self.opened_at_ms = Some(opened_at_ms);
+        self.initial_qty = Some(self.qty);
+    }
+
+    pub fn belongs_to_account(&self, api_key: &str) -> bool {
+        self.account_tag.as_deref() == Some(account_tag(api_key).as_str())
+    }
+
+    pub fn has_unresolved_sale(&self) -> bool {
+        self.exit_reason.is_some() || self.sale_client_id.is_some()
+    }
+
+    pub fn remaining_qty(&self, held_qty: f64, sold_since_open: f64) -> f64 {
+        let original_qty = self.initial_qty.unwrap_or(self.qty);
+        let remaining = self.qty.min(held_qty).min(original_qty - sold_since_open);
+        round_remaining(remaining, original_qty)
+    }
+
+    pub fn start_sale(&mut self) -> String {
+        let id = format!("ss{}", hex::encode(rand::random::<[u8; 12]>()));
+        self.sale_client_id = Some(id.clone());
+        self.sale_accounted_qty = 0.0;
+        id
+    }
+
+    pub fn account_sale(&mut self, executed_qty: f64, terminal: bool) {
+        let newly_executed = executed_qty - self.sale_accounted_qty;
+        self.qty = round_remaining(self.qty - newly_executed, self.qty);
+        self.sale_accounted_qty = executed_qty;
+        if terminal {
+            self.sale_client_id = None;
+            self.sale_accounted_qty = 0.0;
         }
     }
 
@@ -145,26 +200,38 @@ impl SmartStop {
     }
 }
 
-pub async fn load_all(pool: Option<&PgPool>) -> HashMap<String, SmartStop> {
-    let Some(p) = pool else {
-        return HashMap::new();
-    };
-    let Ok(rows) = sqlx::query_as::<_, SmartStop>(
-        "SELECT symbol, entry_price, qty, be_armed, trail_armed, be_active, trail_active, be_trigger_pct, trail_trigger_pct, trail_dist_pct, peak_price, stop_price FROM smart_stops",
-    )
-    .fetch_all(p)
-    .await
-    else {
-        return HashMap::new();
-    };
-    rows.into_iter().map(|s| (s.symbol.clone(), s)).collect()
+pub fn normalize_symbol(value: &str) -> String {
+    crate::binance_tr::to_tr_symbol(value).replace('_', "")
 }
 
-pub async fn upsert(pool: Option<&PgPool>, s: &SmartStop) {
-    let Some(p) = pool else { return };
-    let _ = sqlx::query(
-        "INSERT INTO smart_stops (symbol, entry_price, qty, be_armed, trail_armed, be_active, trail_active, be_trigger_pct, trail_trigger_pct, trail_dist_pct, peak_price, stop_price, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
+fn account_tag(api_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(api_key.as_bytes()))
+}
+
+fn round_remaining(remaining: f64, original_qty: f64) -> f64 {
+    if remaining <= original_qty * f64::EPSILON * 8.0 {
+        0.0
+    } else {
+        remaining
+    }
+}
+
+pub async fn load_all(pool: Option<&PgPool>) -> Result<HashMap<String, SmartStop>, sqlx::Error> {
+    let Some(p) = pool else {
+        return Ok(HashMap::new());
+    };
+    let rows = sqlx::query_as::<_, SmartStop>("SELECT * FROM smart_stops")
+        .fetch_all(p)
+        .await?;
+    Ok(rows.into_iter().map(|s| (s.symbol.clone(), s)).collect())
+}
+
+pub async fn upsert(pool: Option<&PgPool>, s: &SmartStop) -> Result<(), sqlx::Error> {
+    let p = pool.ok_or(sqlx::Error::PoolClosed)?;
+    sqlx::query(
+        "INSERT INTO smart_stops (symbol, entry_price, qty, be_armed, trail_armed, be_active, trail_active, be_trigger_pct, trail_trigger_pct, trail_dist_pct, peak_price, stop_price, position_id, account_tag, opened_at_ms, initial_qty, exit_reason, sale_client_id, sale_accounted_qty, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NOW())
          ON CONFLICT (symbol) DO UPDATE SET
            entry_price = EXCLUDED.entry_price,
            qty = EXCLUDED.qty,
@@ -177,6 +244,13 @@ pub async fn upsert(pool: Option<&PgPool>, s: &SmartStop) {
            trail_dist_pct = EXCLUDED.trail_dist_pct,
            peak_price = EXCLUDED.peak_price,
            stop_price = EXCLUDED.stop_price,
+           position_id = EXCLUDED.position_id,
+           account_tag = EXCLUDED.account_tag,
+           opened_at_ms = EXCLUDED.opened_at_ms,
+           initial_qty = EXCLUDED.initial_qty,
+           exit_reason = EXCLUDED.exit_reason,
+           sale_client_id = EXCLUDED.sale_client_id,
+           sale_accounted_qty = EXCLUDED.sale_accounted_qty,
            updated_at = NOW()",
     )
     .bind(&s.symbol)
@@ -191,28 +265,35 @@ pub async fn upsert(pool: Option<&PgPool>, s: &SmartStop) {
     .bind(s.trail_dist_pct)
     .bind(s.peak_price)
     .bind(s.stop_price)
+    .bind(&s.position_id)
+    .bind(&s.account_tag)
+    .bind(s.opened_at_ms)
+    .bind(s.initial_qty)
+    .bind(&s.exit_reason)
+    .bind(&s.sale_client_id)
+    .bind(s.sale_accounted_qty)
     .execute(p)
-    .await;
+    .await?;
+    Ok(())
 }
 
-pub async fn delete_by_symbol(pool: Option<&PgPool>, symbol: &str) {
-    let Some(p) = pool else { return };
-    let _ = sqlx::query("DELETE FROM smart_stops WHERE symbol = $1")
+pub async fn delete_by_symbol(pool: Option<&PgPool>, symbol: &str) -> Result<(), sqlx::Error> {
+    let p = pool.ok_or(sqlx::Error::PoolClosed)?;
+    sqlx::query("DELETE FROM smart_stops WHERE symbol = $1")
         .bind(symbol.to_uppercase())
         .execute(p)
-        .await;
+        .await?;
+    Ok(())
 }
 
 pub async fn log_event(pool: Option<&PgPool>, symbol: &str, event: &str, detail: &str) {
     let Some(p) = pool else { return };
-    let _ = sqlx::query(
-        "INSERT INTO smart_stop_logs (symbol, event, detail) VALUES ($1, $2, $3)",
-    )
-    .bind(symbol.to_uppercase())
-    .bind(event)
-    .bind(detail)
-    .execute(p)
-    .await;
+    let _ = sqlx::query("INSERT INTO smart_stop_logs (symbol, event, detail) VALUES ($1, $2, $3)")
+        .bind(symbol.to_uppercase())
+        .bind(event)
+        .bind(detail)
+        .execute(p)
+        .await;
 }
 
 pub async fn list_logs(pool: Option<&PgPool>) -> Vec<SmartStopLogDto> {
@@ -243,6 +324,26 @@ pub async fn list_logs(pool: Option<&PgPool>) -> Vec<SmartStopLogDto> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smart_stop_position_is_never_refilled_by_a_new_purchase() {
+        let mut stop = SmartStop::new("ETHTRY", 100.0, 10.0, 1.0);
+        assert!(!stop.belongs_to_account("fixture"));
+        stop.bind_position("fixture", 1_000);
+        assert!(stop.belongs_to_account("fixture"));
+        assert!(!stop.belongs_to_account("other-fixture"));
+        let old_position = stop.position_id.clone();
+        assert_eq!(stop.remaining_qty(10.0, 10.0), 0.0);
+        stop.account_sale(4.0, true);
+        assert_eq!(stop.qty, 6.0);
+        assert_eq!(stop.remaining_qty(18.0, 4.0), 6.0);
+        assert_eq!(stop.remaining_qty(6.0, 5.0), 5.0);
+
+        let mut new_stop = SmartStop::new("ETHTRY", 108.0, 10.0, 1.0);
+        new_stop.bind_position("fixture", 2_000);
+        assert_ne!(new_stop.position_id, old_position);
+        assert!(!new_stop.has_unresolved_sale());
+    }
 
     #[test]
     fn be_and_trailing_arm_activate_and_trigger_exit() {

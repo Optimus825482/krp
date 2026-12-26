@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from './store';
+import { confirmRotation, sendRotation } from './tradeRequests';
 import type { MarketSnapshotDto, OpportunityRow, TabKey } from './types';
 import { LoginGate } from './components/LoginGate';
 import { PwaInstallBanner } from './components/PwaInstallBanner';
@@ -134,6 +135,7 @@ export function App() {
   }, [authenticated, setSnapshot, applyLivePrices, setWsConnected, setEliteAlert]);
 
   const [rotateBanner, setRotateBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  const [rotating, setRotating] = useState(false);
 
   async function logout() {
     await fetch('/api/auth/logout', { method: 'POST' });
@@ -141,24 +143,17 @@ export function App() {
   }
 
   async function quickRotateFromAlert(symbol: string) {
+    if (rotating || !confirmRotation(symbol)) return;
     setEliteAlert(null);
+    setRotating(true);
     setRotateBanner({
       ok: true,
-      text: `${symbol}: açık emirler iptal ediliyor, limit+piyasa satış sonrası alım yapılıyor...`,
+      text: `${symbol} rotasyonu yürütülüyor…`,
     });
     try {
-      const res = await fetch('/api/tr/rotate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ symbol }),
-      });
-      const d = await res.json().catch(() => ({}));
-      setRotateBanner({
-        ok: Boolean(d.ok),
-        text: d.ok ? d.message : d.error || 'İşlem başarısız',
-      });
-    } catch {
-      setRotateBanner({ ok: false, text: 'Sunucu bağlantı hatası' });
+      setRotateBanner(await sendRotation(symbol));
+    } finally {
+      setRotating(false);
     }
     setTab('tr');
   }
@@ -274,7 +269,7 @@ export function App() {
               : 'border-[#F6465D]/40 bg-[#F6465D]/15 text-[var(--red)]'
           }`}
         >
-          <span>{rotateBanner.text}</span>
+          <span role="status" className="min-w-0 [overflow-wrap:anywhere]">{rotateBanner.text}</span>
           <button type="button" onClick={() => setRotateBanner(null)} className="shrink-0">
             <X className="w-3.5 h-3.5" />
           </button>
@@ -303,7 +298,8 @@ export function App() {
             </button>
             <button
               onClick={() => quickRotateFromAlert(eliteAlert.symbol)}
-              className="rounded bg-[#0ECB81] px-2.5 py-1 text-xs font-semibold text-[#0B0E11]"
+              disabled={rotating}
+              className="touch-target rounded bg-[#0ECB81] px-2.5 py-1 text-xs font-semibold text-[#0B0E11] disabled:opacity-50"
             >
               Hızlı Al
             </button>
