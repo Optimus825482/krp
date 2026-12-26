@@ -200,17 +200,17 @@ export function ScannerAiView() {
               🔎 Fırsat Tara
             </button>
           </div>
-          <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+          <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
             {msgs.map((m, idx) => (
               <div
                 key={idx}
-                className={`rounded-lg px-3 py-2 text-xs whitespace-pre-wrap ${
+                className={`rounded-lg px-3 py-2.5 text-xs ${
                   m.role === 'user'
-                    ? 'bg-[#F0B90B]/15 text-[var(--text)] ml-8'
-                    : 'bg-[var(--subbar)] text-[var(--text)] mr-8 border border-[var(--border)]'
+                    ? 'bg-[#F0B90B]/15 text-[var(--text)] ml-8 whitespace-pre-wrap'
+                    : 'bg-[var(--subbar)] text-[var(--text)] mr-4 border border-[var(--border)]'
                 }`}
               >
-                {m.content}
+                {m.role === 'user' ? m.content : <FormattedAiReply text={m.content} />}
               </div>
             ))}
           </div>
@@ -319,6 +319,132 @@ export function ScannerAiView() {
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+function renderInlineFormatted(raw: string) {
+  const clean = raw.replace(/`([^`]+)`/g, '$1');
+  const tokens = clean.split(/(\*\*[^*]+\*\*|[+-]?\d+(?:[.,]\d+)?%)/g);
+  return tokens.map((tok, i) => {
+    if (!tok) return null;
+    if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
+      return (
+        <strong key={i} className="font-semibold text-[var(--text)]">
+          {tok.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (/^\+\d+(?:[.,]\d+)?%$/.test(tok)) {
+      return (
+        <span key={i} className="font-mono font-semibold text-[var(--green)]">
+          {tok}
+        </span>
+      );
+    }
+    if (/^-\d+(?:[.,]\d+)?%$/.test(tok)) {
+      return (
+        <span key={i} className="font-mono font-semibold text-[var(--red)]">
+          {tok}
+        </span>
+      );
+    }
+    return <span key={i}>{tok}</span>;
+  });
+}
+
+function classifySection(line: string): {
+  badge?: string;
+  badgeCls: string;
+  borderCls: string;
+  body: string;
+} {
+  const stripped = line.replace(/^[-•*]\s+/, '').trim();
+  const m = stripped.match(/^\*{0,2}([^:*]+?)\*{0,2}:\s*\*{0,2}\s*(.+)$/);
+  if (!m) {
+    return { badgeCls: '', borderCls: '', body: stripped };
+  }
+  const label = m[1].trim();
+  const rest = m[2].replace(/^\*\*/, '').trim();
+  const low = label.toLowerCase();
+  if (low.includes('risk') || low.includes('çıkış') || low.includes('tehlike')) {
+    return {
+      badge: label,
+      badgeCls: 'bg-[#F6465D]/15 text-[var(--red)]',
+      borderCls: 'border-l-2 border-[#F6465D]',
+      body: rest,
+    };
+  }
+  if (low.includes('karar') || low.includes('net') || low.includes('eylem')) {
+    return {
+      badge: label,
+      badgeCls: 'bg-[#F0B90B]/20 text-[var(--gold)]',
+      borderCls: 'border-l-2 border-[#F0B90B]',
+      body: rest,
+    };
+  }
+  if (low.includes('yön') || low.includes('trend')) {
+    return {
+      badge: label,
+      badgeCls: 'bg-[#0ECB81]/15 text-[var(--green)]',
+      borderCls: 'border-l-2 border-[#0ECB81]',
+      body: rest,
+    };
+  }
+  if (low.includes('ml') || low.includes('hafıza') || low.includes('duvar') || low.includes('likidite')) {
+    return {
+      badge: label,
+      badgeCls: 'bg-sky-500/15 text-sky-400',
+      borderCls: 'border-l-2 border-sky-400',
+      body: rest,
+    };
+  }
+  return {
+    badge: label,
+    badgeCls: 'bg-[var(--bg)] text-[var(--muted)]',
+    borderCls: 'border-l-2 border-[var(--border)]',
+    body: rest,
+  };
+}
+
+function FormattedAiReply({ text }: { text: string }) {
+  const lines = text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  return (
+    <div className="space-y-1.5 leading-relaxed">
+      {lines.map((line, i) => {
+        const isBullet = /^[-•*]\s+/.test(line);
+        if (i === 0 && !isBullet) {
+          const titleClean = line.replace(/\*\*/g, '');
+          return (
+            <div
+              key={i}
+              className="text-xs font-bold text-[var(--gold)] border-b border-[var(--border)] pb-1 mb-1"
+            >
+              {titleClean}
+            </div>
+          );
+        }
+        const sec = classifySection(line);
+        if (sec.badge) {
+          return (
+            <div key={i} className={`pl-2 py-0.5 rounded-r bg-[var(--bg)]/40 ${sec.borderCls}`}>
+              <span className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold mr-1.5 ${sec.badgeCls}`}>
+                {sec.badge}
+              </span>
+              <span className="text-[var(--text)]">{renderInlineFormatted(sec.body)}</span>
+            </div>
+          );
+        }
+        return (
+          <div key={i} className="text-[var(--text)]">
+            {renderInlineFormatted(sec.body)}
+          </div>
+        );
+      })}
     </div>
   );
 }

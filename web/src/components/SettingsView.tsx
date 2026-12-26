@@ -35,8 +35,6 @@ export function SettingsView() {
   const fontScale = useAppStore((s) => s.fontScale);
   const setFontScale = useAppStore((s) => s.setFontScale);
   const [dto, setDto] = useState<SettingsDto | null>(null);
-  const [trKey, setTrKey] = useState('');
-  const [trSecret, setTrSecret] = useState('');
   const [provider, setProvider] = useState('openai');
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
   const [llmKey, setLlmKey] = useState('');
@@ -107,8 +105,6 @@ export function SettingsView() {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          binance_tr_api_key: trKey.trim() || undefined,
-          binance_tr_api_secret: trSecret.trim() || undefined,
           llm_provider: provider,
           llm_base_url: baseUrl.trim(),
           llm_api_key: llmKey.trim() || undefined,
@@ -121,8 +117,6 @@ export function SettingsView() {
         const updated: SettingsDto = await res.json();
         setDto(updated);
         setModels(updated.llm_models);
-        setTrKey('');
-        setTrSecret('');
         setLlmKey('');
         setStatusMsg('Ayarlar şifreli olarak PostgreSQL veritabanına kaydedildi.');
       } else {
@@ -270,60 +264,29 @@ export function SettingsView() {
         </div>
       </div>
 
-      {/* Binance TR API */}
-      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-bold text-[var(--text)] flex items-center gap-1.5">
-            <KeyRound className="w-4 h-4 text-[var(--gold)]" />
-            BİNANCE TR API ANAHTARLARI
-          </h2>
-          <div className="flex items-center gap-2">
-            <span
-              className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
-                dto?.binance_tr_configured
-                  ? 'bg-[#0ECB81]/15 text-[var(--green)]'
-                  : 'bg-[var(--subbar)] text-[var(--muted)]'
-              }`}
-            >
-              {dto?.binance_tr_configured
-                ? `Bağlı (${dto.binance_tr_api_key_masked})`
-                : 'Tanımlı değil'}
-            </span>
-            {dto?.binance_tr_configured && (
-              <button
-                type="button"
-                onClick={() => clearSecret('tr')}
-                className="text-[var(--red)] p-1"
-                title="Binance TR anahtarlarını sil"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
-            )}
+      {/* Binance TR API (.env / Coolify Environment) */}
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <KeyRound className="w-4 h-4 text-[var(--gold)]" />
+          <div>
+            <h2 className="text-xs font-bold text-[var(--text)]">BİNANCE TR API ANAHTARLARI</h2>
+            <p className="text-[11px] text-[var(--muted)]">
+              Güvenlik için yalnızca sunucu ortam değişkenlerinden (<code>BINANCE_TR_API_KEY</code> /{' '}
+              <code>BINANCE_TR_API_SECRET</code>) okunur.
+            </p>
           </div>
         </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <div>
-            <label className="block text-[11px] text-[var(--muted)] mb-1">API Key</label>
-            <input
-              type="password"
-              value={trKey}
-              onChange={(e) => setTrKey(e.target.value)}
-              placeholder={dto?.binance_tr_api_key_masked || 'Yeni API Key girin'}
-              className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
-            />
-          </div>
-          <div>
-            <label className="block text-[11px] text-[var(--muted)] mb-1">API Secret</label>
-            <input
-              type="password"
-              value={trSecret}
-              onChange={(e) => setTrSecret(e.target.value)}
-              placeholder={dto?.binance_tr_api_secret_masked || 'Yeni API Secret girin'}
-              className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
-            />
-          </div>
-        </div>
+        <span
+          className={`rounded px-2.5 py-1 text-[11px] font-semibold ${
+            dto?.binance_tr_configured
+              ? 'bg-[#0ECB81]/15 text-[var(--green)]'
+              : 'bg-[var(--subbar)] text-[var(--muted)]'
+          }`}
+        >
+          {dto?.binance_tr_configured
+            ? `ENV Bağlı (${dto.binance_tr_api_key_masked})`
+            : 'ENV Tanımlı Değil'}
+        </span>
       </div>
 
       {/* LLM Provider & Model */}

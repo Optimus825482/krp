@@ -388,21 +388,7 @@ async fn api_settings_put(
 ) -> impl IntoResponse {
     let dto = {
         let mut s = st.rt.settings.write().await;
-        if req.clear_binance_tr.unwrap_or(false) {
-            s.binance_tr_api_key.clear();
-            s.binance_tr_api_secret.clear();
-        } else {
-            if let Some(k) = req.binance_tr_api_key {
-                if !k.trim().is_empty() {
-                    s.binance_tr_api_key = k.trim().to_string();
-                }
-            }
-            if let Some(sec) = req.binance_tr_api_secret {
-                if !sec.trim().is_empty() {
-                    s.binance_tr_api_secret = sec.trim().to_string();
-                }
-            }
-        }
+        // Binance TR anahtarları yalnızca .env / ortam değişkenlerinden okunur.
         if req.clear_llm_key.unwrap_or(false) {
             s.llm_api_key.clear();
         } else if let Some(k) = req.llm_api_key {

@@ -51,7 +51,6 @@ export function BinanceTrView() {
   const snapshot = useAppStore((s) => s.snapshot);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const openChart = useAppStore((s) => s.openChart);
-  const setTab = useAppStore((s) => s.setTab);
 
   const [tr, setTr] = useState<TrAccountDto | null>(null);
   const [subTab, setSubTab] = useState<'positions' | 'orders' | 'history' | 'smart_stop'>('positions');
@@ -301,14 +300,9 @@ export function BinanceTrView() {
       {!tr?.configured ? (
         <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
           <span className="text-[var(--muted)]">
-            Gerçek Binance TR hesabınızı görmek ve işlem açmak için Ayarlar ekranından API Key & Secret ekleyin.
+            Gerçek Binance TR hesabınızı görmek ve işlem açmak için Coolify / <code>.env</code> içine{' '}
+            <code>BINANCE_TR_API_KEY</code> ve <code>BINANCE_TR_API_SECRET</code> ekleyin.
           </span>
-          <button
-            onClick={() => setTab('settings')}
-            className="touch-target rounded-md bg-[#F0B90B] px-3 py-1.5 font-semibold text-[#0B0E11]"
-          >
-            Ayarlara Git
-          </button>
         </div>
       ) : (
         <>

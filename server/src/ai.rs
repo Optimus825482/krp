@@ -104,7 +104,7 @@ pub async fn ask_scanner_ai(
 
     let reply = if !settings.llm_api_key.trim().is_empty() {
         let url = normalize_chat_url(&settings.llm_base_url);
-        let sys = "Sen Crypto Scanner Pro'nun kısa ve net Türkçe piyasa analistisin. Ham indikatör tablosu dökme; 4-5 kısa maddede yön, alıcı/satıcı duvarı, çıkış riski, kayıtlı hafıza dersine göre uyarı ve net eylem yaz.";
+        let sys = "Sen Crypto Scanner Pro'nun kısa ve net Türkçe piyasa analistisin. Yanıtını tam ve kesilmeden şu yapılandırılmış formatta ver:\nBaşlık satırı (Sembol — Kısa Durum)\n- Yön: ...\n- Likidite/Duvar: ...\n- Risk/Çıkış: ...\n- ML & Hafıza: ...\n- Net Karar: ...";
         let prompt = format!(
             "Katmanlı Vektörel Hafıza:\n{mem_block}\n\nCanlı Piyasa & TA & ML Özeti:\n{context_summary}\n\nSoru: {user_msg}"
         );
@@ -115,7 +115,7 @@ pub async fn ask_scanner_ai(
                 {"role": "user", "content": prompt}
             ],
             "temperature": 0.3,
-            "max_tokens": 420
+            "max_tokens": 900
         });
         match client
             .post(&url)

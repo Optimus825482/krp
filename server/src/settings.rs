@@ -85,8 +85,6 @@ impl RuntimeSettings {
                 continue;
             };
             match k.as_str() {
-                "binance_tr_api_key" => s.binance_tr_api_key = val,
-                "binance_tr_api_secret" => s.binance_tr_api_secret = val,
                 "llm_provider" => s.llm_provider = val,
                 "llm_base_url" => s.llm_base_url = val,
                 "llm_api_key" => s.llm_api_key = val,
@@ -112,8 +110,6 @@ impl RuntimeSettings {
         };
         let models_json = serde_json::to_string(&self.llm_models).unwrap_or_else(|_| "[]".to_string());
         let pairs = [
-            ("binance_tr_api_key", self.binance_tr_api_key.as_str()),
-            ("binance_tr_api_secret", self.binance_tr_api_secret.as_str()),
             ("llm_provider", self.llm_provider.as_str()),
             ("llm_base_url", self.llm_base_url.as_str()),
             ("llm_api_key", self.llm_api_key.as_str()),
