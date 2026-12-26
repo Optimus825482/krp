@@ -308,11 +308,25 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
             })
         .clamp(0.02, 0.45);
         let v6_allow = stop_risk_prob <= 0.30 && spread_pct.unwrap_or(0.15) <= 0.45;
-        let final_score = (raw_score * 0.55 + fc.p_fast_riser * 100.0 * 0.45).clamp(1.0, 99.0);
+        let climax_liq = short_liq_usdt > 7_500.0 && vel_1m <= 0.0;
+        let mut final_score = (raw_score * 0.55 + fc.p_fast_riser * 100.0 * 0.45).clamp(1.0, 99.0);
+        if climax_liq {
+            final_score *= 0.80;
+        }
+        if stop_risk_prob > 0.18 {
+            final_score *= (1.0 - (stop_risk_prob - 0.18) * 2.5).clamp(0.45, 1.0);
+        }
 
-        let tier = if v6_allow && final_score >= 56.0 && fc.p_fast_riser >= 0.45 {
+        let tier = if v6_allow
+            && stop_risk_prob <= 0.18
+            && !climax_liq
+            && fc.pred_ret_pct >= 0.02
+            && fc.p_up > fc.p_dn
+            && final_score >= 56.0
+            && fc.p_fast_riser >= 0.45
+        {
             "ELİT".to_string()
-        } else if v6_allow && (final_score >= 42.0 || short_liq_usdt >= 2_500.0) {
+        } else if v6_allow && (final_score >= 42.0 || (short_liq_usdt >= 2_500.0 && short_liq_usdt <= 7_500.0)) {
             "HIZLI".to_string()
         } else {
             "İZLE".to_string()

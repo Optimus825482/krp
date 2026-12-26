@@ -515,7 +515,7 @@ impl PaperPortfolio {
         if qty <= 0.0 || !qty.is_finite() {
             return false;
         }
-        let hard_stop_pct = (1.8 * row.atr14_pct.max(0.4)).clamp(1.5, 2.4);
+        let hard_stop_pct = (1.6 * row.atr14_pct.max(0.4)).clamp(1.4, 1.9);
         let entry_reason = format!(
             "{} · Skor {:.0} · ML15 {:+.2}% · Liq ${:.0}",
             row.tier, row.final_score, row.pred_15m_pct, row.short_liq_usdt
@@ -576,7 +576,7 @@ impl PaperPortfolio {
         pos.invested_try -= half_inv;
         pos.entry_fee_try *= 0.5;
         pos.partial_tp_done = true;
-        pos.be_floor_price = pos.entry_price * 1.0035;
+        pos.be_floor_price = pos.entry_price * 1.0060; // +%0.60 komisyon + slipaj koruma tabanı
         self.cash_try += net_proceeds;
 
         let t = ClosedOppTrade {
@@ -670,10 +670,13 @@ enum ExitDecision {
 
 pub fn qualifies_for_entry(row: &OpportunityRow) -> bool {
     if !row.v6_allow
-        || row.stop_risk_prob > 0.24
+        || row.stop_risk_prob > 0.18
         || row.spread_pct.unwrap_or(0.15) > 0.30
         || row.last_price < 0.02
     {
+        return false;
+    }
+    if row.short_liq_usdt > 7_500.0 && row.chg_1m.unwrap_or(0.0) <= 0.0 {
         return false;
     }
     if row.pred_15m_pct < 0.02 || row.pred_15m_up <= row.pred_15m_dn {
@@ -685,7 +688,7 @@ pub fn qualifies_for_entry(row: &OpportunityRow) -> bool {
             || (row.chg_5m.unwrap_or(0.0) >= 0.80
                 && row.chg_1m.unwrap_or(0.0) > 0.0
                 && row.pred_15m_fast >= 0.45));
-    let is_liq = row.short_liq_usdt >= 2_500.0 && row.final_score >= 46.0;
+    let is_liq = row.short_liq_usdt >= 2_500.0 && row.short_liq_usdt <= 7_500.0 && row.final_score >= 46.0;
     is_elite || is_liq
 }
 
@@ -699,15 +702,15 @@ pub fn compute_position_size_try(
     }
     let mut mult = 1.0_f64;
     let mut tags: Vec<&str> = Vec::new();
-    if row.tier == "ELİT" && row.short_liq_usdt >= 3_000.0 && row.pred_15m_fast >= 0.50 {
-        mult *= 1.55;
-        tags.push("Elit+Liq+ML(1.55x)");
-    } else if row.short_liq_usdt >= 5_000.0 {
+    if row.short_liq_usdt >= 6_000.0 {
+        mult *= 0.75;
+        tags.push("ClimaxLiq(-%25)");
+    } else if row.tier == "ELİT" && row.short_liq_usdt >= 1_000.0 && row.pred_15m_fast >= 0.50 {
         mult *= 1.35;
-        tags.push("GüçlüLiq(1.35x)");
-    } else if row.tier == "ELİT" && row.short_liq_usdt >= 1_000.0 {
-        mult *= 1.30;
-        tags.push("Elit+Liq(1.30x)");
+        tags.push("Elit+Liq+ML(1.35x)");
+    } else if row.tier == "ELİT" && row.short_liq_usdt >= 400.0 {
+        mult *= 1.25;
+        tags.push("Elit+Liq(1.25x)");
     } else if row.short_liq_usdt < 250.0 {
         mult *= 0.70;
         tags.push("LiqYok(-%30)");
