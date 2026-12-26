@@ -696,7 +696,7 @@ pub fn qualifies_for_entry(row: &OpportunityRow) -> bool {
     {
         return false;
     }
-    if row.short_liq_usdt > 7_500.0 && row.chg_1m.unwrap_or(0.0) <= 0.0 {
+    if row.short_liq_usdt > 7_500.0 {
         return false;
     }
     let c1 = row.chg_1m.unwrap_or(0.0);
@@ -846,6 +846,14 @@ mod tests {
         let mut neg = sample_row("ELİT", 64.0, 1000.0);
         neg.pred_15m_pct = -0.05;
         assert!(!qualifies_for_entry(&neg));
+
+        let mut climax = sample_row("ELİT", 64.0, 8_500.0);
+        climax.chg_1m = Some(0.45);
+        assert!(!qualifies_for_entry(&climax));
+
+        let mut high_sr = sample_row("ELİT", 64.0, 1_500.0);
+        high_sr.stop_risk_prob = 0.19;
+        assert!(!qualifies_for_entry(&high_sr));
 
         let ok = sample_row("ELİT", 64.0, 1500.0);
         assert!(pf.try_open_from_row(&ok, 10_000, "10:00:00"));
