@@ -679,17 +679,29 @@ pub fn qualifies_for_entry(row: &OpportunityRow) -> bool {
     if row.short_liq_usdt > 7_500.0 && row.chg_1m.unwrap_or(0.0) <= 0.0 {
         return false;
     }
-    if row.pred_15m_pct < 0.02 || row.pred_15m_up <= row.pred_15m_dn {
-        return false;
-    }
+    let c1 = row.chg_1m.unwrap_or(0.0);
+    let c5 = row.chg_5m.unwrap_or(0.0);
     let is_elite = row.tier == "ELİT"
-        && row.final_score >= 58.0
+        && row.final_score >= 56.0
+        && row.pred_15m_pct >= 0.02
+        && row.pred_15m_up >= row.pred_15m_dn
         && (row.short_liq_usdt >= 250.0
-            || (row.chg_5m.unwrap_or(0.0) >= 0.80
-                && row.chg_1m.unwrap_or(0.0) > 0.0
-                && row.pred_15m_fast >= 0.45));
-    let is_liq = row.short_liq_usdt >= 2_500.0 && row.short_liq_usdt <= 7_500.0 && row.final_score >= 46.0;
-    is_elite || is_liq
+            || (c5 >= 0.60 && c1 > 0.0 && row.pred_15m_fast >= 0.25));
+    let is_liq_catalyst = row.short_liq_usdt >= 2_500.0
+        && row.short_liq_usdt <= 7_500.0
+        && row.final_score >= 46.0
+        && c5 >= 0.40
+        && row.pred_15m_pct >= -0.05
+        && (row.pred_15m_up + 0.04) >= row.pred_15m_dn;
+    let is_fast_clean = row.tier == "HIZLI"
+        && row.final_score >= 52.0
+        && row.stop_risk_prob <= 0.16
+        && c5 >= 0.60
+        && c1 > 0.0
+        && row.pred_15m_pct >= 0.05
+        && row.pred_15m_up > row.pred_15m_dn
+        && row.pred_15m_fast >= 0.22;
+    is_elite || is_liq_catalyst || is_fast_clean
 }
 
 pub fn compute_position_size_try(
@@ -711,6 +723,9 @@ pub fn compute_position_size_try(
     } else if row.tier == "ELİT" && row.short_liq_usdt >= 400.0 {
         mult *= 1.25;
         tags.push("Elit+Liq(1.25x)");
+    } else if row.tier != "ELİT" && row.short_liq_usdt < 2_500.0 {
+        mult *= 0.75;
+        tags.push("HızlıTemiz(0.75x)");
     } else if row.short_liq_usdt < 250.0 {
         mult *= 0.70;
         tags.push("LiqYok(-%30)");

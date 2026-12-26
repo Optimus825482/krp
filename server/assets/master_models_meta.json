@@ -1,12 +1,12 @@
 {
-  "trained_at": "2026-12-26 14:00:53",
-  "raw_rows": 552866,
-  "episodes": 114179,
+  "trained_at": "2026-12-26 14:50:32",
+  "raw_rows": 557854,
+  "episodes": 114526,
   "symbols": 273,
-  "oos_auc_fast_riser": 0.7861,
-  "oos_auc_exit_reversal": 0.8694,
-  "oos_auc_15m_up": 0.6568,
-  "oos_auc_15m_dn": 0.7143,
-  "oos_rmse_15m_ret": 1.1401,
-  "oos_corr_15m_ret": 0.1392
+  "oos_auc_fast_riser": 0.7857,
+  "oos_auc_exit_reversal": 0.8693,
+  "oos_auc_15m_up": 0.659,
+  "oos_auc_15m_dn": 0.7152,
+  "oos_rmse_15m_ret": 1.131,
+  "oos_corr_15m_ret": 0.1362
 }
