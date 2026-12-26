@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Bell, CheckCircle2, KeyRound, Moon, Plus, Sparkles, Sun, Trash2, X } from 'lucide-react';
-import { useAppStore } from '../store';
+import { Bell, CheckCircle2, KeyRound, Moon, Plus, Sparkles, Sun, Trash2, Type, X } from 'lucide-react';
+import { useAppStore, type FontScale } from '../store';
 
 interface SettingsDto {
   binance_tr_configured: boolean;
@@ -30,6 +30,8 @@ const PRESETS: Record<string, { label: string; url: string; model: string }> = {
 export function SettingsView() {
   const theme = useAppStore((s) => s.theme);
   const setTheme = useAppStore((s) => s.setTheme);
+  const fontScale = useAppStore((s) => s.fontScale);
+  const setFontScale = useAppStore((s) => s.setFontScale);
   const [dto, setDto] = useState<SettingsDto | null>(null);
   const [trKey, setTrKey] = useState('');
   const [trSecret, setTrSecret] = useState('');
@@ -203,6 +205,42 @@ export function SettingsView() {
             <Sun className="w-3.5 h-3.5" />
             Açık Tema
           </button>
+        </div>
+      </div>
+
+      {/* Yazı Font Boyutu */}
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <Type className="w-4 h-4 text-[var(--gold)]" />
+          <div>
+            <h2 className="text-xs font-bold text-[var(--text)]">YAZI FONT BOYUTU</h2>
+            <p className="text-[11px] text-[var(--muted)]">
+              Tüm arayüz yazı ölçeğini göz konforunuza göre ayarlayın.
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              ['sm', 'Küçük'],
+              ['md', 'Normal'],
+              ['lg', 'Büyük'],
+              ['xl', 'Çok Büyük'],
+            ] as Array<[FontScale, string]>
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setFontScale(key)}
+              className={`touch-target rounded-md px-3 py-1.5 text-xs font-semibold ${
+                fontScale === key
+                  ? 'bg-[#F0B90B] text-[#0B0E11]'
+                  : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
         </div>
       </div>
 
