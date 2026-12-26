@@ -76,6 +76,7 @@ export interface EntryGateConfig {
   max_climax_liq_usdt: number;
   min_ml15_pct: number;
   max_spread_pct: number;
+  min_edge_cost_mult?: number;
   require_up_gt_dn: boolean;
 }
 

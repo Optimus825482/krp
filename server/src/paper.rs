@@ -92,6 +92,7 @@ pub struct EntryGateConfig {
     pub max_climax_liq_usdt: f64,
     pub min_ml15_pct: f64,
     pub max_spread_pct: f64,
+    pub min_edge_cost_mult: f64,
     pub require_up_gt_dn: bool,
 }
 
@@ -104,6 +105,7 @@ impl Default for EntryGateConfig {
             max_climax_liq_usdt: 7_500.0,
             min_ml15_pct: 0.0,
             max_spread_pct: 0.30,
+            min_edge_cost_mult: 0.85,
             require_up_gt_dn: true,
         }
     }
@@ -124,6 +126,8 @@ impl EntryGateConfig {
         s.min_ml15_pct = s.min_ml15_pct.clamp(-0.50, 1.00);
         if !s.max_spread_pct.is_finite() { s.max_spread_pct = 0.30; }
         s.max_spread_pct = s.max_spread_pct.clamp(0.05, 1.50);
+        if !s.min_edge_cost_mult.is_finite() { s.min_edge_cost_mult = 0.85; }
+        s.min_edge_cost_mult = s.min_edge_cost_mult.clamp(0.0, 3.0);
         s
     }
 }
@@ -514,13 +518,18 @@ impl PaperPortfolio {
                     idx,
                     ExitDecision::PartialHalf(format!("Tepe Kâr Koruma %50 ({exit_score:.0})"), exit_score, spread),
                 ));
-            } else if hold_sec >= 900 && gross_pnl_pct <= -0.80 && chg_5m <= -0.10 {
+            } else if peak_pnl_pct < pos.hard_stop_pct * 0.75
+                && hold_sec >= 900
+                && gross_pnl_pct <= -0.80
+                && chg_5m <= -0.10
+            {
                 actions.push((
                     idx,
                     ExitDecision::Full("Erken Zayıf Çıkış (15dk)".to_string(), exit_score, spread),
                 ));
-            } else if (hold_sec >= 1500 && gross_pnl_pct < 0.40 && chg_5m < 0.20)
-                || (hold_sec >= 2400 && gross_pnl_pct < 0.50)
+            } else if peak_pnl_pct < pos.hard_stop_pct * 0.75
+                && ((hold_sec >= 1500 && gross_pnl_pct < 0.40 && chg_5m < 0.20)
+                    || (hold_sec >= 2400 && gross_pnl_pct < 0.50))
             {
                 actions.push((
                     idx,
@@ -753,6 +762,11 @@ pub fn qualifies_for_entry_with(row: &OpportunityRow, raw_cfg: &EntryGateConfig)
     if row.short_liq_usdt > cfg.max_climax_liq_usdt {
         return false;
     }
+    let round_trip_cost_pct = 0.20 + row.spread_pct.unwrap_or(0.15);
+    let expected_edge_pct = row.pred_15m_pct.max(row.pred_15m_fast * 1.20 * row.pred_15m_up);
+    if cfg.min_edge_cost_mult > 0.0 && expected_edge_pct < cfg.min_edge_cost_mult * round_trip_cost_pct {
+        return false;
+    }
     let dir_ok = !cfg.require_up_gt_dn || row.pred_15m_up > row.pred_15m_dn;
     let c1 = row.chg_1m.unwrap_or(0.0);
     let c5 = row.chg_5m.unwrap_or(0.0);
@@ -931,5 +945,109 @@ mod tests {
         pf.open_positions[0].live_price = 0.47;
         let closed = pf.close_position_idx(0, 10_300, "10:05:00", "Test", 70.0, 0.10);
         assert!(closed.unwrap().net_pnl_try > 0.0);
+    }
+
+    #[test]
+    fn expected_net_edge_gate_blocks_low_edge() {
+        let mut low_edge = sample_row("ELİT", 64.0, 1_500.0);
+        low_edge.spread_pct = Some(0.20); // round_trip = 0.40, default min = 0.85 * 0.40 = 0.34
+        low_edge.pred_15m_pct = 0.10;
+        low_edge.pred_15m_fast = 0.20;
+        low_edge.pred_15m_up = 0.55; // 0.20 * 1.20 * 0.55 = 0.132 < 0.34
+        assert!(!qualifies_for_entry(&low_edge));
+
+        let disabled = EntryGateConfig {
+            min_edge_cost_mult: 0.0,
+            ..EntryGateConfig::default()
+        };
+        assert!(qualifies_for_entry_with(&low_edge, &disabled));
+
+        let strict = EntryGateConfig {
+            min_edge_cost_mult: 1.5,
+            ..EntryGateConfig::default()
+        };
+        let mut ok_default = sample_row("ELİT", 64.0, 1_500.0);
+        ok_default.spread_pct = Some(0.12); // round_trip = 0.32 -> default 0.272, strict 0.48
+        assert!(qualifies_for_entry(&ok_default));
+        assert!(!qualifies_for_entry_with(&ok_default, &strict));
+
+        let nan_cfg = EntryGateConfig {
+            min_edge_cost_mult: f64::NAN,
+            ..EntryGateConfig::default()
+        }
+        .sanitized();
+        assert!((nan_cfg.min_edge_cost_mult - 0.85).abs() < 1e-9);
+        assert_eq!(
+            EntryGateConfig {
+                min_edge_cost_mult: 9.0,
+                ..EntryGateConfig::default()
+            }
+            .sanitized()
+            .min_edge_cost_mult,
+            3.0
+        );
+        assert_eq!(
+            EntryGateConfig {
+                min_edge_cost_mult: -1.0,
+                ..EntryGateConfig::default()
+            }
+            .sanitized()
+            .min_edge_cost_mult,
+            0.0
+        );
+    }
+
+    #[test]
+    fn conditional_time_stop_respects_peak_gain() {
+        // 1) peak_pnl_pct >= hard_stop_pct * 0.75 => skip both early weak and flat time-stops
+        let mut pf = PaperPortfolio::default();
+        let entry = sample_row("ELİT", 64.0, 1_500.0);
+        assert!(pf.try_open_from_row(&entry, 10_000, "10:00:00"));
+        pf.enabled = false;
+        let entry_price = pf.open_positions[0].entry_price;
+        pf.open_positions[0].hard_stop_pct = 2.0; // threshold = 1.5%
+        pf.open_positions[0].peak_price = entry_price * 1.016; // peak_pnl_pct = 1.6% >= 1.5%
+
+        let mut weak = entry.clone();
+        weak.last_price = entry_price * (1.0 - 0.0085); // gross = -0.85%
+        weak.chg_5m = Some(-0.15);
+        weak.pred_15m_rev = 0.0;
+        let closed_early = pf.tick(&[weak], 10_950, "10:15:50");
+        assert!(closed_early.is_empty(), "early weak time-stop must be skipped after strong peak");
+        assert_eq!(pf.open_positions.len(), 1);
+
+        let mut flat = entry.clone();
+        flat.last_price = entry_price * 1.001; // gross = +0.10%
+        flat.chg_5m = Some(0.0);
+        flat.pred_15m_rev = 0.0;
+        let closed_flat = pf.tick(&[flat], 12_500, "10:41:40");
+        assert!(closed_flat.is_empty(), "flat time-stop must be skipped after strong peak");
+        assert_eq!(pf.open_positions.len(), 1);
+
+        // 2) peak_pnl_pct < hard_stop_pct * 0.75 => early weak time-stop fires
+        let mut pf_weak = PaperPortfolio::default();
+        assert!(pf_weak.try_open_from_row(&entry, 10_000, "10:00:00"));
+        pf_weak.enabled = false;
+        pf_weak.open_positions[0].hard_stop_pct = 2.0;
+        let mut weak_trigger = entry.clone();
+        weak_trigger.last_price = entry_price * (1.0 - 0.0085);
+        weak_trigger.chg_5m = Some(-0.15);
+        weak_trigger.pred_15m_rev = 0.0;
+        let closed = pf_weak.tick(&[weak_trigger], 10_950, "10:15:50");
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].exit_reason, "Erken Zayıf Çıkış (15dk)");
+
+        // 3) peak_pnl_pct < hard_stop_pct * 0.75 => flat time-stop fires
+        let mut pf_flat = PaperPortfolio::default();
+        assert!(pf_flat.try_open_from_row(&entry, 10_000, "10:00:00"));
+        pf_flat.enabled = false;
+        pf_flat.open_positions[0].hard_stop_pct = 2.0;
+        let mut flat_trigger = entry.clone();
+        flat_trigger.last_price = entry_price * 1.001;
+        flat_trigger.chg_5m = Some(0.0);
+        flat_trigger.pred_15m_rev = 0.0;
+        let closed = pf_flat.tick(&[flat_trigger], 12_500, "10:41:40");
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].exit_reason, "Zaman Çıkışı (yatay)");
     }
 }

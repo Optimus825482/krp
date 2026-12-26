@@ -9,6 +9,7 @@ export const DEFAULT_ENTRY_GATE: EntryGateConfig = {
   max_climax_liq_usdt: 7500,
   min_ml15_pct: 0,
   max_spread_pct: 0.3,
+  min_edge_cost_mult: 0.85,
   require_up_gt_dn: true,
 };
 
@@ -58,7 +59,7 @@ export function EntryGateSettings({
         </div>
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
         <label className="space-y-1">
           <span className="block text-[10px] text-[var(--muted)]">Min Skor (15-85)</span>
           <input
@@ -129,6 +130,18 @@ export function EntryGateSettings({
             value={draft.max_spread_pct}
             onChange={(e) => setDraft({ ...draft, max_spread_pct: Number(e.target.value) })}
             className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 font-mono text-[var(--text)]"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="block text-[10px] text-[var(--muted)]">Min Edge/Maliyet (0-3x)</span>
+          <input
+            type="number"
+            min={0}
+            max={3}
+            step={0.05}
+            value={draft.min_edge_cost_mult ?? 0.85}
+            onChange={(e) => setDraft({ ...draft, min_edge_cost_mult: Number(e.target.value) })}
+            className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 font-mono tabular-nums text-[var(--text)]"
           />
         </label>
       </div>
