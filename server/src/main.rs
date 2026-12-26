@@ -95,6 +95,10 @@ async fn main() {
         .route("/api/paper/toggle", post(api_paper_toggle))
         .route("/api/paper/reset", post(api_paper_reset))
         .route("/api/paper/close", post(api_paper_close))
+        .route("/api/paper/scan", post(api_paper_scan))
+        .route("/api/tr/auto", get(api_tr_auto_status))
+        .route("/api/tr/auto/toggle", post(api_tr_auto_toggle))
+        .route("/api/tr/auto/scan", post(api_tr_auto_scan))
         .route("/api/ml/status", get(api_ml_status))
         .route("/api/reports", get(api_reports))
         .route("/api/settings", get(api_settings_get).put(api_settings_put))
@@ -319,6 +323,142 @@ async fn api_paper_close(
         }
     }
     Ok(Json(pf.summary()))
+}
+
+async fn api_paper_scan(State(st): State<ServerState>) -> impl IntoResponse {
+    if !st.rt.paper.read().await.enabled {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Önce otonom paper sistemini AÇIK yapın." })),
+        )
+            .into_response();
+    }
+    let before_ids: std::collections::HashSet<i64> = st
+        .rt
+        .paper
+        .read()
+        .await
+        .open_positions
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    if let Err(e) = market::run_scan_now(&st.rt).await {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": format!("Tarama tamamlanamadı: {e}") })),
+        )
+            .into_response();
+    }
+    let paper = st.rt.paper.read().await.summary();
+    let opened: Vec<String> = paper
+        .open_positions
+        .iter()
+        .filter(|p| !before_ids.contains(&p.id))
+        .map(|p| p.symbol.clone())
+        .collect();
+    let message = if opened.is_empty() {
+        "Tarama tamamlandı: giriş şartını sağlayan yeni fırsat bulunamadı.".to_string()
+    } else {
+        format!(
+            "Tarama tamamlandı: {} yeni paper pozisyonu açıldı ({}).",
+            opened.len(),
+            opened.join(", ")
+        )
+    };
+    Json(serde_json::json!({
+        "ok": true,
+        "paper": paper,
+        "opened": opened,
+        "message": message,
+    }))
+    .into_response()
+}
+
+async fn build_tr_auto_dto(rt: &market::AppRuntime) -> serde_json::Value {
+    let s = rt.settings.read().await;
+    let configured =
+        !s.binance_tr_api_key.trim().is_empty() && !s.binance_tr_api_secret.trim().is_empty();
+    let auto = rt.real_auto.read().await;
+    serde_json::json!({
+        "enabled": auto.enabled,
+        "alloc_pct": auto.alloc_pct,
+        "configured": configured,
+        "last_scan_msg": auto.last_scan_msg,
+        "last_opened": auto.last_opened,
+    })
+}
+
+async fn api_tr_auto_status(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    Json(build_tr_auto_dto(&st.rt).await)
+}
+
+#[derive(Deserialize)]
+struct TrAutoToggleReq {
+    enabled: Option<bool>,
+    alloc_pct: Option<f64>,
+}
+
+async fn api_tr_auto_toggle(
+    State(st): State<ServerState>,
+    Json(req): Json<TrAutoToggleReq>,
+) -> impl IntoResponse {
+    if req.enabled == Some(true) {
+        let s = st.rt.settings.read().await;
+        if s.binance_tr_api_key.trim().is_empty() || s.binance_tr_api_secret.trim().is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Önce Ayarlar sekmesinden Binance TR API anahtarını kaydedin."
+                })),
+            )
+                .into_response();
+        }
+    }
+    {
+        let mut auto = st.rt.real_auto.write().await;
+        if let Some(en) = req.enabled {
+            auto.enabled = en;
+        }
+        if let Some(pct) = req.alloc_pct {
+            auto.set_alloc_pct(pct);
+        }
+    }
+    Json(build_tr_auto_dto(&st.rt).await).into_response()
+}
+
+async fn api_tr_auto_scan(State(st): State<ServerState>) -> impl IntoResponse {
+    if !st.rt.real_auto.read().await.enabled {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Önce gerçek hesap otonom sistemini devreye alın."
+            })),
+        )
+            .into_response();
+    }
+    if let Err(e) = market::run_scan_now(&st.rt).await {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": format!("Tarama hatası: {e}") })),
+        )
+            .into_response();
+    }
+    match market::execute_real_auto_entries(&st.rt).await {
+        Ok((opened, message)) => Json(serde_json::json!({
+            "ok": true,
+            "opened": opened,
+            "message": message,
+            "state": build_tr_auto_dto(&st.rt).await,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Serialize)]

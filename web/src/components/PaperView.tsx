@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Power, RotateCcw } from 'lucide-react';
+import { Power, RefreshCw, RotateCcw, X } from 'lucide-react';
 import { useAppStore } from '../store';
 
 export function PaperView() {
@@ -7,6 +7,8 @@ export function PaperView() {
   const setSnapshot = useAppStore((s) => s.setSnapshot);
   const openChart = useAppStore((s) => s.openChart);
   const [busy, setBusy] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [scanMsg, setScanMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [error, setError] = useState<string | null>(null);
   const paper = snapshot?.paper;
@@ -41,9 +43,47 @@ export function PaperView() {
     }
   }
 
+  async function runAutoScan() {
+    if (busy || scanning || !paper?.enabled) return;
+    setScanning(true);
+    setError(null);
+    setScanMsg(null);
+    try {
+      const res = await fetch('/api/paper/scan', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        setScanMsg({ ok: false, text: data.error || 'Otonom paper taraması başarısız oldu.' });
+        return;
+      }
+      const latest = useAppStore.getState().snapshot;
+      if (latest && data.paper) {
+        setSnapshot({ ...latest, paper: data.paper });
+      }
+      setScanMsg({ ok: true, text: data.message || 'Tarama tamamlandı.' });
+    } catch {
+      setScanMsg({ ok: false, text: 'Tarama sunucusuna ulaşılamadı.' });
+    } finally {
+      setScanning(false);
+    }
+  }
+
   return (
     <div className="space-y-3">
       {error && <p role="alert" className="text-sm text-red-400">{error}</p>}
+      {scanMsg && (
+        <div
+          className={`rounded-lg border px-3 py-2 text-xs flex items-center justify-between gap-2 ${
+            scanMsg.ok
+              ? 'border-[#0ECB81]/40 bg-[#0ECB81]/15 text-[var(--green)]'
+              : 'border-[#F6465D]/40 bg-[#F6465D]/15 text-[var(--red)]'
+          }`}
+        >
+          <span role="status">{scanMsg.text}</span>
+          <button type="button" onClick={() => setScanMsg(null)} aria-label="Kapat">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
       {/* 4 KPI Kartı */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
         <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
@@ -86,10 +126,11 @@ export function PaperView() {
 
         <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-col justify-between">
           <div className="text-[10px] font-semibold text-[var(--muted)]">OTONOM YÖNETİCİ</div>
-          <div className="mt-2 flex items-center gap-2">
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
             <button
+              type="button"
               onClick={() => postAction('/api/paper/toggle')}
-              disabled={busy}
+              disabled={busy || scanning}
               className={`touch-target flex-1 rounded-md px-3 py-1.5 text-xs font-semibold flex items-center justify-center gap-1.5 ${
                 paper.enabled
                   ? 'bg-[#0ECB81] text-[#0B0E11]'
@@ -100,8 +141,19 @@ export function PaperView() {
               {paper.enabled ? 'AÇIK' : 'DURAKLATILDI'}
             </button>
             <button
+              type="button"
+              onClick={() => void runAutoScan()}
+              disabled={busy || scanning || !paper.enabled}
+              title={paper.enabled ? 'Fırsat taraması yap ve uygun sembole işlem aç' : 'Önce otonom paper sistemini AÇIK yapın'}
+              className="touch-target rounded-md bg-[#F0B90B] px-3 py-1.5 text-xs font-bold text-[#0B0E11] flex items-center gap-1.5 disabled:opacity-45"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
+              Tarama Yap
+            </button>
+            <button
+              type="button"
               onClick={() => postAction('/api/paper/reset')}
-              disabled={busy}
+              disabled={busy || scanning}
               className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 text-xs text-[var(--text)] flex items-center gap-1"
             >
               <RotateCcw className="w-3.5 h-3.5" />

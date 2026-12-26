@@ -76,9 +76,38 @@ struct BookTicker {
     ask_price: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RealAutoState {
+    pub enabled: bool,
+    pub alloc_pct: f64,
+    pub last_scan_msg: Option<String>,
+    pub last_opened: Vec<String>,
+}
+
+impl Default for RealAutoState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            alloc_pct: 25.0,
+            last_scan_msg: None,
+            last_opened: Vec::new(),
+        }
+    }
+}
+
+impl RealAutoState {
+    pub fn set_alloc_pct(&mut self, pct: f64) {
+        if pct.is_finite() {
+            self.alloc_pct = pct.clamp(5.0, 90.0);
+        }
+    }
+}
+
 pub struct AppRuntime {
     pub latest: RwLock<MarketSnapshotDto>,
     pub paper: RwLock<PaperPortfolio>,
+    pub real_auto: RwLock<RealAutoState>,
+    pub scan_exec_lock: Mutex<()>,
     pub settings: RwLock<RuntimeSettings>,
     pub mem_cache: RwLock<Vec<MemoryItem>>,
     pub smart_stops: RwLock<HashMap<String, SmartStop>>,
@@ -138,6 +167,8 @@ impl AppRuntime {
         Arc::new(Self {
             latest: RwLock::new(init_snap),
             paper: RwLock::new(paper),
+            real_auto: RwLock::new(RealAutoState::default()),
+            scan_exec_lock: Mutex::new(()),
             settings: RwLock::new(settings),
             mem_cache: RwLock::new(mem_cache),
             smart_stops: RwLock::new(smart_stops.unwrap_or_default()),
@@ -186,6 +217,17 @@ impl AppRuntime {
     }
 }
 
+pub async fn run_scan_now(rt: &Arc<AppRuntime>) -> Result<(), String> {
+    let _guard = rt.scan_exec_lock.lock().await;
+    let start = std::time::Instant::now();
+    let result = scan_once(rt).await;
+    if let Err(e) = &result {
+        tracing::warn!("Manuel piyasa tarama hatası: {e}");
+    }
+    rt.desk.state.write().await.finish(start.elapsed(), result.is_ok());
+    result
+}
+
 pub fn spawn_scanner_loop(rt: Arc<AppRuntime>) {
     tokio::spawn(async move {
         loop {
@@ -205,7 +247,10 @@ pub fn spawn_scanner_loop(rt: Arc<AppRuntime>) {
                 continue;
             }
             let start = std::time::Instant::now();
-            let result = scan_once(&rt).await;
+            let result = {
+                let _guard = rt.scan_exec_lock.lock().await;
+                scan_once(&rt).await
+            };
             if let Err(e) = &result {
                 tracing::warn!("Piyasa tarama turu hatası: {e}");
             }
@@ -1158,7 +1203,123 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
     }
 
     *rt.latest.write().await = snap;
+
+    if rt.real_auto.read().await.enabled && rt.trade_lock.try_lock().is_ok() {
+        let _ = execute_real_auto_entries(rt).await;
+    }
+
     Ok(())
+}
+
+const REAL_AUTO_MIN_TRY: f64 = 250.0;
+const REAL_AUTO_MAX_POS: usize = 3;
+
+pub async fn execute_real_auto_entries(
+    rt: &Arc<AppRuntime>,
+) -> Result<(Vec<String>, String), String> {
+    let (enabled, alloc_pct) = {
+        let st = rt.real_auto.read().await;
+        (st.enabled, st.alloc_pct)
+    };
+    if !enabled {
+        return Err("Gerçek hesap otonom sistemi kapalı.".to_string());
+    }
+    let settings = rt.settings.read().await.clone();
+    if settings.binance_tr_api_key.trim().is_empty()
+        || settings.binance_tr_api_secret.trim().is_empty()
+    {
+        return Err("Binance TR API anahtarı tanımlı değil.".to_string());
+    }
+
+    let _trade = rt.trade_lock.lock().await;
+    let prices = rt.last_all_prices.read().await.clone();
+    let acct = crate::binance_tr::fetch_account_summary(
+        &rt.client,
+        &settings.binance_tr_api_key,
+        &settings.binance_tr_api_secret,
+        &prices,
+    )
+    .await;
+    if let Some(err) = acct.error {
+        return Err(format!("Hesap okunamadı: {err}"));
+    }
+
+    let mut held_symbols: HashSet<String> = acct
+        .balances
+        .iter()
+        .filter(|b| b.asset != "TRY" && b.try_value > 10.0)
+        .map(|b| format!("{}TRY", b.asset.to_uppercase()))
+        .collect();
+    if held_symbols.len() >= REAL_AUTO_MAX_POS {
+        let msg = format!(
+            "Gerçek otonom tarama: {}/{} pozisyon zaten açık.",
+            held_symbols.len(),
+            REAL_AUTO_MAX_POS
+        );
+        let mut st = rt.real_auto.write().await;
+        st.last_opened.clear();
+        st.last_scan_msg = Some(msg.clone());
+        return Ok((Vec::new(), msg));
+    }
+
+    let mut free_try = acct.free_try.max(0.0);
+    let rows = rt.latest.read().await.rows.clone();
+    let mut opened = Vec::new();
+    let mut errors = Vec::new();
+
+    for row in &rows {
+        if held_symbols.len() >= REAL_AUTO_MAX_POS {
+            break;
+        }
+        if !crate::paper::qualifies_for_entry(row) || scanner::is_banned_symbol(&row.symbol) {
+            continue;
+        }
+        let norm = row.symbol.replace('_', "").to_uppercase();
+        if held_symbols.contains(&norm) {
+            continue;
+        }
+        let alloc = (free_try * (alloc_pct / 100.0)).min(free_try);
+        if alloc < REAL_AUTO_MIN_TRY {
+            break;
+        }
+        match crate::binance_tr::market_buy(
+            &rt.client,
+            &settings.binance_tr_api_key,
+            &settings.binance_tr_api_secret,
+            &norm,
+            alloc,
+        )
+        .await
+        {
+            Ok(_) => {
+                held_symbols.insert(norm.clone());
+                free_try = (free_try - alloc).max(0.0);
+                opened.push(norm);
+            }
+            Err(e) => errors.push(format!("{norm}: {e}")),
+        }
+    }
+
+    let msg = if !opened.is_empty() {
+        format!(
+            "Gerçek otonom tarama: {} işlem açıldı ({}).",
+            opened.len(),
+            opened.join(", ")
+        )
+    } else if !errors.is_empty() {
+        format!("Gerçek otonom emir hatası: {}", errors.join(" | "))
+    } else if free_try < REAL_AUTO_MIN_TRY {
+        format!(
+            "Gerçek otonom tarama tamamlandı: serbest TRY ({free_try:.2}) < {REAL_AUTO_MIN_TRY:.0} TL."
+        )
+    } else {
+        "Gerçek otonom tarama tamamlandı: giriş şartını sağlayan yeni fırsat yok.".to_string()
+    };
+
+    let mut st = rt.real_auto.write().await;
+    st.last_opened = opened.clone();
+    st.last_scan_msg = Some(msg.clone());
+    Ok((opened, msg))
 }
 
 pub async fn evaluate_due_ml_forecasts(
@@ -1329,4 +1490,20 @@ pub async fn fetch_all_try_symbols(client: &reqwest::Client) -> Vec<String> {
         }
     }
     cache.read().await.1.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RealAutoState;
+
+    #[test]
+    fn real_auto_defaults_disabled_and_clamps_alloc() {
+        let mut st = RealAutoState::default();
+        assert!(!st.enabled);
+        assert_eq!(st.alloc_pct, 25.0);
+        st.set_alloc_pct(1.0);
+        assert_eq!(st.alloc_pct, 5.0);
+        st.set_alloc_pct(150.0);
+        assert_eq!(st.alloc_pct, 90.0);
+    }
 }

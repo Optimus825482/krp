@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Bot, Plus, RefreshCw, Search, ShieldAlert, X, Zap } from 'lucide-react';
+import { Bot, Plus, Power, RefreshCw, Search, ShieldAlert, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
 import { confirmRotation, postTrAction, sendRotation, sendTrade } from '../tradeRequests';
 import { ChartView } from './ChartView';
@@ -23,6 +23,14 @@ interface TrOpenOrderDto {
   price: number;
   orig_qty: number;
   executed_qty: number;
+}
+
+interface TrAutoState {
+  enabled: boolean;
+  alloc_pct: number;
+  configured: boolean;
+  last_scan_msg: string | null;
+  last_opened: string[];
 }
 
 interface TrAccountDto {
@@ -115,6 +123,10 @@ export function BinanceTrView() {
   const openChart = useAppStore((s) => s.openChart);
 
   const [tr, setTr] = useState<TrAccountDto | null>(null);
+  const [autoState, setAutoState] = useState<TrAutoState | null>(null);
+  const [autoBusy, setAutoBusy] = useState(false);
+  const [autoScanning, setAutoScanning] = useState(false);
+  const [allocInput, setAllocInput] = useState('25');
   const [subTab, setSubTab] = useState<'positions' | 'orders' | 'history' | 'smart_stop'>('positions');
   const [hideSmall, setHideSmall] = useState(true);
   const [showOrderPanel, setShowOrderPanel] = useState(false);
@@ -228,6 +240,15 @@ export function BinanceTrView() {
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d && Array.isArray(d.symbols)) setAllSymbols(d.symbols);
+      })
+      .catch(() => {});
+    fetch('/api/tr/auto')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: TrAutoState | null) => {
+        if (d) {
+          setAutoState(d);
+          setAllocInput(String(Math.round(d.alloc_pct ?? 25)));
+        }
       })
       .catch(() => {});
     const t = window.setInterval(() => refreshAccount(false), 5000);
@@ -596,6 +617,127 @@ export function BinanceTrView() {
         </div>
       ) : (
         <>
+          {/* Gerçek Hesap Otonom Sistemi */}
+          <div
+            className={`rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
+              autoState?.enabled
+                ? 'border-[#0ECB81]/50 bg-[#0ECB81]/10'
+                : 'border-[var(--border)] bg-[var(--surface)]'
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={autoBusy || autoScanning}
+                onClick={async () => {
+                  const nextEnabled = !(autoState?.enabled ?? false);
+                  if (
+                    nextEnabled &&
+                    !window.confirm(
+                      'Gerçek Binance TR hesabında otonom alım sistemi açılsın mı? Uygun fırsat bulunduğunda serbest TRY bakiyesiyle otomatik piyasa alımı yapılır.'
+                    )
+                  ) {
+                    return;
+                  }
+                  setAutoBusy(true);
+                  try {
+                    const res = await fetch('/api/tr/auto/toggle', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ enabled: nextEnabled }),
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                      setMsg(data.error || 'Otonom durum değiştirilemedi.');
+                    } else {
+                      setAutoState(data);
+                      setAllocInput(String(Math.round(data.alloc_pct ?? 25)));
+                      setMsg(
+                        data.enabled
+                          ? 'Gerçek hesap otonom sistemi DEVREYE ALINDI. "Tarama Yap" ile hemen fırsat arayabilirsiniz.'
+                          : 'Gerçek hesap otonom sistemi kapatıldı.'
+                      );
+                    }
+                  } finally {
+                    setAutoBusy(false);
+                  }
+                }}
+                className={`touch-target rounded-md px-3 py-1.5 font-semibold flex items-center gap-1.5 ${
+                  autoState?.enabled
+                    ? 'bg-[#0ECB81] text-[#0B0E11]'
+                    : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--text)]'
+                }`}
+              >
+                <Power className="w-3.5 h-3.5" />
+                {autoState?.enabled ? 'Otonom İşlemi Kapat' : 'Otonom İşlemi Aç'}
+              </button>
+
+              <label className="flex items-center gap-1.5 text-[var(--muted)]">
+                <span>Tahsis:</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={90}
+                  step={5}
+                  value={allocInput}
+                  onChange={(e) => setAllocInput(e.target.value)}
+                  onBlur={async () => {
+                    const num = Number(allocInput);
+                    if (!Number.isFinite(num)) return;
+                    const res = await fetch('/api/tr/auto/toggle', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ alloc_pct: num }),
+                    });
+                    if (res.ok) {
+                      const data = await res.json();
+                      setAutoState(data);
+                      setAllocInput(String(Math.round(data.alloc_pct ?? 25)));
+                    }
+                  }}
+                  className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-right font-mono text-[var(--text)]"
+                />
+                <span>%</span>
+                <span className="font-mono text-[11px] text-[var(--text)]">
+                  (≈{(((tr?.free_try ?? 0) * Math.min(90, Math.max(5, Number(allocInput) || 25))) / 100).toFixed(0)} TL)
+                </span>
+              </label>
+
+              {autoState?.enabled && (
+                <button
+                  type="button"
+                  disabled={autoScanning || submitting}
+                  onClick={async () => {
+                    if (autoScanning) return;
+                    setAutoScanning(true);
+                    try {
+                      const res = await fetch('/api/tr/auto/scan', { method: 'POST' });
+                      const data = await res.json().catch(() => ({}));
+                      if (!res.ok || data.ok === false) {
+                        setMsg(data.error || 'Gerçek otonom tarama başarısız oldu.');
+                      } else {
+                        if (data.state) setAutoState(data.state);
+                        setMsg(data.message || 'Gerçek otonom tarama tamamlandı.');
+                        if (Array.isArray(data.opened) && data.opened.length > 0) {
+                          void refreshAccount(true);
+                        }
+                      }
+                    } finally {
+                      setAutoScanning(false);
+                    }
+                  }}
+                  className="touch-target rounded-md bg-[#F0B90B] px-3 py-1.5 font-bold text-[#0B0E11] flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${autoScanning ? 'animate-spin' : ''}`} />
+                  Tarama Yap
+                </button>
+              )}
+            </div>
+
+            {autoState?.last_scan_msg && (
+              <span className="text-[11px] text-[var(--muted)]">{autoState.last_scan_msg}</span>
+            )}
+          </div>
           {tr.error && (
             <div className="rounded-lg border border-[#F6465D]/40 bg-[#F6465D]/10 px-3 py-2 text-xs text-[var(--red)]">
               {tr.error}
