@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -133,6 +133,8 @@ export function App() {
     };
   }, [authenticated, setSnapshot, applyLivePrices, setWsConnected, setEliteAlert]);
 
+  const [rotateBanner, setRotateBanner] = useState<{ ok: boolean; text: string } | null>(null);
+
   async function logout() {
     await fetch('/api/auth/logout', { method: 'POST' });
     setAuthenticated(false);
@@ -140,11 +142,24 @@ export function App() {
 
   async function quickRotateFromAlert(symbol: string) {
     setEliteAlert(null);
-    await fetch('/api/tr/rotate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbol }),
+    setRotateBanner({
+      ok: true,
+      text: `${symbol}: açık emirler iptal ediliyor, limit+piyasa satış sonrası alım yapılıyor...`,
     });
+    try {
+      const res = await fetch('/api/tr/rotate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol }),
+      });
+      const d = await res.json().catch(() => ({}));
+      setRotateBanner({
+        ok: Boolean(d.ok),
+        text: d.ok ? d.message : d.error || 'İşlem başarısız',
+      });
+    } catch {
+      setRotateBanner({ ok: false, text: 'Sunucu bağlantı hatası' });
+    }
     setTab('tr');
   }
 
@@ -248,6 +263,21 @@ export function App() {
       {offline && (
         <div className="bg-[#F6465D] px-3 py-1.5 text-center text-xs font-semibold text-white">
           Çevrimdışı mod — internet bağlantısı bekleniyor
+        </div>
+      )}
+
+      {rotateBanner && (
+        <div
+          className={`mx-3 mt-2 rounded-lg border px-3 py-2 text-xs flex items-center justify-between gap-2 ${
+            rotateBanner.ok
+              ? 'border-[#0ECB81]/40 bg-[#0ECB81]/15 text-[var(--green)]'
+              : 'border-[#F6465D]/40 bg-[#F6465D]/15 text-[var(--red)]'
+          }`}
+        >
+          <span>{rotateBanner.text}</span>
+          <button type="button" onClick={() => setRotateBanner(null)} className="shrink-0">
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Flame, Search, TrendingUp } from 'lucide-react';
+import { Flame, Search, TrendingUp, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
 import type { OpportunityRow } from '../types';
 
@@ -16,6 +16,33 @@ export function OpportunityView() {
   const openChart = useAppStore((s) => s.openChart);
   const [filter, setFilter] = useState<FilterKind>('best');
   const [query, setQuery] = useState('');
+  const [rotateStatus, setRotateStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [buyingSym, setBuyingSym] = useState<string | null>(null);
+
+  async function instantRotateBuy(symbol: string) {
+    if (buyingSym) return;
+    setBuyingSym(symbol);
+    setRotateStatus({
+      ok: true,
+      text: `${symbol}: açık emirler iptal ediliyor, limit+piyasa satış sonrası alım yapılıyor...`,
+    });
+    try {
+      const res = await fetch('/api/tr/rotate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol }),
+      });
+      const d = await res.json().catch(() => ({}));
+      setRotateStatus({
+        ok: Boolean(d.ok),
+        text: d.ok ? d.message : d.error || 'İşlem başarısız',
+      });
+    } catch {
+      setRotateStatus({ ok: false, text: 'Sunucu bağlantı hatası' });
+    } finally {
+      setBuyingSym(null);
+    }
+  }
 
   const rows = snapshot?.rows ?? [];
   const top3 = useMemo(() => rows.slice(0, 3), [rows]);
@@ -34,6 +61,21 @@ export function OpportunityView() {
 
   return (
     <div className="space-y-3">
+      {rotateStatus && (
+        <div
+          className={`rounded-lg border px-3 py-2 text-xs flex items-center justify-between gap-2 ${
+            rotateStatus.ok
+              ? 'border-[#0ECB81]/40 bg-[#0ECB81]/15 text-[var(--green)]'
+              : 'border-[#F6465D]/40 bg-[#F6465D]/15 text-[var(--red)]'
+          }`}
+        >
+          <span>{rotateStatus.text}</span>
+          <button type="button" onClick={() => setRotateStatus(null)} className="shrink-0">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Üst Özet Kartları */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
         {top3.length === 0 ? (
@@ -41,7 +83,16 @@ export function OpportunityView() {
             İlk tarama turu bekleniyor... (15 saniyede bir güncellenir)
           </div>
         ) : (
-          top3.map((r, i) => <TopCard key={r.symbol} rank={i + 1} row={r} onClick={() => openChart(r.symbol)} />)
+          top3.map((r, i) => (
+            <TopCard
+              key={r.symbol}
+              rank={i + 1}
+              row={r}
+              busy={buyingSym === r.symbol}
+              onClick={() => openChart(r.symbol)}
+              onBuy={() => instantRotateBuy(r.symbol)}
+            />
+          ))
         )}
       </div>
 
@@ -92,7 +143,8 @@ export function OpportunityView() {
               <th className="py-2.5 px-2 text-right font-medium">Skor</th>
               <th className="py-2.5 px-2 text-right font-medium">ML 15dk</th>
               <th className="py-2.5 px-2 text-right font-medium">Short Liq</th>
-              <th className="py-2.5 px-3 text-right font-medium">Durum</th>
+              <th className="py-2.5 px-2 text-right font-medium">Durum</th>
+              <th className="py-2.5 px-3 text-right font-medium">İşlem</th>
             </tr>
           </thead>
           <tbody>
@@ -143,10 +195,23 @@ export function OpportunityView() {
                   <td className="py-2.5 px-2 text-right font-mono text-[var(--gold)]">
                     {r.short_liq_usdt > 0 ? `$${Math.round(r.short_liq_usdt).toLocaleString('tr-TR')}` : '—'}
                   </td>
-                  <td className="py-2.5 px-3 text-right">
+                  <td className="py-2.5 px-2 text-right">
                     <span className={`inline-block rounded px-2 py-0.5 text-[11px] font-semibold ${tierCls}`}>
                       {r.tier}
                     </span>
+                  </td>
+                  <td className="py-2.5 px-3 text-right">
+                    <button
+                      type="button"
+                      disabled={buyingSym !== null}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        instantRotateBuy(r.symbol);
+                      }}
+                      className="rounded bg-[#0ECB81] px-2.5 py-1 text-[11px] font-bold text-[#0B0E11] hover:opacity-90 disabled:opacity-50"
+                    >
+                      {buyingSym === r.symbol ? '...' : 'AL'}
+                    </button>
                   </td>
                 </tr>
               );
@@ -158,12 +223,32 @@ export function OpportunityView() {
   );
 }
 
-function TopCard({ rank, row, onClick }: { rank: number; row: OpportunityRow; onClick: () => void }) {
+function TopCard({
+  rank,
+  row,
+  busy,
+  onClick,
+  onBuy,
+}: {
+  rank: number;
+  row: OpportunityRow;
+  busy: boolean;
+  onClick: () => void;
+  onBuy: () => void;
+}) {
   const isElite = row.tier === 'ELİT';
   return (
-    <button
+    <div
       onClick={onClick}
-      className={`text-left rounded-lg border p-3 bg-[var(--surface)] ${
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onClick();
+        }
+      }}
+      className={`cursor-pointer text-left rounded-lg border p-3 bg-[var(--surface)] ${
         isElite ? 'border-[#F0B90B]/50' : 'border-[var(--border)]'
       }`}
     >
@@ -187,10 +272,24 @@ function TopCard({ rank, row, onClick }: { rank: number; row: OpportunityRow; on
           {row.pred_15m_pct.toFixed(2)}%
         </span>
       </div>
-      <div className="mt-1 flex items-center justify-between text-[11px] text-[var(--muted)]">
+      <div className="mt-1.5 flex items-center justify-between text-[11px] text-[var(--muted)]">
         <span>5dk {(row.chg_5m ?? 0) >= 0 ? '+' : ''}{(row.chg_5m ?? 0).toFixed(2)}%</span>
-        <span>{row.short_liq_usdt > 0 ? `Liq $${Math.round(row.short_liq_usdt)}` : row.eta_label}</span>
+        <div className="flex items-center gap-2">
+          <span>{row.short_liq_usdt > 0 ? `Liq $${Math.round(row.short_liq_usdt)}` : row.eta_label}</span>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              onBuy();
+            }}
+            className="rounded bg-[#0ECB81] px-2 py-0.5 text-[11px] font-bold text-[#0B0E11] inline-flex items-center gap-0.5 hover:opacity-90 disabled:opacity-50"
+          >
+            <Zap className="w-3 h-3" />
+            {busy ? '...' : 'AL'}
+          </button>
+        </div>
       </div>
-    </button>
+    </div>
   );
 }

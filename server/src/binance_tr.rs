@@ -848,13 +848,30 @@ pub async fn quick_rotate_buy(
     target_symbol: &str,
     live_prices: &HashMap<String, f64>,
 ) -> Result<String, String> {
+    if api_key.trim().is_empty() || api_secret.trim().is_empty() {
+        return Err("Binance TR API Key / Secret tanımlı değil.".to_string());
+    }
+    let open_orders = list_open_orders(client, api_key, api_secret, None)
+        .await
+        .unwrap_or_default();
+    let mut canceled = 0usize;
+    for ord in &open_orders {
+        if cancel_order(client, api_key, api_secret, &ord.symbol, &ord.order_id)
+            .await
+            .is_ok()
+        {
+            canceled += 1;
+        }
+    }
+    if canceled > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    }
+
     let summary = fetch_account_summary(client, api_key, api_secret, live_prices).await;
     if let Some(err) = summary.error {
         return Err(err);
     }
-    for ord in &summary.open_orders {
-        let _ = cancel_order(client, api_key, api_secret, &ord.symbol, &ord.order_id).await;
-    }
+
     let target_base = target_symbol
         .replace('_', "")
         .to_uppercase()
@@ -863,18 +880,75 @@ pub async fn quick_rotate_buy(
         .to_string();
 
     let mut sold = Vec::new();
+    let mut sold_any = false;
     for b in &summary.balances {
-        if b.asset != "TRY" && b.asset != target_base && b.try_value >= 50.0 && b.free > 0.0 {
-            if market_sell(client, api_key, api_secret, &b.asset, b.free).await.is_ok() {
+        if b.asset != "TRY" && b.asset != target_base && b.try_value >= 10.0 && b.free > 0.0 {
+            let mut sold_ok = false;
+            if b.live_price > 0.0 {
+                let limit_px = b.live_price * 0.996;
+                if limit_sell(client, api_key, api_secret, &b.asset, b.free, limit_px)
+                    .await
+                    .is_ok()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                    let check = fetch_account_summary(client, api_key, api_secret, live_prices).await;
+                    let rem_total = check
+                        .balances
+                        .iter()
+                        .find(|x| x.asset == b.asset)
+                        .map(|x| x.free + x.locked)
+                        .unwrap_or(0.0);
+                    if rem_total > b.free * 0.01 {
+                        if let Ok(ords) = list_open_orders(client, api_key, api_secret, Some(&b.asset)).await {
+                            for o in ords {
+                                let _ = cancel_order(client, api_key, api_secret, &o.symbol, &o.order_id).await;
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        let after = fetch_account_summary(client, api_key, api_secret, live_prices).await;
+                        let rem_free = after
+                            .balances
+                            .iter()
+                            .find(|x| x.asset == b.asset)
+                            .map(|x| x.free)
+                            .unwrap_or(0.0);
+                        if rem_free > 0.0 {
+                            if market_sell(client, api_key, api_secret, &b.asset, rem_free).await.is_ok() {
+                                sold_ok = true;
+                            }
+                        } else {
+                            sold_ok = true;
+                        }
+                    } else {
+                        sold_ok = true;
+                    }
+                }
+            }
+            if !sold_ok && market_sell(client, api_key, api_secret, &b.asset, b.free).await.is_ok() {
+                sold_ok = true;
+            }
+            if sold_ok {
+                sold_any = true;
                 sold.push(format!("{} ({:.0} TL)", b.asset, b.try_value));
             }
         }
     }
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-    let refreshed = fetch_account_summary(client, api_key, api_secret, live_prices).await;
-    let spend = (refreshed.free_try * 0.992 * 100.0).floor() / 100.0;
-    if spend < 20.0 {
-        return Err(format!("Yeterli serbest TRY yok ({:.2} TL).", refreshed.free_try));
+
+    let mut free_now = summary.free_try;
+    for attempt in 0..8 {
+        if sold_any || attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+        let refreshed = fetch_account_summary(client, api_key, api_secret, live_prices).await;
+        free_now = refreshed.free_try;
+        if free_now >= 20.0 && (!sold_any || attempt >= 1) {
+            break;
+        }
+    }
+
+    let spend = (free_now * 0.992 * 100.0).floor() / 100.0;
+    if spend < 15.0 {
+        return Err(format!("Yeterli serbest TRY yok ({:.2} TL).", free_now));
     }
     market_buy(client, api_key, api_secret, target_symbol, spend).await?;
     Ok(format!(
