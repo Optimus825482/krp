@@ -15,7 +15,26 @@ import { useAppStore } from '../store';
 type SymbolMode = 'normal' | 'exempt' | 'banned' | 'fixed';
 type EditableMode = 'normal' | 'exempt' | 'banned';
 type FilterMode = 'all' | EditableMode;
-type SortKey = 'symbol' | 'price' | 'c1' | 'c5' | 'c15' | 'c60' | 'chop' | 'adx';
+type SortKey =
+  | 'symbol'
+  | 'price'
+  | 'c1'
+  | 'c3'
+  | 'c5'
+  | 'c15'
+  | 'c60'
+  | 'chop'
+  | 'adx'
+  | 'spread'
+  | 'taker'
+  | 'mode';
+
+const MODE_ORDER: Record<SymbolMode, number> = {
+  exempt: 0,
+  normal: 1,
+  banned: 2,
+  fixed: 3,
+};
 
 interface SymbolRow {
   symbol: string;
@@ -188,33 +207,47 @@ export function SymbolsView() {
       if (filter !== 'all' && r.mode !== filter) return false;
       return true;
     });
-    const val = (r: SymbolRow): number | string => {
+    const numVal = (r: SymbolRow): number | null => {
       switch (sortKey) {
-        case 'symbol':
-          return r.symbol;
         case 'price':
           return r.price;
         case 'c1':
-          return r.changes[0] ?? -9999;
+          return r.changes[0];
+        case 'c3':
+          return r.changes[1];
         case 'c5':
-          return r.changes[2] ?? -9999;
+          return r.changes[2];
         case 'c15':
-          return r.changes[3] ?? -9999;
+          return r.changes[3];
         case 'c60':
-          return r.changes[4] ?? -9999;
+          return r.changes[4];
         case 'chop':
-          return r.chop ?? -9999;
+          return r.chop;
         case 'adx':
-          return r.adx ?? -9999;
+          return r.adx;
+        case 'spread':
+          return r.spread;
+        case 'taker':
+          return r.taker;
+        case 'mode':
+          return MODE_ORDER[r.mode];
+        default:
+          return null;
       }
     };
     list.sort((a, b) => {
-      const av = val(a);
-      const bv = val(b);
-      if (typeof av === 'string' && typeof bv === 'string') {
-        return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+      if (sortKey === 'symbol') {
+        return sortAsc ? a.symbol.localeCompare(b.symbol) : b.symbol.localeCompare(a.symbol);
       }
-      return sortAsc ? Number(av) - Number(bv) : Number(bv) - Number(av);
+      const av = numVal(a);
+      const bv = numVal(b);
+      const aValid = av != null && Number.isFinite(av);
+      const bValid = bv != null && Number.isFinite(bv);
+      if (!aValid && !bValid) return a.symbol.localeCompare(b.symbol);
+      if (!aValid) return 1;
+      if (!bValid) return -1;
+      const diff = sortAsc ? av - bv : bv - av;
+      return diff !== 0 ? diff : a.symbol.localeCompare(b.symbol);
     });
     return list;
   }, [rows, query, filter, sortKey, sortAsc]);
@@ -223,8 +256,29 @@ export function SymbolsView() {
     if (sortKey === key) setSortAsc((v) => !v);
     else {
       setSortKey(key);
-      setSortAsc(key === 'symbol');
+      setSortAsc(key === 'symbol' || key === 'mode');
     }
+  }
+
+  function ariaSort(key: SortKey): 'ascending' | 'descending' | 'none' {
+    if (sortKey !== key) return 'none';
+    return sortAsc ? 'ascending' : 'descending';
+  }
+
+  function sortBtn(key: SortKey, label: string, align: 'left' | 'right' = 'right') {
+    const active = sortKey === key;
+    return (
+      <button
+        type="button"
+        onClick={() => toggleSort(key)}
+        className={`w-full inline-flex items-center gap-1 font-semibold cursor-pointer hover:text-[var(--text)] ${
+          align === 'right' ? 'justify-end' : 'justify-start'
+        } ${active ? 'text-[var(--gold)]' : ''}`}
+      >
+        <span>{label}</span>
+        {active && <span>{sortAsc ? '↑' : '↓'}</span>}
+      </button>
+    );
   }
 
   function openRowMenu(r: SymbolRow, clientX: number, clientY: number) {
@@ -308,62 +362,55 @@ export function SymbolsView() {
         <table className="w-full text-left border-collapse text-xs">
           <thead>
             <tr className="border-b border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]">
-              <th className="py-2 px-3">
-                <button type="button" onClick={() => toggleSort('symbol')} className="font-semibold">
-                  Sembol {sortKey === 'symbol' ? (sortAsc ? '↑' : '↓') : ''}
-                </button>
+              <th aria-sort={ariaSort('symbol')} className="py-2 px-3">
+                {sortBtn('symbol', 'Sembol', 'left')}
               </th>
-              <th className="py-2 px-2 text-right">
-                <button type="button" onClick={() => toggleSort('price')} className="font-semibold">
-                  Fiyat {sortKey === 'price' ? (sortAsc ? '↑' : '↓') : ''}
-                </button>
+              <th aria-sort={ariaSort('price')} className="py-2 px-2 text-right">
+                {sortBtn('price', 'Fiyat')}
               </th>
-              <th className="py-2 px-2 text-right">
-                <button type="button" onClick={() => toggleSort('c1')} className="font-semibold">
-                  1d {sortKey === 'c1' ? (sortAsc ? '↑' : '↓') : ''}
-                </button>
+              <th aria-sort={ariaSort('c1')} className="py-2 px-2 text-right">
+                {sortBtn('c1', '1d')}
               </th>
-              <th className="py-2 px-2 text-right hidden md:table-cell font-medium">3d</th>
-              <th className="py-2 px-2 text-right">
-                <button type="button" onClick={() => toggleSort('c5')} className="font-semibold">
-                  5d {sortKey === 'c5' ? (sortAsc ? '↑' : '↓') : ''}
-                </button>
+              <th aria-sort={ariaSort('c3')} className="py-2 px-2 text-right hidden md:table-cell">
+                {sortBtn('c3', '3d')}
               </th>
-              <th className="py-2 px-2 text-right hidden sm:table-cell">
-                <button type="button" onClick={() => toggleSort('c15')} className="font-semibold">
-                  15d {sortKey === 'c15' ? (sortAsc ? '↑' : '↓') : ''}
-                </button>
+              <th aria-sort={ariaSort('c5')} className="py-2 px-2 text-right">
+                {sortBtn('c5', '5d')}
               </th>
-              <th className="py-2 px-2 text-right hidden lg:table-cell">
-                <button type="button" onClick={() => toggleSort('c60')} className="font-semibold">
-                  1s {sortKey === 'c60' ? (sortAsc ? '↑' : '↓') : ''}
-                </button>
+              <th aria-sort={ariaSort('c15')} className="py-2 px-2 text-right hidden sm:table-cell">
+                {sortBtn('c15', '15d')}
               </th>
-              <th className="py-2 px-2 text-right hidden md:table-cell">
-                <button type="button" onClick={() => toggleSort('chop')} className="font-semibold">
-                  CHOP {sortKey === 'chop' ? (sortAsc ? '↑' : '↓') : ''}
-                </button>
+              <th aria-sort={ariaSort('c60')} className="py-2 px-2 text-right hidden lg:table-cell">
+                {sortBtn('c60', '1s')}
               </th>
-              <th className="py-2 px-2 text-right hidden lg:table-cell">
-                <button type="button" onClick={() => toggleSort('adx')} className="font-semibold">
-                  ADX (+DI/-DI) {sortKey === 'adx' ? (sortAsc ? '↑' : '↓') : ''}
-                </button>
+              <th aria-sort={ariaSort('chop')} className="py-2 px-2 text-right hidden md:table-cell">
+                {sortBtn('chop', 'CHOP')}
               </th>
-              <th className="py-2 px-2 text-right hidden xl:table-cell font-medium">Spread / Taker</th>
-              <th className="py-2 px-2 text-right font-medium">Kural</th>
+              <th aria-sort={ariaSort('adx')} className="py-2 px-2 text-right hidden lg:table-cell">
+                {sortBtn('adx', 'ADX (+DI/-DI)')}
+              </th>
+              <th aria-sort={ariaSort('spread')} className="py-2 px-2 text-right hidden xl:table-cell">
+                {sortBtn('spread', 'Spread')}
+              </th>
+              <th aria-sort={ariaSort('taker')} className="py-2 px-2 text-right hidden xl:table-cell">
+                {sortBtn('taker', 'Taker')}
+              </th>
+              <th aria-sort={ariaSort('mode')} className="py-2 px-2 text-right">
+                {sortBtn('mode', 'Kural')}
+              </th>
               <th className="py-2 px-2 text-right font-medium">İşlem</th>
             </tr>
           </thead>
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={12} className="py-8 text-center text-[var(--muted)]">
+                <td colSpan={13} className="py-8 text-center text-[var(--muted)]">
                   Sembol evreni yükleniyor...
                 </td>
               </tr>
             ) : filtered.length === 0 ? (
               <tr>
-                <td colSpan={12} className="py-8 text-center text-[var(--muted)]">
+                <td colSpan={13} className="py-8 text-center text-[var(--muted)]">
                   Eşleşen sembol bulunamadı.
                 </td>
               </tr>
@@ -406,7 +453,9 @@ export function SymbolsView() {
                       : '—'}
                   </td>
                   <td className="py-2 px-2 text-right font-mono hidden xl:table-cell text-[var(--muted)]">
-                    {r.spread != null ? `%${r.spread.toFixed(2)}` : '—'} /{' '}
+                    {r.spread != null ? `%${r.spread.toFixed(2)}` : '—'}
+                  </td>
+                  <td className="py-2 px-2 text-right font-mono hidden xl:table-cell text-[var(--muted)]">
                     {r.taker != null ? `%${r.taker.toFixed(0)}` : '—'}
                   </td>
                   <td className="py-2 px-2 text-right">
