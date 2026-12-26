@@ -95,10 +95,10 @@ pub fn evaluate_batch(
             lob_regime,
         );
 
-        let tb_norm = ((v6.triple_barrier_prob - 0.06) / 0.28).clamp(0.0, 1.0);
-        let bm_norm = ((v6.big_move_prob - 0.12) / 0.32).clamp(0.0, 1.0);
+        let tb_norm = ((v6.triple_barrier_prob - 0.12) / 0.22).clamp(0.0, 1.0);
+        let bm_norm = ((v6.big_move_prob - 0.08) / 0.18).clamp(0.0, 1.0);
         let fc15 = ml_bundle.predict_15m_from_snapshot(snap, h60_up, h60_prob);
-        let fr_norm = ((fc15.p_fast_riser - 0.08) / 0.30).clamp(0.0, 1.0);
+        let fr_norm = ((fc15.p_fast_riser - 0.06) / 0.18).clamp(0.0, 1.0);
         let ml_power = (tb_norm * 0.42 + bm_norm * 0.28 + fr_norm * 0.30) * 100.0;
 
         let c3 = chg_3m.unwrap_or(0.0);
@@ -154,8 +154,9 @@ pub fn evaluate_batch(
             (Some(v1), None) => v1 >= 0.15,
             (None, None) => snap.ch24 >= 4.0,
         };
-        let has_ml_upside = (v6.big_move_prob >= 0.25 && v6.triple_barrier_prob >= 0.15)
-            || v6.triple_barrier_prob >= 0.24;
+        let has_ml_upside = (v6.big_move_prob >= 0.14 && v6.triple_barrier_prob >= 0.22)
+            || v6.triple_barrier_prob >= 0.26
+            || fc15.p_fast_riser >= 0.16;
         let elite_by_score = final_score >= w.elite_min_score
             && (has_live_move || short_liq_usdt >= 400.0)
             && has_ml_upside;
@@ -163,14 +164,14 @@ pub fn evaluate_batch(
             && short_liq_usdt <= 7_500.0
             && final_score >= 46.0
             && v6.stop_risk_prob <= 0.18
-            && (v6.big_move_prob >= 0.22 || v6.triple_barrier_prob >= 0.14);
+            && (v6.big_move_prob >= 0.12 || v6.triple_barrier_prob >= 0.20);
 
         let max_elite_sr = w.elite_max_stop_risk.min(0.18);
         let tier = if !effective_allow {
             "VETO"
         } else if v6.stop_risk_prob <= max_elite_sr
             && !climax_liq
-            && fc15.pred_ret_pct >= 0.02
+            && fc15.pred_ret_pct >= 0.0
             && fc15.p_up > fc15.p_dn
             && (elite_by_score || elite_by_liq)
         {
