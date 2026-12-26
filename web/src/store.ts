@@ -47,6 +47,7 @@ interface AppStore {
   fontScale: FontScale;
   selectedSymbol: string;
   snapshot: MarketSnapshotDto | null;
+  livePrices: Record<string, number>;
   eliteAlert: OpportunityRow | null;
   setAuthenticated: (v: boolean) => void;
   setWsConnected: (v: boolean) => void;
@@ -57,6 +58,7 @@ interface AppStore {
   openChart: (symbol: string) => void;
   openAi: (symbol: string) => void;
   setSnapshot: (s: MarketSnapshotDto) => void;
+  applyLivePrices: (prices: Record<string, number>) => void;
   setEliteAlert: (r: OpportunityRow | null) => void;
 }
 
@@ -69,6 +71,7 @@ export const useAppStore = create<AppStore>((set) => ({
   fontScale: getInitialFontScale(),
   selectedSymbol: 'HOMETRY',
   snapshot: null,
+  livePrices: {},
   eliteAlert: null,
   setAuthenticated: (authenticated) => set({ authenticated }),
   setWsConnected: (wsConnected) => set({ wsConnected }),
@@ -85,5 +88,41 @@ export const useAppStore = create<AppStore>((set) => ({
   openChart: (symbol) => set({ selectedSymbol: symbol, tab: 'chart' }),
   openAi: (symbol) => set({ selectedSymbol: symbol, tab: 'ai' }),
   setSnapshot: (snapshot) => set({ snapshot }),
+  applyLivePrices: (prices) =>
+    set((state) => {
+      const merged = { ...state.livePrices, ...prices };
+      if (!state.snapshot) return { livePrices: merged };
+      const rows = state.snapshot.rows.map((r) => {
+        const px = prices[r.symbol];
+        return px && px > 0 ? { ...r, last_price: px } : r;
+      });
+      const paper = state.snapshot.paper;
+      let openValueTry = 0;
+      const openPositions = paper.open_positions.map((pos) => {
+        const px = prices[pos.symbol] ?? pos.live_price;
+        const peak = px > pos.peak_price ? px : pos.peak_price;
+        openValueTry += pos.qty * px * 0.999;
+        return px !== pos.live_price ? { ...pos, live_price: px, peak_price: peak } : pos;
+      });
+      const totalEquityTry = paper.cash_try + openValueTry;
+      const totalPnlTry = totalEquityTry - paper.initial_capital_try;
+      const totalPnlPct =
+        paper.initial_capital_try > 0 ? (totalPnlTry / paper.initial_capital_try) * 100 : 0;
+      return {
+        livePrices: merged,
+        snapshot: {
+          ...state.snapshot,
+          rows,
+          paper: {
+            ...paper,
+            open_value_try: openValueTry,
+            total_equity_try: totalEquityTry,
+            total_pnl_try: totalPnlTry,
+            total_pnl_pct: totalPnlPct,
+            open_positions: openPositions,
+          },
+        },
+      };
+    }),
   setEliteAlert: (eliteAlert) => set({ eliteAlert }),
 }));

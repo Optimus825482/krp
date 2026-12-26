@@ -89,6 +89,7 @@ function fmtQty(q: number): string {
 
 export function BinanceTrView() {
   const snapshot = useAppStore((s) => s.snapshot);
+  const livePrices = useAppStore((s) => s.livePrices);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const openChart = useAppStore((s) => s.openChart);
 
@@ -342,8 +343,38 @@ export function BinanceTrView() {
     return list.filter((b) => b.try_value >= 50 || b.live_price === 0);
   }, [tr, hideSmall]);
 
-  const totalPnlTry = tr?.total_pnl_try ?? 0;
-  const totalPnlPct = tr?.total_pnl_pct ?? null;
+  const liveTotals = useMemo(() => {
+    if (!tr) {
+      return { totalBalance: 0, totalPnlTry: 0, totalPnlPct: null as number | null };
+    }
+    let balSum = tr.free_try;
+    let pnlSum = 0;
+    let costSum = 0;
+    for (const b of tr.balances) {
+      if (b.asset === 'TRY') {
+        balSum += b.locked;
+        continue;
+      }
+      const sym = `${b.asset.toUpperCase()}TRY`;
+      const held = b.free + b.locked;
+      const px = livePrices[sym] ?? (b.live_price > 0 ? b.live_price : 0);
+      const val = px > 0 ? held * px : b.try_value;
+      balSum += val;
+      if (val >= 50 && b.avg_cost && b.avg_cost > 0 && px > 0) {
+        pnlSum += (px - b.avg_cost) * held;
+        costSum += b.avg_cost * held;
+      }
+    }
+    const pct = costSum > 0 ? (pnlSum / costSum) * 100 : tr.total_pnl_pct;
+    return {
+      totalBalance: balSum > 0 ? balSum : tr.total_try_estimate,
+      totalPnlTry: costSum > 0 ? pnlSum : tr.total_pnl_try,
+      totalPnlPct: pct,
+    };
+  }, [tr, livePrices]);
+
+  const totalPnlTry = liveTotals.totalPnlTry;
+  const totalPnlPct = liveTotals.totalPnlPct;
   const activeAiSymbol =
     splitSymbol ?? (visiblePositions[0] ? `${visiblePositions[0].asset}TRY` : selectedSymbol);
 
@@ -430,7 +461,7 @@ export function BinanceTrView() {
           <div className="flex items-center gap-1">
             <span className="text-[var(--muted)]">Bakiye:</span>
             <span className="font-mono font-bold text-[var(--text)]">
-              {(tr?.total_try_estimate ?? 0).toFixed(2)} TRY
+              {liveTotals.totalBalance.toFixed(2)} TRY
             </span>
           </div>
           {totalPnlPct != null && (
@@ -682,7 +713,11 @@ export function BinanceTrView() {
                     {visiblePositions.map((b) => {
                       const sym = `${b.asset}TRY`;
                       const market = rowMap.get(sym.toUpperCase());
-                      const livePx = b.live_price > 0 ? b.live_price : (market?.price ?? 0);
+                      const held = b.free + b.locked;
+                      const livePx =
+                        livePrices[sym.toUpperCase()] ??
+                        (b.live_price > 0 ? b.live_price : (market?.price ?? 0));
+                      const tryValue = livePx > 0 ? held * livePx : b.try_value;
                       const ss = stopMap.get(sym.toUpperCase());
                       const beSet = Boolean(ss && (ss.be_armed || ss.be_active));
                       const trlSet = Boolean(ss && (ss.trail_armed || ss.trail_active));
@@ -696,8 +731,14 @@ export function BinanceTrView() {
                       const matchingOrders = tr.open_orders.filter(
                         (o) => o.symbol.replace('_', '').toUpperCase() === sym.toUpperCase()
                       );
-                      const pnlTry = b.pnl_try ?? null;
-                      const pnlPct = b.pnl_pct ?? null;
+                      const pnlTry =
+                        b.avg_cost && b.avg_cost > 0 && livePx > 0
+                          ? (livePx - b.avg_cost) * held
+                          : (b.pnl_try ?? null);
+                      const pnlPct =
+                        b.avg_cost && b.avg_cost > 0 && livePx > 0
+                          ? ((livePx - b.avg_cost) / b.avg_cost) * 100
+                          : (b.pnl_pct ?? null);
                       return (
                         <tr key={b.asset} className="hover-row border-b border-[var(--border)]/60 last:border-0">
                           <td className="py-2.5 px-3 font-bold text-[var(--text)]">{b.asset}</td>
@@ -712,7 +753,7 @@ export function BinanceTrView() {
                             {fmtPx(livePx)}
                           </td>
                           <td className="py-2.5 px-2 text-right font-mono font-semibold text-[var(--text)]">
-                            {b.try_value.toFixed(2)}
+                            {tryValue.toFixed(2)}
                           </td>
                           <td className="py-2.5 px-2 text-right font-mono font-semibold">
                             {pnlTry != null && pnlPct != null ? (

@@ -63,6 +63,7 @@ async fn main() {
     let liq_state = liquidation::spawn_liquidation_listener();
     let rt = AppRuntime::new(pool, db_error, liq_state, &cfg).await;
     market::spawn_scanner_loop(rt.clone());
+    market::spawn_live_price_ws(rt.clone());
 
     let auth = AuthState::new(cfg.app_pin.clone(), cfg.session_secret.clone());
     let state = ServerState {

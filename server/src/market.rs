@@ -6,11 +6,13 @@ use crate::scanner::{self, TechSnapshot, WsTicker};
 use crate::settings::{self, RuntimeSettings};
 use crate::smart_stop::{self, SmartStop};
 use crate::vector_memory::{self, MemoryItem};
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{broadcast, RwLock};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MarketSnapshotDto {
@@ -149,6 +151,123 @@ pub fn spawn_scanner_loop(rt: Arc<AppRuntime>) {
                 tracing::warn!("Piyasa tarama turu hatası: {e}");
             }
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        }
+    });
+}
+
+#[derive(Deserialize)]
+struct MiniTickerItem {
+    s: String,
+    c: String,
+}
+
+#[derive(Serialize)]
+struct WsPricesMsg {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    prices: HashMap<String, f64>,
+}
+
+pub fn spawn_live_price_ws(rt: Arc<AppRuntime>) {
+    tokio::spawn(async move {
+        let urls = [
+            "wss://stream.binance.com:9443/ws/!miniTicker@arr",
+            "wss://data-stream.binance.vision/ws/!miniTicker@arr",
+        ];
+        let mut idx = 0usize;
+        let mut last_broadcast = std::time::Instant::now();
+        loop {
+            let url = urls[idx % urls.len()];
+            idx = idx.wrapping_add(1);
+            match connect_async(url).await {
+                Ok((mut ws, _)) => {
+                    tracing::info!("Binance canlı fiyat WS (!miniTicker@arr) bağlandı: {url}");
+                    while let Some(msg) = ws.next().await {
+                        match msg {
+                            Ok(Message::Ping(payload)) => {
+                                let _ = ws.send(Message::Pong(payload)).await;
+                            }
+                            Ok(Message::Text(txt)) => {
+                                let Ok(items) = serde_json::from_str::<Vec<MiniTickerItem>>(&txt) else {
+                                    continue;
+                                };
+                                let mut try_updates: HashMap<String, f64> = HashMap::new();
+                                let mut all_updates: Vec<(String, f64)> = Vec::new();
+                                for it in items {
+                                    if !(it.s.ends_with("TRY") || it.s.ends_with("USDT")) {
+                                        continue;
+                                    }
+                                    if let Ok(px) = it.c.parse::<f64>() {
+                                        if px > 0.0 && px.is_finite() {
+                                            if it.s.ends_with("TRY") {
+                                                try_updates.insert(it.s.clone(), px);
+                                            }
+                                            all_updates.push((it.s, px));
+                                        }
+                                    }
+                                }
+                                if all_updates.is_empty() {
+                                    continue;
+                                }
+                                {
+                                    let mut ap = rt.last_all_prices.write().await;
+                                    for (s, px) in all_updates {
+                                        ap.insert(s, px);
+                                    }
+                                }
+
+                                if !try_updates.is_empty()
+                                    && last_broadcast.elapsed().as_millis() >= 1500
+                                {
+                                    last_broadcast = std::time::Instant::now();
+                                    let now_sec = chrono::Utc::now().timestamp();
+                                    let paper_dto = {
+                                        let mut pf = rt.paper.write().await;
+                                        for pos in &mut pf.open_positions {
+                                            if let Some(&px) = try_updates.get(&pos.symbol) {
+                                                pos.live_price = px;
+                                                if px > pos.peak_price {
+                                                    pos.peak_price = px;
+                                                    pos.peak_ts = now_sec;
+                                                }
+                                            }
+                                        }
+                                        pf.summary()
+                                    };
+                                    {
+                                        let mut lat = rt.latest.write().await;
+                                        for r in &mut lat.rows {
+                                            if let Some(&px) = try_updates.get(&r.symbol) {
+                                                r.last_price = px;
+                                            }
+                                        }
+                                        lat.paper = paper_dto;
+                                    }
+                                    if let Ok(json) = serde_json::to_string(&WsPricesMsg {
+                                        kind: "prices",
+                                        prices: try_updates,
+                                    }) {
+                                        let _ = rt.tx.send(json);
+                                    }
+                                }
+                            }
+                            Ok(Message::Close(_)) => {
+                                tracing::warn!("Canlı fiyat WS kapandı ({url}), yeniden bağlanılıyor...");
+                                break;
+                            }
+                            Err(e) => {
+                                tracing::warn!("Canlı fiyat WS hatası ({url}): {e}");
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Canlı fiyat WS bağlantı hatası ({url}): {e}; 5sn sonra tekrar...");
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
     });
 }

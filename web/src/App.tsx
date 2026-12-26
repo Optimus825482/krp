@@ -57,6 +57,7 @@ export function App() {
     setTab,
     openChart,
     setSnapshot,
+    applyLivePrices,
     setEliteAlert,
   } = useAppStore();
 
@@ -100,6 +101,8 @@ export function App() {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'snapshot' && msg.snapshot) {
             setSnapshot(msg.snapshot);
+          } else if (msg.type === 'prices' && msg.prices) {
+            applyLivePrices(msg.prices as Record<string, number>);
           } else if (msg.type === 'elite_alert' && msg.row) {
             const row = msg.row as OpportunityRow;
             setEliteAlert(row);
@@ -128,7 +131,7 @@ export function App() {
       if (timer) window.clearTimeout(timer);
       ws?.close();
     };
-  }, [authenticated, setSnapshot, setWsConnected, setEliteAlert]);
+  }, [authenticated, setSnapshot, applyLivePrices, setWsConnected, setEliteAlert]);
 
   async function logout() {
     await fetch('/api/auth/logout', { method: 'POST' });
