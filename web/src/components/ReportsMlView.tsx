@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Download } from 'lucide-react';
+import { Download, RefreshCw } from 'lucide-react';
 import { useAppStore } from '../store';
 
 interface MlStatusDto {
@@ -16,9 +16,14 @@ interface MlStatusDto {
   };
   matured_total: number;
   matured_hits: number;
+  pending_total: number;
   hit_rate_pct: number;
+  avg_actual_pct: number;
+  mae_pct: number;
   recent_forecasts: Array<{
     symbol: string;
+    entry_price: number;
+    actual_price: number | null;
     pred_15m_pct: number;
     actual_pct: number | null;
     hit: boolean | null;
@@ -26,18 +31,44 @@ interface MlStatusDto {
   }>;
 }
 
+interface ReportsDto {
+  scans_24h: number;
+  elite_scans_24h: number;
+  fast_scans_24h: number;
+  opp_eval_total: number;
+  opp_eval_hits: number;
+  opp_eval_hit_pct: number;
+  opp_avg_ret_pct: number;
+  ai_pred_total: number;
+  ai_pred_hits: number;
+  ai_pred_hit_pct: number;
+  live_symbols: number;
+  elite_now: number;
+  fast_now: number;
+}
+
 export function ReportsMlView() {
   const snapshot = useAppStore((s) => s.snapshot);
+  const openChart = useAppStore((s) => s.openChart);
   const [ml, setMl] = useState<MlStatusDto | null>(null);
-  const [scans24h, setScans24h] = useState<number>(0);
+  const [rep, setRep] = useState<ReportsDto | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function refreshAll() {
+    setBusy(true);
+    try {
+      const [mRes, rRes] = await Promise.all([fetch('/api/ml/status'), fetch('/api/reports')]);
+      if (mRes.ok) setMl(await mRes.json());
+      if (rRes.ok) setRep(await rRes.json());
+    } finally {
+      setBusy(false);
+    }
+  }
 
   useEffect(() => {
-    fetch('/api/ml/status')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setMl(d));
-    fetch('/api/reports')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setScans24h(d.scans_24h ?? 0));
+    refreshAll();
+    const timer = window.setInterval(refreshAll, 20000);
+    return () => window.clearInterval(timer);
   }, []);
 
   function exportPaperCsv() {
@@ -49,34 +80,123 @@ export function ReportsMlView() {
           `${t.entry_wall},${t.exit_wall},${t.symbol},${t.qty_try.toFixed(2)},${t.net_pnl_try.toFixed(2)},${t.net_pnl_pct.toFixed(2)},"${t.exit_reason}"`
       )
       .join('\n');
-    const blob = new Blob([header + lines], { type: 'text/csv;charset=utf-8;' });
+    downloadCsv('paper_trades_rapor.csv', header + lines);
+  }
+
+  function exportForecastsCsv() {
+    const rows = ml?.recent_forecasts ?? [];
+    const header = 'created_at,symbol,entry_price,actual_price,pred_15m_pct,actual_pct,hit\n';
+    const lines = rows
+      .map(
+        (f) =>
+          `${f.created_at},${f.symbol},${f.entry_price},${f.actual_price ?? ''},${f.pred_15m_pct.toFixed(3)},${f.actual_pct?.toFixed(3) ?? ''},${f.hit ?? ''}`
+      )
+      .join('\n');
+    downloadCsv('ml_15dk_tahmin_karnesi.csv', header + lines);
+  }
+
+  function downloadCsv(filename: string, content: string) {
+    const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'paper_trades_rapor.csv';
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
   }
 
+  const paper = snapshot?.paper;
+
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+      {/* Başlık & Kontrol */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
         <div>
-          <h2 className="text-sm font-bold text-[var(--text)]">Hibrit Master ML & 24 Saat Raporu</h2>
+          <h2 className="text-sm font-bold text-[var(--text)]">
+            Fırsat Başarısı, Hibrit Master ML & 24 Saat Raporu
+          </h2>
           <p className="text-xs text-[var(--muted)]">
-            Son 24s PostgreSQL Tarama Kaydı: {scans24h.toLocaleString('tr-TR')} · 15dk Canlı İsabet: %
-            {(ml?.hit_rate_pct ?? 0).toFixed(1)} ({ml?.matured_hits ?? 0}/{ml?.matured_total ?? 0})
+            Süresi dolan 15dk tahminler her 15sn taramada ve sayfa yenilemede otomatik ölçülür.
           </p>
         </div>
-        <button
-          onClick={exportPaperCsv}
-          className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)] flex items-center gap-1.5"
-        >
-          <Download className="w-3.5 h-3.5 text-[var(--gold)]" />
-          CSV İndir
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            onClick={refreshAll}
+            disabled={busy}
+            className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)] flex items-center gap-1.5"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+            Yenile & Değerlendir
+          </button>
+          <button
+            onClick={exportForecastsCsv}
+            className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)] flex items-center gap-1.5"
+          >
+            <Download className="w-3.5 h-3.5 text-[var(--gold)]" />
+            Tahmin CSV
+          </button>
+          <button
+            onClick={exportPaperCsv}
+            className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)] flex items-center gap-1.5"
+          >
+            <Download className="w-3.5 h-3.5 text-[var(--green)]" />
+            Paper CSV
+          </button>
+        </div>
       </div>
 
+      {/* 4 Canlı Performans KPI Kartı */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className="text-[10px] font-semibold text-[var(--muted)]">15DK ML CANLI İSABET</div>
+          <div className="mt-1 font-mono text-lg font-bold text-[var(--green)]">
+            %{(ml?.hit_rate_pct ?? 0).toFixed(1)}
+          </div>
+          <div className="mt-1 text-[11px] text-[var(--muted)]">
+            İsabet: {ml?.matured_hits ?? 0}/{ml?.matured_total ?? 0} · Bekleyen: {ml?.pending_total ?? 0} · MAE: %
+            {(ml?.mae_pct ?? 0).toFixed(2)}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className="text-[10px] font-semibold text-[var(--muted)]">24S FIRSAT TARAMASI</div>
+          <div className="mt-1 font-mono text-lg font-bold text-[var(--text)]">
+            {(rep?.scans_24h ?? 0).toLocaleString('tr-TR')} kayıt
+          </div>
+          <div className="mt-1 text-[11px] text-[var(--muted)]">
+            ELİT: {rep?.elite_scans_24h ?? 0} · HIZLI: {rep?.fast_scans_24h ?? 0} · Ort. 15dk:{' '}
+            {(rep?.opp_avg_ret_pct ?? 0) >= 0 ? '+' : ''}
+            {(rep?.opp_avg_ret_pct ?? 0).toFixed(2)}%
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className="text-[10px] font-semibold text-[var(--muted)]">10K PAPER ÖZETİ</div>
+          <div
+            className={`mt-1 font-mono text-lg font-bold ${
+              (paper?.total_pnl_try ?? 0) >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'
+            }`}
+          >
+            {(paper?.total_equity_try ?? 10000).toFixed(2)} TL
+          </div>
+          <div className="mt-1 text-[11px] text-[var(--muted)]">
+            Başarı: %{(paper?.win_rate_pct ?? 0).toFixed(1)} · PF {(paper?.profit_factor ?? 0).toFixed(2)} ·{' '}
+            {paper?.wins ?? 0}K / {paper?.losses ?? 0}Z
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className="text-[10px] font-semibold text-[var(--muted)]">SCANNER AI KARNESİ</div>
+          <div className="mt-1 font-mono text-lg font-bold text-[var(--gold)]">
+            %{(rep?.ai_pred_hit_pct ?? 0).toFixed(1)}
+          </div>
+          <div className="mt-1 text-[11px] text-[var(--muted)]">
+            Olgunlaşan AI Tahmini: {rep?.ai_pred_hits ?? 0}/{rep?.ai_pred_total ?? 0}
+          </div>
+        </div>
+      </div>
+
+      {/* 5 Master ML Model Kartı */}
       {ml && (
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
           <ModelCard name="Fast-Riser" metric={`AUC ${ml.meta.oos_auc_fast_riser.toFixed(4)}`} />
@@ -87,25 +207,35 @@ export function ReportsMlView() {
         </div>
       )}
 
+      {/* Son 15dk ML Tahminleri Tablosu */}
       <div className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
         <div className="border-b border-[var(--border)] bg-[var(--subbar)] px-3 py-2 text-xs font-semibold text-[var(--text)]">
-          SON 15 DK ML TAHMİNLERİ
+          SON 15 DK ML TAHMİNLERİ VE DEĞERLENDİRME SONUÇLARI
         </div>
         <table className="w-full text-left border-collapse text-xs">
           <thead>
             <tr className="border-b border-[var(--border)] text-[var(--muted)]">
               <th className="py-2 px-3">Saat</th>
               <th className="py-2 px-2">Sembol</th>
+              <th className="py-2 px-2 text-right">Giriş → Gerçek</th>
               <th className="py-2 px-2 text-right">Tahmin</th>
-              <th className="py-2 px-2 text-right">Gerçek</th>
+              <th className="py-2 px-2 text-right">Gerçek %</th>
               <th className="py-2 px-3 text-right">Sonuç</th>
             </tr>
           </thead>
           <tbody>
             {(ml?.recent_forecasts ?? []).map((f, idx) => (
-              <tr key={idx} className="border-b border-[var(--border)]/60 last:border-0">
+              <tr key={idx} className="hover-row border-b border-[var(--border)]/60 last:border-0">
                 <td className="py-2 px-3 font-mono text-[var(--muted)]">{f.created_at}</td>
-                <td className="py-2 px-2 font-semibold text-[var(--text)]">{f.symbol}</td>
+                <td
+                  onClick={() => openChart(f.symbol)}
+                  className="py-2 px-2 font-semibold text-[var(--text)] cursor-pointer"
+                >
+                  {f.symbol}
+                </td>
+                <td className="py-2 px-2 text-right font-mono text-[var(--muted)]">
+                  {f.entry_price.toFixed(4)} → {f.actual_price != null ? f.actual_price.toFixed(4) : '…'}
+                </td>
                 <td
                   className={`py-2 px-2 text-right font-mono ${
                     f.pred_15m_pct >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'
@@ -114,18 +244,30 @@ export function ReportsMlView() {
                   {f.pred_15m_pct >= 0 ? '+' : ''}
                   {f.pred_15m_pct.toFixed(2)}%
                 </td>
-                <td className="py-2 px-2 text-right font-mono text-[var(--text)]">
+                <td
+                  className={`py-2 px-2 text-right font-mono ${
+                    f.actual_pct == null
+                      ? 'text-[var(--muted)]'
+                      : f.actual_pct >= 0
+                        ? 'text-[var(--green)]'
+                        : 'text-[var(--red)]'
+                  }`}
+                >
                   {f.actual_pct == null
                     ? 'Bekliyor'
                     : `${f.actual_pct >= 0 ? '+' : ''}${f.actual_pct.toFixed(2)}%`}
                 </td>
                 <td className="py-2 px-3 text-right">
                   {f.hit == null ? (
-                    <span className="text-[var(--muted)]">—</span>
+                    <span className="text-[var(--muted)]">Bekliyor</span>
                   ) : f.hit ? (
-                    <span className="text-[var(--green)] font-semibold">İSABET</span>
+                    <span className="rounded bg-[#0ECB81]/15 px-1.5 py-0.5 text-[var(--green)] font-semibold">
+                      İSABET
+                    </span>
                   ) : (
-                    <span className="text-[var(--red)] font-semibold">KAÇTI</span>
+                    <span className="rounded bg-[#F6465D]/15 px-1.5 py-0.5 text-[var(--red)] font-semibold">
+                      KAÇTI
+                    </span>
                   )}
                 </td>
               </tr>

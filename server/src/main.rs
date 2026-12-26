@@ -312,6 +312,8 @@ async fn api_paper_close(
 #[derive(Serialize)]
 struct ForecastRowDto {
     symbol: String,
+    entry_price: f64,
+    actual_price: Option<f64>,
     pred_15m_pct: f64,
     actual_pct: Option<f64>,
     hit: Option<bool>,
@@ -319,36 +321,55 @@ struct ForecastRowDto {
 }
 
 async fn api_ml_status(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    let prices = st.rt.last_all_prices.read().await.clone();
+    market::evaluate_due_ml_forecasts(st.rt.pool.as_ref(), &prices).await;
+    vector_memory::evaluate_due_predictions(st.rt.pool.as_ref(), &prices).await;
+
     let meta = &ml::bundle().meta;
     let mut recent_forecasts = Vec::new();
     let mut matured_total = 0i64;
     let mut matured_hits = 0i64;
+    let mut pending_total = 0i64;
+    let mut avg_actual_pct = 0.0_f64;
+    let mut mae_pct = 0.0_f64;
 
     if let Some(pool) = &st.rt.pool {
-        if let Ok((tot, hits)) = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN hit THEN 1 ELSE 0 END), 0) FROM ml_forecasts_15m WHERE hit IS NOT NULL AND created_at >= NOW() - INTERVAL '24 hours'",
+        if let Ok((tot, hits, avg_act, mae)) = sqlx::query_as::<_, (i64, i64, f64, f64)>(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN hit THEN 1 ELSE 0 END), 0), COALESCE(AVG(actual_pct), 0), COALESCE(AVG(ABS(actual_pct - pred_15m_pct)), 0) FROM ml_forecasts_15m WHERE hit IS NOT NULL AND created_at >= NOW() - INTERVAL '24 hours'",
         )
         .fetch_one(pool)
         .await
         {
             matured_total = tot;
             matured_hits = hits;
+            avg_actual_pct = avg_act;
+            mae_pct = mae;
         }
 
-        if let Ok(rows) = sqlx::query_as::<_, (String, f64, Option<f64>, Option<bool>, chrono::DateTime<chrono::Utc>)>(
-            "SELECT symbol, pred_15m_pct, actual_pct, hit, created_at FROM ml_forecasts_15m ORDER BY id DESC LIMIT 20",
+        pending_total = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM ml_forecasts_15m WHERE hit IS NULL AND created_at >= NOW() - INTERVAL '24 hours'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+
+        if let Ok(rows) = sqlx::query_as::<_, (String, f64, Option<f64>, f64, Option<f64>, Option<bool>, chrono::DateTime<chrono::Utc>)>(
+            "SELECT symbol, entry_price, actual_price, pred_15m_pct, actual_pct, hit, created_at FROM ml_forecasts_15m ORDER BY id DESC LIMIT 40",
         )
         .fetch_all(pool)
         .await
         {
+            let tr_tz = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
             recent_forecasts = rows
                 .into_iter()
-                .map(|(symbol, pred_15m_pct, actual_pct, hit, created_at)| ForecastRowDto {
+                .map(|(symbol, entry_price, actual_price, pred_15m_pct, actual_pct, hit, created_at)| ForecastRowDto {
                     symbol,
+                    entry_price,
+                    actual_price,
                     pred_15m_pct,
                     actual_pct,
                     hit,
-                    created_at: created_at.format("%H:%M:%S").to_string(),
+                    created_at: created_at.with_timezone(&tr_tz).format("%H:%M:%S").to_string(),
                 })
                 .collect();
         }
@@ -364,25 +385,75 @@ async fn api_ml_status(State(st): State<ServerState>) -> Json<serde_json::Value>
         "meta": meta,
         "matured_total": matured_total,
         "matured_hits": matured_hits,
+        "pending_total": pending_total,
         "hit_rate_pct": hit_rate,
+        "avg_actual_pct": avg_actual_pct,
+        "mae_pct": mae_pct,
         "recent_forecasts": recent_forecasts,
     }))
 }
 
 async fn api_reports(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    let prices = st.rt.last_all_prices.read().await.clone();
+    market::evaluate_due_ml_forecasts(st.rt.pool.as_ref(), &prices).await;
+    vector_memory::evaluate_due_predictions(st.rt.pool.as_ref(), &prices).await;
+
     let paper = st.rt.paper.read().await.summary();
     let snap = st.rt.latest.read().await.clone();
     let mut scans_24h = 0i64;
+    let mut elite_scans_24h = 0i64;
+    let mut fast_scans_24h = 0i64;
+    let mut opp_eval_total = 0i64;
+    let mut opp_eval_hits = 0i64;
+    let mut opp_avg_ret = 0.0_f64;
+    let mut ai_pred_total = 0i64;
+    let mut ai_pred_hits = 0i64;
+
     if let Some(pool) = &st.rt.pool {
-        scans_24h = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM opportunity_scans WHERE scanned_at >= NOW() - INTERVAL '24 hours'",
+        if let Ok((tot, el, fa)) = sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN tier = 'ELİT' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN tier = 'HIZLI' THEN 1 ELSE 0 END), 0) FROM opportunity_scans WHERE scanned_at >= NOW() - INTERVAL '24 hours'",
         )
         .fetch_one(pool)
         .await
-        .unwrap_or(0);
+        {
+            scans_24h = tot;
+            elite_scans_24h = el;
+            fast_scans_24h = fa;
+        }
+
+        if let Ok((tot, hits, avg_r)) = sqlx::query_as::<_, (i64, i64, f64)>(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN hit THEN 1 ELSE 0 END), 0), COALESCE(AVG(actual_pct), 0) FROM ml_forecasts_15m WHERE hit IS NOT NULL AND created_at >= NOW() - INTERVAL '24 hours'",
+        )
+        .fetch_one(pool)
+        .await
+        {
+            opp_eval_total = tot;
+            opp_eval_hits = hits;
+            opp_avg_ret = avg_r;
+        }
+
+        if let Ok((tot, hits)) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN hit THEN 1 ELSE 0 END), 0) FROM ai_predictions WHERE hit IS NOT NULL AND created_at >= NOW() - INTERVAL '24 hours'",
+        )
+        .fetch_one(pool)
+        .await
+        {
+            ai_pred_total = tot;
+            ai_pred_hits = hits;
+        }
     }
+
     Json(serde_json::json!({
         "scans_24h": scans_24h,
+        "elite_scans_24h": elite_scans_24h,
+        "fast_scans_24h": fast_scans_24h,
+        "opp_eval_total": opp_eval_total,
+        "opp_eval_hits": opp_eval_hits,
+        "opp_eval_hit_pct": if opp_eval_total > 0 { opp_eval_hits as f64 / opp_eval_total as f64 * 100.0 } else { 0.0 },
+        "opp_avg_ret_pct": opp_avg_ret,
+        "ai_pred_total": ai_pred_total,
+        "ai_pred_hits": ai_pred_hits,
+        "ai_pred_hit_pct": if ai_pred_total > 0 { ai_pred_hits as f64 / ai_pred_total as f64 * 100.0 } else { 0.0 },
         "live_symbols": snap.total_symbols,
         "elite_now": snap.elite_count,
         "fast_now": snap.fast_count,

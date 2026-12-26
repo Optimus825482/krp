@@ -256,7 +256,10 @@ pub async fn load_recent_messages(pool: Option<&PgPool>) -> Vec<AiMessageItem> {
             role,
             symbol,
             content,
-            created_at: created_at.format("%H:%M:%S").to_string(),
+            created_at: created_at
+                .with_timezone(&chrono::FixedOffset::east_opt(3 * 3600).unwrap())
+                .format("%H:%M:%S")
+                .to_string(),
         })
         .collect()
 }

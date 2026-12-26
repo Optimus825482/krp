@@ -83,6 +83,7 @@ pub struct AppRuntime {
     pub enc_key: String,
     pub client: reqwest::Client,
     pub liq_state: SharedLiqState,
+    pub last_all_prices: RwLock<HashMap<String, f64>>,
     mom_hist: RwLock<HashMap<String, VecDeque<(i64, f64)>>>,
     last_forecast_ts: RwLock<HashMap<String, i64>>,
     prev_elites: RwLock<HashSet<String>>,
@@ -128,6 +129,7 @@ impl AppRuntime {
             enc_key,
             client,
             liq_state,
+            last_all_prices: RwLock::new(HashMap::new()),
             mom_hist: RwLock::new(HashMap::new()),
             last_forecast_ts: RwLock::new(HashMap::new()),
             prev_elites: RwLock::new(HashSet::new()),
@@ -182,6 +184,19 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         .with_timezone(&chrono::FixedOffset::east_opt(3 * 3600).unwrap())
         .format("%H:%M:%S")
         .to_string();
+
+    // Tüm *TRY paritelerinin anlık fiyatları (tahmin değerlendirme ve Akıllı Stop için hacim filtresiz)
+    let mut all_prices: HashMap<String, f64> = HashMap::new();
+    for t in &tickers {
+        if t.symbol.ends_with("TRY") {
+            if let Ok(px) = t.last_price.parse::<f64>() {
+                if px > 0.0 && px.is_finite() {
+                    all_prices.insert(t.symbol.clone(), px);
+                }
+            }
+        }
+    }
+    *rt.last_all_prices.write().await = all_prices.clone();
 
     let try_tickers: Vec<&Ticker24h> = tickers
         .iter()
@@ -357,8 +372,8 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         }
     }
 
-    let price_map: HashMap<String, f64> = rows.iter().map(|r| (r.symbol.clone(), r.last_price)).collect();
-    vector_memory::evaluate_due_predictions(rt.pool.as_ref(), &price_map).await;
+    let price_map = &all_prices;
+    vector_memory::evaluate_due_predictions(rt.pool.as_ref(), price_map).await;
 
     // 7/24 Akıllı Stop (BE + Trailing) canlı fiyat değerlendirmesi
     {
@@ -491,31 +506,7 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         }
         drop(f_guard);
 
-        if let Ok(pending) = sqlx::query_as::<_, (i64, String, f64, f64)>(
-            "SELECT id, symbol, entry_price, pred_15m_pct FROM ml_forecasts_15m WHERE actual_price IS NULL AND target_at <= NOW() LIMIT 40",
-        )
-        .fetch_all(pool)
-        .await
-        {
-            for (id, sym, ep, pred_pct) in pending {
-                if let Some(&ap) = price_map.get(&sym) {
-                    if ep > 0.0 {
-                        let actual_pct = (ap - ep) / ep * 100.0;
-                        let hit = (pred_pct >= 0.0 && actual_pct >= 0.0)
-                            || (pred_pct < 0.0 && actual_pct < 0.0);
-                        let _ = sqlx::query(
-                            "UPDATE ml_forecasts_15m SET actual_price = $1, actual_pct = $2, hit = $3 WHERE id = $4",
-                        )
-                        .bind(ap)
-                        .bind(actual_pct)
-                        .bind(hit)
-                        .bind(id)
-                        .execute(pool)
-                        .await;
-                    }
-                }
-            }
-        }
+        evaluate_due_ml_forecasts(Some(pool), &all_prices).await;
     }
 
     // Yeni ELİT fırsat bildirimi
@@ -562,6 +553,49 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
 
     *rt.latest.write().await = snap;
     Ok(())
+}
+
+pub async fn evaluate_due_ml_forecasts(
+    pool: Option<&PgPool>,
+    prices: &HashMap<String, f64>,
+) -> usize {
+    let Some(pool) = pool else { return 0 };
+    if prices.is_empty() {
+        return 0;
+    }
+    let Ok(pending) = sqlx::query_as::<_, (i64, String, f64, f64)>(
+        "SELECT id, symbol, entry_price, pred_15m_pct FROM ml_forecasts_15m WHERE actual_price IS NULL AND target_at <= NOW() ORDER BY target_at ASC LIMIT 200",
+    )
+    .fetch_all(pool)
+    .await
+    else {
+        return 0;
+    };
+
+    let mut updated = 0usize;
+    for (id, sym, ep, pred_pct) in pending {
+        let Some(&ap) = prices.get(&sym) else { continue };
+        if ep <= 0.0 || !ap.is_finite() {
+            continue;
+        }
+        let actual_pct = (ap - ep) / ep * 100.0;
+        let hit = (pred_pct >= 0.0 && actual_pct >= 0.0)
+            || (pred_pct < 0.0 && actual_pct < 0.0);
+        if sqlx::query(
+            "UPDATE ml_forecasts_15m SET actual_price = $1, actual_pct = $2, hit = $3 WHERE id = $4",
+        )
+        .bind(ap)
+        .bind(actual_pct)
+        .bind(hit)
+        .bind(id)
+        .execute(pool)
+        .await
+        .is_ok()
+        {
+            updated += 1;
+        }
+    }
+    updated
 }
 
 fn compute_1m_5m(dq: &VecDeque<(i64, f64)>) -> (Option<f64>, Option<f64>) {

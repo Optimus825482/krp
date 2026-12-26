@@ -108,7 +108,11 @@ pub async fn load_cache_from_db(pool: Option<&PgPool>) -> Vec<MemoryItem> {
     rows.into_iter()
         .map(|r| MemoryItem {
             id: r.0,
-            created_at: r.1.format("%m-%d %H:%M").to_string(),
+            created_at: r
+                .1
+                .with_timezone(&chrono::FixedOffset::east_opt(3 * 3600).unwrap())
+                .format("%m-%d %H:%M")
+                .to_string(),
             layer: r.2,
             kind: r.3,
             symbol: r.4,
@@ -337,7 +341,11 @@ pub async fn list_predictions(pool: Option<&PgPool>) -> Vec<PredictionItem> {
     rows.into_iter()
         .map(|r| PredictionItem {
             id: r.0,
-            created_at: r.1.format("%m-%d %H:%M").to_string(),
+            created_at: r
+                .1
+                .with_timezone(&chrono::FixedOffset::east_opt(3 * 3600).unwrap())
+                .format("%m-%d %H:%M")
+                .to_string(),
             symbol: r.2,
             horizon_min: r.3,
             entry_price: r.4,

@@ -71,6 +71,7 @@ export function BinanceTrView() {
   const [trades, setTrades] = useState<TrTradeRecord[]>([]);
   const [stops, setStops] = useState<SmartStopDto[]>([]);
   const [stopLogs, setStopLogs] = useState<SmartStopLogDto[]>([]);
+  const [allSymbols, setAllSymbols] = useState<string[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -123,6 +124,12 @@ export function BinanceTrView() {
 
   useEffect(() => {
     refreshAccount();
+    fetch('/api/symbols')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && Array.isArray(d.symbols)) setAllSymbols(d.symbols);
+      })
+      .catch(() => {});
     const t = window.setInterval(refreshAccount, 15000);
     return () => window.clearInterval(t);
   }, []);
@@ -358,9 +365,12 @@ export function BinanceTrView() {
                 onChange={(e) => fillFromLive(e.target.value)}
                 className="rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm font-semibold text-[var(--text)]"
               >
-                {(snapshot?.rows ?? [{ symbol: 'BTCTRY' }]).slice(0, 120).map((r) => (
-                  <option key={r.symbol} value={r.symbol}>
-                    {r.symbol}
+                {(allSymbols.length > 0
+                  ? allSymbols
+                  : (snapshot?.rows ?? [{ symbol: 'BTCTRY' }]).map((r) => r.symbol)
+                ).map((sym) => (
+                  <option key={sym} value={sym}>
+                    {sym}
                   </option>
                 ))}
               </select>
