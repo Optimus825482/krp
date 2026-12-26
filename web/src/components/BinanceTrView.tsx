@@ -1,13 +1,36 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { RefreshCw, ShieldAlert, Wallet, Zap } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Plus, RefreshCw, Search, ShieldAlert, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
+
+interface TrAssetBalanceDto {
+  asset: string;
+  free: number;
+  locked: number;
+  try_value: number;
+  live_price: number;
+  avg_cost?: number | null;
+  pnl_try?: number | null;
+  pnl_pct?: number | null;
+}
+
+interface TrOpenOrderDto {
+  order_id: string;
+  symbol: string;
+  side: string;
+  price: number;
+  orig_qty: number;
+  executed_qty: number;
+}
 
 interface TrAccountDto {
   configured: boolean;
   free_try: number;
   total_try_estimate: number;
-  balances: Array<{ asset: string; free: number; locked: number; try_value: number }>;
-  open_orders: Array<{ order_id: string; symbol: string; side: string; price: number; orig_qty: number }>;
+  total_pnl_try: number;
+  total_pnl_pct: number | null;
+  updated_at_wall: string;
+  balances: TrAssetBalanceDto[];
+  open_orders: TrOpenOrderDto[];
   error: string | null;
 }
 
@@ -42,22 +65,43 @@ interface SmartStopLogDto {
   created_at: string;
   symbol: string;
   event: string;
-  detail: String;
+  detail: string;
 }
 
 type OrderMode = 'market_buy' | 'limit_buy' | 'limit_sell' | 'stop_limit' | 'oco';
+
+function fmtPx(px: number): string {
+  if (!(px > 0)) return '—';
+  if (px < 0.1) return px.toFixed(6);
+  if (px < 1) return px.toFixed(5);
+  if (px < 100) return px.toFixed(4);
+  return px.toFixed(2);
+}
+
+function fmtQty(q: number): string {
+  if (q === 0) return '0';
+  if (q >= 100) return q.toFixed(2);
+  if (q >= 1) return q.toFixed(4);
+  return q.toFixed(6);
+}
 
 export function BinanceTrView() {
   const snapshot = useAppStore((s) => s.snapshot);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const openChart = useAppStore((s) => s.openChart);
+  const openAi = useAppStore((s) => s.openAi);
 
   const [tr, setTr] = useState<TrAccountDto | null>(null);
   const [subTab, setSubTab] = useState<'positions' | 'orders' | 'history' | 'smart_stop'>('positions');
   const [hideSmall, setHideSmall] = useState(true);
+  const [showOrderPanel, setShowOrderPanel] = useState(false);
 
   const [orderMode, setOrderMode] = useState<OrderMode>('market_buy');
   const [orderSymbol, setOrderSymbol] = useState(selectedSymbol || 'BTCTRY');
+  const [symQuery, setSymQuery] = useState(selectedSymbol || 'BTCTRY');
+  const [symFocused, setSymFocused] = useState(false);
+  const searchWrapRef = useRef<HTMLDivElement | null>(null);
+
   const [buyTry, setBuyTry] = useState('250');
   const [qtyInput, setQtyInput] = useState('');
   const [priceInput, setPriceInput] = useState('');
@@ -96,8 +140,30 @@ export function BinanceTrView() {
     return m;
   }, [stops]);
 
-  async function refreshAccount() {
-    setBusy(true);
+  const mergedSymbols = useMemo(() => {
+    const set = new Set<string>(allSymbols);
+    for (const r of snapshot?.rows ?? []) set.add(r.symbol);
+    for (const b of tr?.balances ?? []) {
+      if (b.asset !== 'TRY') set.add(`${b.asset}TRY`);
+    }
+    set.add(orderSymbol);
+    return Array.from(set).sort();
+  }, [allSymbols, snapshot, tr, orderSymbol]);
+
+  const suggestions = useMemo(() => {
+    const q = symQuery.trim().toUpperCase();
+    if (q.length < 2) return [];
+    const starts: string[] = [];
+    const contains: string[] = [];
+    for (const s of mergedSymbols) {
+      if (s.startsWith(q)) starts.push(s);
+      else if (s.includes(q)) contains.push(s);
+    }
+    return [...starts, ...contains].slice(0, 25);
+  }, [symQuery, mergedSymbols]);
+
+  async function refreshAccount(manual = false) {
+    if (manual) setBusy(true);
     try {
       const [accRes, ssRes] = await Promise.all([
         fetch('/api/tr/account'),
@@ -110,7 +176,7 @@ export function BinanceTrView() {
         setStopLogs(d.logs ?? []);
       }
     } finally {
-      setBusy(false);
+      if (manual) setBusy(false);
     }
   }
 
@@ -123,26 +189,39 @@ export function BinanceTrView() {
   }
 
   useEffect(() => {
-    refreshAccount();
+    refreshAccount(true);
     fetch('/api/symbols')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d && Array.isArray(d.symbols)) setAllSymbols(d.symbols);
       })
       .catch(() => {});
-    const t = window.setInterval(refreshAccount, 15000);
+    const t = window.setInterval(() => refreshAccount(false), 5000);
     return () => window.clearInterval(t);
+  }, []);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (searchWrapRef.current && !searchWrapRef.current.contains(e.target as Node)) {
+        setSymFocused(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
   useEffect(() => {
     if (subTab === 'history') refreshTrades(orderSymbol);
   }, [subTab, orderSymbol]);
 
-  function fillFromLive(sym: string) {
-    setOrderSymbol(sym);
-    const live = rowMap.get(sym.toUpperCase())?.price ?? 0;
-    const base = sym.replace(/TRY$/i, '');
-    const bal = tr?.balances.find((b) => b.asset.toUpperCase() === base.toUpperCase());
+  function fillFromLive(sym: string, modeOverride?: OrderMode) {
+    const up = sym.toUpperCase();
+    setOrderSymbol(up);
+    setSymQuery(up);
+    if (modeOverride) setOrderMode(modeOverride);
+    const base = up.replace(/TRY$/i, '');
+    const bal = tr?.balances.find((b) => b.asset.toUpperCase() === base);
+    const live = (bal?.live_price && bal.live_price > 0 ? bal.live_price : 0) || rowMap.get(up)?.price || 0;
     if (bal && bal.free > 0) setQtyInput(bal.free.toString());
     if (live > 0) {
       setPriceInput(live.toFixed(live >= 1 ? 4 : 6));
@@ -191,7 +270,7 @@ export function BinanceTrView() {
     });
     const d = await res.json();
     setMsg(d.ok ? `${orderSymbol} emri borsaya iletildi.` : d.error || 'Emir hatası');
-    refreshAccount();
+    refreshAccount(true);
   }
 
   async function rotateBuy() {
@@ -203,7 +282,7 @@ export function BinanceTrView() {
     });
     const d = await res.json();
     setMsg(d.ok ? d.message : d.error);
-    refreshAccount();
+    refreshAccount(true);
   }
 
   async function marketSell(asset: string, qty: number) {
@@ -215,7 +294,7 @@ export function BinanceTrView() {
     });
     const d = await res.json();
     setMsg(d.ok ? `${asset} piyasa satışı gönderildi.` : d.error);
-    refreshAccount();
+    refreshAccount(true);
   }
 
   async function toggleSmartStop(asset: string, qty: number, entryPrice: number, mode: 'be' | 'trail', isSet: boolean) {
@@ -242,7 +321,7 @@ export function BinanceTrView() {
       });
       setMsg(`${sym} 7/24 sunucu ${mode.toUpperCase()} silahlandırıldı.`);
     }
-    refreshAccount();
+    refreshAccount(true);
   }
 
   async function cancelOrder(symbol: string, order_id: string) {
@@ -251,56 +330,122 @@ export function BinanceTrView() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ symbol, order_id }),
     });
-    refreshAccount();
+    refreshAccount(true);
   }
 
-  const visibleBalances = useMemo(() => {
-    const list = tr?.balances ?? [];
+  const visiblePositions = useMemo(() => {
+    const list = (tr?.balances ?? []).filter((b) => b.asset !== 'TRY');
     if (!hideSmall) return list;
-    return list.filter((b) => b.asset === 'TRY' || b.try_value >= 50);
+    return list.filter((b) => b.try_value >= 50 || b.live_price === 0);
   }, [tr, hideSmall]);
+
+  const totalPnlTry = tr?.total_pnl_try ?? 0;
+  const totalPnlPct = tr?.total_pnl_pct ?? null;
 
   return (
     <div className="space-y-3">
-      {/* Üst Hesap Özeti */}
-      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-4">
-          <div className="flex items-center gap-2">
-            <Wallet className="w-5 h-5 text-[var(--gold)]" />
-            <div>
-              <div className="text-[10px] font-semibold text-[var(--muted)]">TAHMİNİ BAKİYE</div>
-              <div className="font-mono text-base font-bold text-[var(--text)]">
-                {(tr?.total_try_estimate ?? 0).toFixed(2)} TRY
-              </div>
-            </div>
-          </div>
-          <div>
-            <div className="text-[10px] font-semibold text-[var(--muted)]">SERBEST TRY</div>
-            <div className="font-mono text-base font-bold text-[var(--green)]">
-              {(tr?.free_try ?? 0).toFixed(2)} TRY
-            </div>
-          </div>
-          <div>
-            <div className="text-[10px] font-semibold text-[var(--muted)]">7/24 AKILLI STOP</div>
-            <div className="font-mono text-base font-bold text-[var(--gold)]">
-              {stops.length} sembol
-            </div>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <label className="flex items-center gap-1.5 text-xs text-[var(--muted)] cursor-pointer">
-            <input type="checkbox" checked={hideSmall} onChange={(e) => setHideSmall(e.target.checked)} />
-            50 TL altını gizle
-          </label>
+      {/* Masaüstü ile Birebir Üst Araç Çubuğu & Canlı Hesap Özeti */}
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
-            onClick={refreshAccount}
+            type="button"
+            onClick={() => setSubTab('positions')}
+            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+              subTab === 'positions'
+                ? 'bg-[#0ECB81]/20 border border-[#0ECB81] text-[var(--green)]'
+                : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)] hover:text-[var(--text)]'
+            }`}
+          >
+            Açık Pozisyonlar [{visiblePositions.length}]
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('orders')}
+            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+              subTab === 'orders'
+                ? 'bg-[#F0B90B]/20 border border-[#F0B90B] text-[var(--gold)]'
+                : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)] hover:text-[var(--text)]'
+            }`}
+          >
+            Açık Emirler [{tr?.open_orders.length ?? 0}]
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('history')}
+            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+              subTab === 'history'
+                ? 'bg-[#F0B90B]/20 border border-[#F0B90B] text-[var(--gold)]'
+                : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)] hover:text-[var(--text)]'
+            }`}
+          >
+            İşlem Geçmişi
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowOrderPanel((v) => !v)}
+            className="touch-target rounded-md bg-[#0ECB81] px-3 py-1.5 text-xs font-bold text-[#0B0E11] flex items-center gap-1 hover:opacity-90"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Alım Yap
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('smart_stop')}
+            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+              subTab === 'smart_stop'
+                ? 'bg-[#F0B90B]/20 border border-[#F0B90B] text-[var(--gold)]'
+                : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)] hover:text-[var(--text)]'
+            }`}
+          >
+            Akıllı Stop Günlüğü ({stops.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => refreshAccount(true)}
             disabled={busy}
-            className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)] flex items-center gap-1.5"
+            className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 text-xs font-medium text-[var(--text)] flex items-center gap-1"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
             Hesabı Yenile
           </button>
+          <label className="flex items-center gap-1.5 text-xs text-[var(--muted)] cursor-pointer pl-1">
+            <input type="checkbox" checked={hideSmall} onChange={(e) => setHideSmall(e.target.checked)} />
+            50 TL altını gizle
+          </label>
+        </div>
+
+        {/* Sağ Bakiye & Anlık Kâr/Zarar Özeti */}
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <div className="flex items-center gap-1">
+            <span className="text-[var(--muted)]">Serbest TRY:</span>
+            <span className="font-mono font-bold text-[var(--green)]">
+              {(tr?.free_try ?? 0).toFixed(2)} TRY
+            </span>
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[var(--muted)]">Bakiye:</span>
+            <span className="font-mono font-bold text-[var(--text)]">
+              {(tr?.total_try_estimate ?? 0).toFixed(2)} TRY
+            </span>
+          </div>
+          {totalPnlPct != null && (
+            <div
+              className={`rounded-md px-2.5 py-1 font-mono font-bold border ${
+                totalPnlTry >= 0
+                  ? 'border-[#0ECB81]/40 bg-[#0ECB81]/15 text-[var(--green)]'
+                  : 'border-[#F6465D]/40 bg-[#F6465D]/15 text-[var(--red)]'
+              }`}
+            >
+              {totalPnlTry >= 0 ? '+' : ''}
+              {totalPnlTry.toFixed(2)} TL ({totalPnlPct >= 0 ? '+' : ''}
+              {totalPnlPct.toFixed(2)}%)
+            </div>
+          )}
+          {tr?.updated_at_wall && (
+            <span className="font-mono text-[10px] text-[var(--muted)]">
+              Son: {tr.updated_at_wall}
+            </span>
+          )}
         </div>
       </div>
 
@@ -319,247 +464,314 @@ export function BinanceTrView() {
             </div>
           )}
 
-          {/* Gelişmiş Emir Gönderme Paneli (Piyasa / Limit / Stop-Limit / OCO / Rotasyon) */}
-          <form
-            onSubmit={submitOrder}
-            className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2.5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap gap-1">
-                {(
-                  [
-                    ['market_buy', 'Piyasa Al'],
-                    ['limit_buy', 'Limit Al'],
-                    ['limit_sell', 'Limit Sat'],
-                    ['stop_limit', 'Stop-Limit Sat'],
-                    ['oco', 'OCO (TP+SL)'],
-                  ] as Array<[OrderMode, string]>
-                ).map(([m, lbl]) => (
+          {msg && (
+            <div className="rounded-lg border border-[#F0B90B]/40 bg-[#F0B90B]/10 px-3 py-2 text-xs text-[var(--gold)] flex items-center justify-between">
+              <span>{msg}</span>
+              <button type="button" onClick={() => setMsg(null)} className="text-[var(--muted)] hover:text-[var(--text)]">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Açılır Emir Gönderme Paneli (+ Alım Yap) */}
+          {showOrderPanel && (
+            <form
+              onSubmit={submitOrder}
+              className="rounded-lg border border-[#F0B90B]/50 bg-[var(--surface)] p-3 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1">
+                  {(
+                    [
+                      ['market_buy', 'Piyasa Al'],
+                      ['limit_buy', 'Limit Al'],
+                      ['limit_sell', 'Limit Sat'],
+                      ['stop_limit', 'Stop-Limit Sat'],
+                      ['oco', 'OCO (TP+SL)'],
+                    ] as Array<[OrderMode, string]>
+                  ).map(([m, lbl]) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setOrderMode(m)}
+                      className={`rounded px-2.5 py-1 text-xs font-medium ${
+                        orderMode === m
+                          ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
+                          : 'bg-[var(--subbar)] text-[var(--muted)]'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2">
                   <button
-                    key={m}
                     type="button"
-                    onClick={() => setOrderMode(m)}
-                    className={`rounded px-2.5 py-1 text-xs font-medium ${
-                      orderMode === m
-                        ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
-                        : 'bg-[var(--subbar)] text-[var(--muted)]'
-                    }`}
+                    onClick={rotateBuy}
+                    className="touch-target rounded-md bg-[#F0B90B] px-3 py-1 text-xs font-semibold text-[#0B0E11] flex items-center gap-1"
                   >
-                    {lbl}
+                    <Zap className="w-3.5 h-3.5" />
+                    Tümüyle Rotasyon Al ({orderSymbol})
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    onClick={() => setShowOrderPanel(false)}
+                    className="text-[var(--muted)] hover:text-[var(--text)]"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={rotateBuy}
-                className="touch-target rounded-md bg-[#F0B90B] px-3 py-1 text-xs font-semibold text-[#0B0E11] flex items-center gap-1"
-              >
-                <Zap className="w-3.5 h-3.5" />
-                Tümüyle Rotasyon Al ({orderSymbol})
-              </button>
-            </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={orderSymbol}
-                onChange={(e) => fillFromLive(e.target.value)}
-                className="rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm font-semibold text-[var(--text)]"
-              >
-                {(allSymbols.length > 0
-                  ? allSymbols
-                  : (snapshot?.rows ?? [{ symbol: 'BTCTRY' }]).map((r) => r.symbol)
-                ).map((sym) => (
-                  <option key={sym} value={sym}>
-                    {sym}
-                  </option>
-                ))}
-              </select>
+              <div className="flex flex-wrap items-center gap-2">
+                {/* 2+ Harf Otomatik Tamamlama SearchBox */}
+                <div ref={searchWrapRef} className="relative w-44">
+                  <div className="flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 focus-within:border-[#F0B90B]">
+                    <Search className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+                    <input
+                      value={symQuery}
+                      onFocus={() => {
+                        setSymFocused(true);
+                        if (symQuery === orderSymbol) setSymQuery('');
+                      }}
+                      onChange={(e) => {
+                        setSymQuery(e.target.value.toUpperCase());
+                        setSymFocused(true);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && suggestions.length > 0) {
+                          e.preventDefault();
+                          fillFromLive(suggestions[0]);
+                          setSymFocused(false);
+                        } else if (e.key === 'Escape') {
+                          setSymQuery(orderSymbol);
+                          setSymFocused(false);
+                        }
+                      }}
+                      placeholder="Sembol ara..."
+                      className="w-full bg-transparent text-base sm:text-sm font-semibold text-[var(--text)] outline-none placeholder:text-[var(--muted)]"
+                    />
+                  </div>
+                  {symFocused && symQuery.trim().length >= 2 && (
+                    <div className="absolute left-0 right-0 top-full mt-1 z-40 max-h-60 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-xl">
+                      {suggestions.length === 0 ? (
+                        <div className="px-3 py-2 text-xs text-[var(--muted)]">Eşleşen sembol yok</div>
+                      ) : (
+                        suggestions.map((sym) => (
+                          <button
+                            key={sym}
+                            type="button"
+                            onClick={() => {
+                              fillFromLive(sym);
+                              setSymFocused(false);
+                            }}
+                            className="hover-row w-full px-3 py-2 text-left text-xs font-semibold text-[var(--text)] border-b border-[var(--border)]/50 last:border-0"
+                          >
+                            {sym}
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
 
-              {orderMode === 'market_buy' ? (
-                <input
-                  type="number"
-                  inputMode="decimal"
-                  value={buyTry}
-                  onChange={(e) => setBuyTry(e.target.value)}
-                  placeholder="Tutar (TRY)"
-                  className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm font-mono text-[var(--text)]"
-                />
-              ) : (
-                <>
+                {orderMode === 'market_buy' ? (
                   <input
                     type="number"
-                    step="any"
                     inputMode="decimal"
-                    value={qtyInput}
-                    onChange={(e) => setQtyInput(e.target.value)}
-                    placeholder="Miktar (Adet)"
-                    className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm font-mono text-[var(--text)]"
+                    value={buyTry}
+                    onChange={(e) => setBuyTry(e.target.value)}
+                    placeholder="Tutar (TRY)"
+                    className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
                   />
-                  {orderMode === 'oco' && (
+                ) : (
+                  <>
                     <input
                       type="number"
                       step="any"
                       inputMode="decimal"
-                      value={tpInput}
-                      onChange={(e) => setTpInput(e.target.value)}
-                      placeholder="TP Fiyatı"
-                      className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm font-mono text-[var(--text)]"
+                      value={qtyInput}
+                      onChange={(e) => setQtyInput(e.target.value)}
+                      placeholder="Miktar (Adet)"
+                      className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
                     />
-                  )}
-                  {(orderMode === 'stop_limit' || orderMode === 'oco') && (
+                    {orderMode === 'oco' && (
+                      <input
+                        type="number"
+                        step="any"
+                        inputMode="decimal"
+                        value={tpInput}
+                        onChange={(e) => setTpInput(e.target.value)}
+                        placeholder="TP Fiyatı"
+                        className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
+                      />
+                    )}
+                    {(orderMode === 'stop_limit' || orderMode === 'oco') && (
+                      <input
+                        type="number"
+                        step="any"
+                        inputMode="decimal"
+                        value={stopInput}
+                        onChange={(e) => setStopInput(e.target.value)}
+                        placeholder="Stop Tetik Fiyat"
+                        className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
+                      />
+                    )}
                     <input
                       type="number"
                       step="any"
                       inputMode="decimal"
-                      value={stopInput}
-                      onChange={(e) => setStopInput(e.target.value)}
-                      placeholder="Stop Tetik Fiyat"
-                      className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm font-mono text-[var(--text)]"
+                      value={priceInput}
+                      onChange={(e) => setPriceInput(e.target.value)}
+                      placeholder={orderMode === 'oco' ? 'SL Limit Fiyat' : 'Limit Fiyat'}
+                      className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-base sm:text-sm font-mono text-[var(--text)]"
                     />
-                  )}
-                  <input
-                    type="number"
-                    step="any"
-                    inputMode="decimal"
-                    value={priceInput}
-                    onChange={(e) => setPriceInput(e.target.value)}
-                    placeholder={orderMode === 'oco' ? 'SL Limit Fiyat' : 'Limit Fiyat'}
-                    className="w-28 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm font-mono text-[var(--text)]"
-                  />
-                </>
-              )}
+                  </>
+                )}
 
-              <button
-                type="submit"
-                className={`touch-target rounded-md px-3.5 py-1.5 text-xs font-semibold ${
-                  orderMode === 'market_buy' || orderMode === 'limit_buy'
-                    ? 'bg-[#0ECB81] text-[#0B0E11]'
-                    : 'bg-[#F6465D] text-white'
-                }`}
-              >
-                Emir Gönder
-              </button>
-              <button
-                type="button"
-                onClick={() => fillFromLive(orderSymbol)}
-                className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1.5 text-[11px] text-[var(--muted)]"
-              >
-                Anlıktan Doldur
-              </button>
-              {msg && <span className="text-xs text-[var(--gold)]">{msg}</span>}
-            </div>
-          </form>
+                <button
+                  type="submit"
+                  className={`touch-target rounded-md px-3.5 py-1.5 text-xs font-semibold ${
+                    orderMode === 'market_buy' || orderMode === 'limit_buy'
+                      ? 'bg-[#0ECB81] text-[#0B0E11]'
+                      : 'bg-[#F6465D] text-white'
+                  }`}
+                >
+                  Emir Gönder
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fillFromLive(orderSymbol)}
+                  className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 text-[11px] text-[var(--muted)]"
+                >
+                  Anlıktan Doldur
+                </button>
+              </div>
+            </form>
+          )}
 
-          {/* Alt Sekmeler */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                ['positions', `Açık Pozisyonlar (${visibleBalances.length})`],
-                ['orders', `Açık Emirler (${tr.open_orders.length})`],
-                ['history', 'İşlem Geçmişi'],
-                ['smart_stop', `Akıllı Stop Günlüğü (${stopLogs.length})`],
-              ] as const
-            ).map(([k, lbl]) => (
-              <button
-                key={k}
-                onClick={() => setSubTab(k)}
-                className={`touch-target rounded-md px-3 py-1.5 text-xs font-semibold ${
-                  subTab === k
-                    ? 'bg-[#F0B90B] text-[#0B0E11]'
-                    : 'border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)]'
-                }`}
-              >
-                {lbl}
-              </button>
-            ))}
-          </div>
-
-          {/* 1) Açık Pozisyonlar Tablosu */}
+          {/* 1) Açık Pozisyonlar Tablosu (Masaüstü ile Birebir 10 Sütun) */}
           {subTab === 'positions' && (
             <div className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]">
-                    <th className="py-2.5 px-3">VARLIK</th>
-                    <th className="py-2.5 px-2 text-right">MİKTAR</th>
-                    <th className="py-2.5 px-2 text-right">ANLIK</th>
-                    <th className="py-2.5 px-2 text-right">DEĞER (TRY)</th>
-                    <th className="py-2.5 px-2 text-right">5dk / ML15</th>
-                    <th className="py-2.5 px-2">ÇIKIŞ & STOP</th>
-                    <th className="py-2.5 px-3 text-right">AKSİYON</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {visibleBalances.map((b) => {
-                    const sym = `${b.asset}TRY`;
-                    const market = rowMap.get(sym);
-                    const livePx = market?.price ?? 0;
-                    const ss = stopMap.get(sym.toUpperCase());
-                    const beSet = Boolean(ss && (ss.be_armed || ss.be_active));
-                    const trlSet = Boolean(ss && (ss.trail_armed || ss.trail_active));
-                    const exitScore = market ? Math.round(market.rev * 100) : 0;
-                    const exitLabel =
-                      b.asset === 'TRY'
-                        ? 'NAKİT'
-                        : exitScore >= 64
+              {visiblePositions.length === 0 ? (
+                <div className="p-6 text-center text-xs text-[var(--muted)]">
+                  50 TL üzeri açık Binance TR pozisyonu bulunamadı.
+                </div>
+              ) : (
+                <table className="w-full text-left border-collapse text-xs whitespace-nowrap">
+                  <thead>
+                    <tr className="border-b border-[var(--border)] bg-[var(--subbar)] text-[10px] font-semibold text-[var(--muted)]">
+                      <th className="py-2.5 px-3">VARLIK</th>
+                      <th className="py-2.5 px-2 text-right">MİKTAR (SERBEST / KİL.)</th>
+                      <th className="py-2.5 px-2 text-right">ORT. MALİYET</th>
+                      <th className="py-2.5 px-2 text-right">ANLIK FİYAT</th>
+                      <th className="py-2.5 px-2 text-right">DEĞER (TRY)</th>
+                      <th className="py-2.5 px-2 text-right">KÂR / ZARAR</th>
+                      <th className="py-2.5 px-2">ÇIKIŞ SİNYALİ</th>
+                      <th className="py-2.5 px-2">AÇIK EMİR</th>
+                      <th className="py-2.5 px-2 text-right">AKSİYON</th>
+                      <th className="py-2.5 px-3 text-right">KAPAT</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visiblePositions.map((b) => {
+                      const sym = `${b.asset}TRY`;
+                      const market = rowMap.get(sym.toUpperCase());
+                      const livePx = b.live_price > 0 ? b.live_price : (market?.price ?? 0);
+                      const ss = stopMap.get(sym.toUpperCase());
+                      const beSet = Boolean(ss && (ss.be_armed || ss.be_active));
+                      const trlSet = Boolean(ss && (ss.trail_armed || ss.trail_active));
+                      const exitScore = market ? Math.round(market.rev * 100) : 0;
+                      const exitLabel =
+                        exitScore >= 64
                           ? `🔥 DÖNÜŞ ${exitScore}`
                           : exitScore >= 45
                             ? `⚠ SIKILAŞTIR ${exitScore}`
-                            : `● TUT ${exitScore}`;
-                    return (
-                      <tr key={b.asset} className="hover-row border-b border-[var(--border)]/60 last:border-0">
-                        <td className="py-2.5 px-3 font-bold text-[var(--text)]">{b.asset}</td>
-                        <td className="py-2.5 px-2 text-right font-mono text-[var(--muted)]">
-                          {b.free.toFixed(4)}
-                        </td>
-                        <td className="py-2.5 px-2 text-right font-mono text-[var(--text)]">
-                          {b.asset === 'TRY' ? '1.0000' : livePx > 0 ? livePx.toFixed(4) : '—'}
-                        </td>
-                        <td className="py-2.5 px-2 text-right font-mono font-semibold text-[var(--text)]">
-                          {b.try_value.toFixed(2)}
-                        </td>
-                        <td className="py-2.5 px-2 text-right font-mono">
-                          {market ? (
-                            <>
-                              <span className={market.chg5m >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'}>
-                                {market.chg5m >= 0 ? '+' : ''}
-                                {market.chg5m.toFixed(2)}%
+                            : '● TUT';
+                      const matchingOrders = tr.open_orders.filter(
+                        (o) => o.symbol.replace('_', '').toUpperCase() === sym.toUpperCase()
+                      );
+                      const pnlTry = b.pnl_try ?? null;
+                      const pnlPct = b.pnl_pct ?? null;
+                      return (
+                        <tr key={b.asset} className="hover-row border-b border-[var(--border)]/60 last:border-0">
+                          <td className="py-2.5 px-3 font-bold text-[var(--text)]">{b.asset}</td>
+                          <td className="py-2.5 px-2 text-right font-mono text-[var(--text)]">
+                            {fmtQty(b.free)}{' '}
+                            <span className="text-[var(--muted)]">/ {fmtQty(b.locked)}</span>
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono text-[var(--muted)]">
+                            {b.avg_cost && b.avg_cost > 0 ? fmtPx(b.avg_cost) : '—'}
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono font-semibold text-[var(--text)]">
+                            {fmtPx(livePx)}
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono font-semibold text-[var(--text)]">
+                            {b.try_value.toFixed(2)}
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono font-semibold">
+                            {pnlTry != null && pnlPct != null ? (
+                              <span className={pnlTry >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'}>
+                                {pnlTry >= 0 ? '+' : ''}
+                                {pnlTry.toFixed(2)} ({pnlPct >= 0 ? '+' : ''}
+                                {pnlPct.toFixed(2)}%)
                               </span>
-                              <span className="text-[var(--muted)]"> / </span>
-                              <span className={market.ml15 >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'}>
-                                {market.ml15 >= 0 ? '+' : ''}
-                                {market.ml15.toFixed(2)}%
-                              </span>
-                            </>
-                          ) : (
-                            '—'
-                          )}
-                        </td>
-                        <td className="py-2.5 px-2">
-                          <span
-                            className={`inline-block rounded px-2 py-0.5 text-[11px] font-medium ${
-                              b.asset === 'TRY'
-                                ? 'bg-[var(--subbar)] text-[var(--muted)]'
-                                : exitScore >= 64
+                            ) : (
+                              <span className="text-[var(--muted)]">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-2">
+                            <span
+                              className={`inline-block rounded px-2 py-0.5 text-[11px] font-medium ${
+                                exitScore >= 64
                                   ? 'bg-[#F6465D]/15 text-[var(--red)]'
                                   : exitScore >= 45
                                     ? 'bg-[#F0B90B]/15 text-[var(--gold)]'
                                     : 'bg-[#0ECB81]/15 text-[var(--green)]'
-                            }`}
-                          >
-                            {exitLabel}
-                          </span>
-                          {ss && ss.stop_price > 0 && (
-                            <span className="ml-1.5 font-mono text-[10px] text-[var(--gold)]">
-                              Stop {ss.stop_price.toFixed(4)}
+                              }`}
+                            >
+                              {exitLabel}
                             </span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-right">
-                          {b.asset !== 'TRY' && (
+                            {ss && ss.stop_price > 0 && (
+                              <span className="ml-1.5 font-mono text-[10px] text-[var(--gold)]">
+                                Stop {fmtPx(ss.stop_price)}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-2 font-mono text-[11px] text-[var(--muted)]">
+                            {matchingOrders.length === 0
+                              ? 'Yok'
+                              : matchingOrders
+                                  .map((o) => `${o.side} @ ${fmtPx(o.price)}`)
+                                  .join(', ')}
+                          </td>
+                          <td className="py-2.5 px-2 text-right">
                             <div className="inline-flex items-center gap-1">
                               <button
-                                onClick={() => toggleSmartStop(b.asset, b.free, livePx, 'be', beSet)}
+                                type="button"
+                                onClick={() => openAi(sym)}
+                                className="rounded border border-[#F0B90B]/40 bg-[#F0B90B]/15 px-2 py-1 text-[10px] font-semibold text-[var(--gold)]"
+                              >
+                                SC-AI
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openChart(sym)}
+                                className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[10px] font-semibold text-[var(--text)]"
+                              >
+                                GRAF
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  toggleSmartStop(
+                                    b.asset,
+                                    b.free,
+                                    b.avg_cost && b.avg_cost > 0 ? b.avg_cost : livePx,
+                                    'be',
+                                    beSet
+                                  )
+                                }
                                 title="Başabaş (BE) Akıllı Stop"
                                 className={`rounded px-2 py-1 text-[10px] font-semibold ${
                                   ss?.be_active
@@ -572,7 +784,16 @@ export function BinanceTrView() {
                                 BE
                               </button>
                               <button
-                                onClick={() => toggleSmartStop(b.asset, b.free, livePx, 'trail', trlSet)}
+                                type="button"
+                                onClick={() =>
+                                  toggleSmartStop(
+                                    b.asset,
+                                    b.free,
+                                    b.avg_cost && b.avg_cost > 0 ? b.avg_cost : livePx,
+                                    'trail',
+                                    trlSet
+                                  )
+                                }
                                 title="Trailing Akıllı Stop"
                                 className={`rounded px-2 py-1 text-[10px] font-semibold ${
                                   ss?.trail_active
@@ -585,27 +806,35 @@ export function BinanceTrView() {
                                 TRL
                               </button>
                               <button
-                                onClick={() => openChart(sym)}
+                                type="button"
+                                onClick={() => {
+                                  fillFromLive(sym, 'limit_sell');
+                                  setShowOrderPanel(true);
+                                }}
                                 className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[10px] text-[var(--text)]"
                               >
-                                GRAF
+                                EMİR
                               </button>
-                              {b.free > 0 && (
-                                <button
-                                  onClick={() => marketSell(b.asset, b.free)}
-                                  className="rounded bg-[#F6465D] px-2 py-1 text-[10px] font-semibold text-white"
-                                >
-                                  SAT
-                                </button>
-                              )}
                             </div>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            {b.free > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => marketSell(b.asset, b.free)}
+                                title="Tümünü Piyasa Sat"
+                                className="rounded bg-[#F6465D] px-2.5 py-1 text-[10px] font-bold text-white hover:opacity-90"
+                              >
+                                KAPAT
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
             </div>
           )}
 
@@ -621,9 +850,14 @@ export function BinanceTrView() {
                     className="flex items-center justify-between rounded border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs"
                   >
                     <span>
-                      <strong>{o.symbol}</strong> · {o.side} · Fiyat {o.price} · Miktar {o.orig_qty}
+                      <strong>{o.symbol}</strong> ·{' '}
+                      <span className={o.side === 'ALIŞ' ? 'text-[var(--green)]' : 'text-[var(--red)]'}>
+                        {o.side}
+                      </span>{' '}
+                      · Fiyat {fmtPx(o.price)} · Miktar {fmtQty(o.orig_qty)} (Gerç: {fmtQty(o.executed_qty)})
                     </span>
                     <button
+                      type="button"
                       onClick={() => cancelOrder(o.symbol, o.order_id)}
                       className="rounded bg-[#F6465D] px-2.5 py-1 text-[11px] font-semibold text-white"
                     >
@@ -640,7 +874,11 @@ export function BinanceTrView() {
             <div className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
               <div className="border-b border-[var(--border)] bg-[var(--subbar)] px-3 py-2 flex items-center justify-between text-xs">
                 <span className="font-semibold text-[var(--text)]">{orderSymbol} — Son Emir Geçmişi</span>
-                <button onClick={() => refreshTrades(orderSymbol)} className="text-[var(--gold)] font-medium">
+                <button
+                  type="button"
+                  onClick={() => refreshTrades(orderSymbol)}
+                  className="text-[var(--gold)] font-medium"
+                >
                   Yenile
                 </button>
               </div>
@@ -669,8 +907,8 @@ export function BinanceTrView() {
                         >
                           {t.side}
                         </td>
-                        <td className="py-2 px-2 text-right font-mono text-[var(--text)]">{t.price}</td>
-                        <td className="py-2 px-2 text-right font-mono text-[var(--muted)]">{t.executed_qty}</td>
+                        <td className="py-2 px-2 text-right font-mono text-[var(--text)]">{fmtPx(t.price)}</td>
+                        <td className="py-2 px-2 text-right font-mono text-[var(--muted)]">{fmtQty(t.executed_qty)}</td>
                         <td className="py-2 px-2 text-right font-mono text-[var(--text)]">
                           {t.quote_qty.toFixed(2)}
                         </td>

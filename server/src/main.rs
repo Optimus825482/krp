@@ -593,13 +593,39 @@ async fn api_settings_test_llm(
 }
 
 async fn live_price_map(rt: &AppRuntime) -> HashMap<String, f64> {
-    rt.latest
-        .read()
+    let cached = rt.last_all_prices.read().await.clone();
+    if !cached.is_empty() {
+        return cached;
+    }
+    #[derive(Deserialize)]
+    struct PriceTick {
+        symbol: String,
+        price: String,
+    }
+    let mut out = HashMap::new();
+    if let Ok(resp) = rt
+        .client
+        .get("https://api.binance.com/api/v3/ticker/price")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
         .await
-        .rows
-        .iter()
-        .map(|r| (r.symbol.clone(), r.last_price))
-        .collect()
+    {
+        if let Ok(items) = resp.json::<Vec<PriceTick>>().await {
+            for it in items {
+                if it.symbol.ends_with("TRY") || it.symbol.ends_with("USDT") {
+                    if let Ok(px) = it.price.parse::<f64>() {
+                        if px > 0.0 && px.is_finite() {
+                            out.insert(it.symbol, px);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !out.is_empty() {
+        *rt.last_all_prices.write().await = out.clone();
+    }
+    out
 }
 
 async fn api_tr_account(State(st): State<ServerState>) -> Json<binance_tr::TrAccountSummary> {

@@ -172,6 +172,7 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
 
     // Tüm *TRY paritelerinin anlık fiyatları + masaüstü tarayıcı için WsTicker haritası (*TRY ve *USDT)
     let mut all_prices: HashMap<String, f64> = HashMap::new();
+    let mut all_prices_with_usdt: HashMap<String, f64> = HashMap::new();
     let mut ws_tickers: HashMap<String, WsTicker> = HashMap::with_capacity(tickers.len());
     for t in &tickers {
         let last_price: f64 = t.last_price.parse().unwrap_or(0.0);
@@ -182,6 +183,7 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
             all_prices.insert(t.symbol.clone(), last_price);
         }
         if t.symbol.ends_with("TRY") || t.symbol.ends_with("USDT") {
+            all_prices_with_usdt.insert(t.symbol.clone(), last_price);
             ws_tickers.insert(
                 t.symbol.clone(),
                 WsTicker {
@@ -195,7 +197,7 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
             );
         }
     }
-    *rt.last_all_prices.write().await = all_prices.clone();
+    *rt.last_all_prices.write().await = all_prices_with_usdt;
 
     {
         let mut mh = rt.mom_hist.write().await;

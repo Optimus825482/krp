@@ -139,7 +139,10 @@ pub struct TrAssetBalance {
     pub free: f64,
     pub locked: f64,
     pub try_value: f64,
+    pub live_price: f64,
     pub avg_cost: Option<f64>,
+    pub pnl_try: Option<f64>,
+    pub pnl_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,6 +172,9 @@ pub struct TrAccountSummary {
     pub configured: bool,
     pub free_try: f64,
     pub total_try_estimate: f64,
+    pub total_pnl_try: f64,
+    pub total_pnl_pct: Option<f64>,
+    pub updated_at_wall: String,
     pub balances: Vec<TrAssetBalance>,
     pub open_orders: Vec<TrOpenOrder>,
     pub error: Option<String>,
@@ -243,11 +249,18 @@ pub async fn fetch_account_summary(
     api_secret: &str,
     live_prices: &HashMap<String, f64>,
 ) -> TrAccountSummary {
+    let updated_at_wall = chrono::Utc::now()
+        .with_timezone(&chrono::FixedOffset::east_opt(3 * 3600).unwrap())
+        .format("%H:%M:%S")
+        .to_string();
     if api_key.trim().is_empty() || api_secret.trim().is_empty() {
         return TrAccountSummary {
             configured: false,
             free_try: 0.0,
             total_try_estimate: 0.0,
+            total_pnl_try: 0.0,
+            total_pnl_pct: None,
+            updated_at_wall,
             balances: Vec::new(),
             open_orders: Vec::new(),
             error: Some("Ayarlar sekmesinden Binance TR API Key / Secret ekleyin.".to_string()),
@@ -259,6 +272,7 @@ pub async fn fetch_account_summary(
             let mut free_try = 0.0;
             let mut total_try_estimate = 0.0;
             let mut balances = Vec::new();
+            let usdt_try = live_prices.get("USDTTRY").copied().unwrap_or(0.0);
             if let Some(arr) = v.pointer("/data/accountAssets").and_then(|x| x.as_array()) {
                 for item in arr {
                     let asset = item
@@ -280,37 +294,66 @@ pub async fn fetch_account_summary(
                     if tot <= 0.0 {
                         continue;
                     }
-                    let try_value = if asset == "TRY" {
+                    let live_price = if asset == "TRY" {
                         free_try = free;
-                        tot
-                    } else {
-                        let px = live_prices
-                            .get(&format!("{asset}TRY"))
+                        1.0
+                    } else if let Some(&px) = live_prices.get(&format!("{asset}TRY")) {
+                        px
+                    } else if asset == "USDT" && usdt_try > 0.0 {
+                        usdt_try
+                    } else if usdt_try > 0.0 {
+                        live_prices
+                            .get(&format!("{asset}USDT"))
                             .copied()
-                            .unwrap_or(0.0);
-                        tot * px
+                            .map(|u| u * usdt_try)
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
                     };
+                    let try_value = tot * live_price;
                     total_try_estimate += try_value;
-                    if asset != "TRY" && try_value >= 1.0 || asset == "TRY" {
+                    if (asset != "TRY" && (try_value >= 1.0 || (live_price == 0.0 && tot > 0.0)))
+                        || asset == "TRY"
+                    {
                         balances.push(TrAssetBalance {
                             asset,
                             free,
                             locked,
                             try_value,
+                            live_price,
                             avg_cost: None,
+                            pnl_try: None,
+                            pnl_pct: None,
                         });
                     }
                 }
             }
             balances.sort_by(|a, b| b.try_value.partial_cmp(&a.try_value).unwrap());
+            let mut total_pnl_try = 0.0;
+            let mut total_cost_try = 0.0;
             for b in &mut balances {
                 if b.asset != "TRY" && b.try_value >= 50.0 {
                     let held_qty = b.free + b.locked;
                     b.avg_cost =
                         compute_avg_entry_cost(client, api_key, api_secret, &b.asset, held_qty)
                             .await;
+                    if let Some(cost) = b.avg_cost {
+                        if cost > 0.0 && b.live_price > 0.0 {
+                            let pnl = (b.live_price - cost) * held_qty;
+                            let pct = (b.live_price - cost) / cost * 100.0;
+                            b.pnl_try = Some(pnl);
+                            b.pnl_pct = Some(pct);
+                            total_pnl_try += pnl;
+                            total_cost_try += cost * held_qty;
+                        }
+                    }
                 }
             }
+            let total_pnl_pct = if total_cost_try > 0.0 {
+                Some(total_pnl_try / total_cost_try * 100.0)
+            } else {
+                None
+            };
             let open_orders = list_open_orders(client, api_key, api_secret, None)
                 .await
                 .unwrap_or_default();
@@ -318,6 +361,9 @@ pub async fn fetch_account_summary(
                 configured: true,
                 free_try,
                 total_try_estimate,
+                total_pnl_try,
+                total_pnl_pct,
+                updated_at_wall,
                 balances,
                 open_orders,
                 error: None,
@@ -327,6 +373,9 @@ pub async fn fetch_account_summary(
             configured: true,
             free_try: 0.0,
             total_try_estimate: 0.0,
+            total_pnl_try: 0.0,
+            total_pnl_pct: None,
+            updated_at_wall,
             balances: Vec::new(),
             open_orders: Vec::new(),
             error: Some(e),
