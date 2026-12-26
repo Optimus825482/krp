@@ -398,8 +398,12 @@ function classifySection(line: string): {
   if (!m) {
     return { badgeCls: '', borderCls: '', body: stripped };
   }
-  const label = m[1].trim();
-  const rest = m[2].replace(/^\*\*/, '').trim();
+  const label = m[1].replace(/\*\*/g, '').trim();
+  let rest = m[2].replace(/^\*\*|\*\*$/g, '').trim();
+  const boldCount = (rest.match(/\*\*/g) ?? []).length;
+  if (boldCount % 2 === 1) {
+    rest = rest.replace(/\*\*/g, '').trim();
+  }
   const low = label.toLowerCase();
   if (low.includes('risk') || low.includes('çıkış') || low.includes('tehlike')) {
     return {
