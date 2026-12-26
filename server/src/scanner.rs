@@ -119,7 +119,7 @@ fn norm_symbol(s: &str) -> String {
         .to_ascii_uppercase()
 }
 
-fn is_hard_banned(sym: &str) -> bool {
+pub(crate) fn is_hard_banned(sym: &str) -> bool {
     let n = norm_symbol(sym);
     HARD_BANNED_BASES.iter().any(|b| {
         n.as_str() == *b

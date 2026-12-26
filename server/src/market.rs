@@ -96,7 +96,8 @@ pub struct AppRuntime {
     pub last_all_prices: RwLock<HashMap<String, f64>>,
     pub last_all_snapshots: RwLock<HashMap<String, TechSnapshot>>,
     pub last_all_snapshots_at: RwLock<HashMap<String, i64>>,
-    mom_hist: RwLock<HashMap<String, VecDeque<(i64, f64)>>>,
+    pub desk: crate::desktop::Desk,
+    pub(crate) mom_hist: RwLock<HashMap<String, VecDeque<(i64, f64)>>>,
     last_forecast_ts: RwLock<HashMap<String, i64>>,
     prev_elites: RwLock<HashSet<String>>,
 }
@@ -146,6 +147,7 @@ impl AppRuntime {
             stop_prices: RwLock::new(HashMap::new()),
             stop_exit_ready: Notify::new(),
             tx,
+            desk: crate::desktop::Desk::load(pool.as_ref()).await,
             pool,
             db_error,
             enc_key,
@@ -187,10 +189,27 @@ impl AppRuntime {
 pub fn spawn_scanner_loop(rt: Arc<AppRuntime>) {
     tokio::spawn(async move {
         loop {
-            if let Err(e) = scan_once(&rt).await {
+            let wait = {
+                let mut state = rt.desk.state.write().await;
+                if state.take_due() {
+                    None
+                } else {
+                    Some(state.delay())
+                }
+            };
+            if let Some(delay) = wait {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {},
+                    _ = rt.desk.wake.notified() => {},
+                }
+                continue;
+            }
+            let start = std::time::Instant::now();
+            let result = scan_once(&rt).await;
+            if let Err(e) = &result {
                 tracing::warn!("Piyasa tarama turu hatası: {e}");
             }
-            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            rt.desk.state.write().await.finish(start.elapsed(), result.is_ok());
         }
     });
 }
@@ -971,7 +990,7 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         for (sym, px) in &all_prices {
             let dq = mh.entry(sym.clone()).or_default();
             dq.push_back((now_sec, *px));
-            while matches!(dq.front(), Some((ts, _)) if now_sec - *ts > 960) {
+            while matches!(dq.front(), Some((ts, _)) if now_sec - *ts > 3660) {
                 dq.pop_front();
             }
         }
@@ -990,6 +1009,7 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
 
     match scanner::run_scan(&rt.client, &ws_tickers, &mom_map).await {
         Ok(out) => {
+            rt.desk.state.write().await.count(&out.ui_rows);
             let mut snaps_g = rt.last_all_snapshots.write().await;
             let mut ts_g = rt.last_all_snapshots_at.write().await;
             for s in out.all_snapshots {
@@ -998,7 +1018,7 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
             }
         }
         Err(e) => {
-            tracing::warn!("Tam masaüstü tarama turu hatası: {e}");
+            return Err(format!("Tam masaüstü tarama turu hatası: {e}"));
         }
     }
 
@@ -1009,7 +1029,7 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         snaps_g
             .iter()
             .filter(|(sym, _)| {
-                ts_g.get(*sym)
+                !scanner::is_banned_symbol(sym) && ts_g.get(*sym)
                     .map(|&ts| ts > 0 && now_sec.saturating_sub(ts) <= MAX_SNAPSHOT_AGE_SEC)
                     .unwrap_or(false)
             })
@@ -1184,7 +1204,7 @@ pub async fn evaluate_due_ml_forecasts(
     updated
 }
 
-fn window_change_pct(dq: &VecDeque<(i64, f64)>, now_sec: i64, lookback_sec: i64) -> Option<f64> {
+pub(crate) fn window_change_pct(dq: &VecDeque<(i64, f64)>, now_sec: i64, lookback_sec: i64) -> Option<f64> {
     let &(_, last_px) = dq.back()?;
     if last_px <= 0.0 || !last_px.is_finite() {
         return None;

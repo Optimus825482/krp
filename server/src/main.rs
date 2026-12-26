@@ -3,6 +3,7 @@ mod auth;
 mod binance_tr;
 mod config;
 mod db;
+mod desktop;
 mod liquidation;
 mod market;
 mod ml;
@@ -86,6 +87,8 @@ async fn main() {
         .merge(orders)
         .route("/api/opportunities", get(api_opportunities))
         .route("/api/symbols", get(api_symbols))
+        .route("/api/desk", get(desktop::status).post(desktop::control))
+        .route("/api/desk/symbols", get(desktop::symbols).put(desktop::update_symbol))
         .route("/api/klines", get(api_klines))
         .route("/api/ta", get(api_ta))
         .route("/api/paper", get(api_paper))
