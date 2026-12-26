@@ -1,0 +1,312 @@
+use crate::ml;
+use crate::paper::OpportunityRow;
+use crate::scanner::TechSnapshot;
+use crate::v6_gate::{self, LobRegime};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy)]
+pub struct OppWeights {
+    pub w_ignition: f64,
+    pub w_v6_opp: f64,
+    pub w_triple_b: f64,
+    pub w_velocity: f64,
+    pub elite_min_score: f64,
+    pub elite_max_stop_risk: f64,
+}
+
+impl Default for OppWeights {
+    fn default() -> Self {
+        Self {
+            w_ignition: 0.14,
+            w_v6_opp: 0.22,
+            w_triple_b: 0.40,
+            w_velocity: 0.24,
+            elite_min_score: 56.0,
+            elite_max_stop_risk: 0.26,
+        }
+    }
+}
+
+pub fn evaluate_batch(
+    snaps: &[TechSnapshot],
+    mom_map: &HashMap<String, Vec<(i64, f64)>>,
+    liq_map: &HashMap<String, (f64, usize)>,
+) -> Vec<OpportunityRow> {
+    let w = OppWeights::default();
+    let ml_bundle = ml::bundle();
+    let mut out = Vec::with_capacity(snaps.len());
+
+    for snap in snaps {
+        let base = base_from_symbol(&snap.symbol);
+        let pts = mom_map
+            .get(&snap.symbol)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let (chg_1m, chg_3m, chg_5m) = compute_window_speeds(pts);
+
+        // TechSnapshot içinde h60 alanları olmadığından momentum/ch24 tabanlı güvenli kestirim
+        let h60_up = chg_5m.unwrap_or(snap.ch24 * 0.25).clamp(-10.0, 15.0);
+        let h60_prob = (50.0 + (snap.score as f64 - 50.0) * 0.45).clamp(20.0, 85.0);
+        let v6 = v6_gate::compute_opportunity_score(snap, h60_up, h60_prob);
+
+        let (short_liq_usdt, short_liq_count) = liq_map.get(&base).copied().unwrap_or((0.0, 0));
+
+        // Mikroyapı & LOB rejimi proxy'si
+        let taker_ratio = (snap.taker_buy_pct_last / 100.0).clamp(0.0, 1.0);
+        let thin_ask = (0.55 * taker_ratio
+            + 0.45 * ((snap.cvd_20_pct + 10.0) / 20.0).clamp(0.0, 1.0))
+        .clamp(0.0, 1.0);
+        let micro_skew_bps =
+            ((snap.taker_buy_pct_last - 50.0) * 0.45) + (snap.cvd_20_pct * 0.8);
+
+        let spread = snap.spread_pct.unwrap_or(0.10);
+        let c1 = chg_1m.unwrap_or(0.0);
+        let c5 = chg_5m.unwrap_or(0.0);
+        let ignition_score = compute_ignition_score(snap);
+        let is_ignition = snap.score >= 65
+            && snap.vol_zscore_20 >= 2.0
+            && snap.adx14 >= 28.0
+            && snap.atr14_pct <= 1.25
+            && snap.dist_ema >= 0.3
+            && snap.dist_ema <= 7.5
+            && spread <= 0.55;
+        let effective_allow = v6.v6_allow || is_ignition;
+
+        let is_parabolic = !is_ignition
+            && (c5 >= 1.5 || (c1 >= 0.8 && snap.adx14 >= 25.0))
+            && (v6.stop_risk_prob > 0.25 || snap.atr14_pct >= 2.5 || snap.dist_ema > 8.5);
+        let is_toxic = !is_ignition
+            && !is_parabolic
+            && (spread > 0.55 || (v6.stop_risk_prob > 0.35 && c5 < 0.0));
+
+        let lob_regime = if is_ignition || is_parabolic || (c5 >= 0.35 && snap.adx14 >= 20.0) {
+            LobRegime::Trending
+        } else if is_toxic {
+            LobRegime::Toxic
+        } else {
+            LobRegime::Quiet
+        };
+
+        let _boosted_opp = v6_gate::boost_opp_with_micro_and_liq(
+            v6.opp_score_0_100,
+            thin_ask,
+            micro_skew_bps,
+            short_liq_usdt,
+            lob_regime,
+        );
+
+        let tb_norm = ((v6.triple_barrier_prob - 0.06) / 0.28).clamp(0.0, 1.0);
+        let bm_norm = ((v6.big_move_prob - 0.12) / 0.32).clamp(0.0, 1.0);
+        let fc15 = ml_bundle.predict_15m_from_snapshot(snap, h60_up, h60_prob);
+        let fr_norm = ((fc15.p_fast_riser - 0.08) / 0.30).clamp(0.0, 1.0);
+        let ml_power = (tb_norm * 0.42 + bm_norm * 0.28 + fr_norm * 0.30) * 100.0;
+
+        let c3 = chg_3m.unwrap_or(0.0);
+        let vel_score = (c1.max(0.0) * 35.0
+            + c3.max(0.0) * 28.0
+            + c5.max(0.0) * 22.0
+            + snap.vol_zscore_20.max(0.0) * 4.0)
+            .clamp(0.0, 100.0);
+
+        let vol_norm = ((snap.quote_vol_24h_try.max(1.0).log10() - 6.5) / 2.0).clamp(0.0, 1.0);
+        let ch24_norm = if snap.ch24 <= 35.0 {
+            ((snap.ch24 - 1.0) / 14.0).clamp(0.0, 1.0)
+        } else {
+            (1.0 - (snap.ch24 - 35.0) / 30.0).clamp(0.2, 1.0)
+        };
+        let energy_score = vol_norm * 55.0 + ch24_norm * 45.0;
+
+        let liq_score = if short_liq_usdt >= 250.0 {
+            ((1.0 + short_liq_usdt / 400.0).log10() * 65.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let catalyst_score = if short_liq_usdt >= 250.0 {
+            liq_score * 0.75 + ignition_score * 0.25
+        } else {
+            ignition_score * 0.20
+        };
+
+        let mut final_score = (w.w_triple_b * ml_power
+            + w.w_velocity * vel_score
+            + w.w_v6_opp * energy_score
+            + w.w_ignition * catalyst_score)
+            .clamp(0.0, 100.0);
+
+        let no_live_pulse = c3 <= 0.05 && c5 <= 0.10;
+        let ignition_breakout = is_ignition && snap.vol_zscore_20 >= 3.0 && snap.ch24 >= 5.0;
+        if no_live_pulse && short_liq_usdt < 500.0 && !ignition_breakout {
+            final_score *= 0.65;
+        }
+        let climax_liq = short_liq_usdt > 7_500.0 && c1 <= 0.0;
+        if climax_liq {
+            final_score *= 0.80;
+        }
+        if !effective_allow {
+            final_score = final_score.min(35.0);
+        } else if v6.stop_risk_prob > 0.18 && !is_ignition {
+            final_score *= (1.0 - (v6.stop_risk_prob - 0.18) * 2.5).clamp(0.45, 1.0);
+        }
+
+        let has_live_move = match (chg_1m, chg_5m) {
+            (Some(v1), Some(v5)) => v1 >= 0.15 || v5 >= 0.35,
+            (_, Some(v5)) => v5 >= 0.35,
+            (Some(v1), None) => v1 >= 0.15,
+            (None, None) => snap.ch24 >= 4.0,
+        };
+        let has_ml_upside = (v6.big_move_prob >= 0.25 && v6.triple_barrier_prob >= 0.15)
+            || v6.triple_barrier_prob >= 0.24;
+        let elite_by_score = final_score >= w.elite_min_score
+            && (has_live_move || short_liq_usdt >= 400.0)
+            && has_ml_upside;
+        let elite_by_liq = short_liq_usdt >= 2_500.0
+            && short_liq_usdt <= 7_500.0
+            && final_score >= 46.0
+            && v6.stop_risk_prob <= 0.18
+            && (v6.big_move_prob >= 0.22 || v6.triple_barrier_prob >= 0.14);
+
+        let max_elite_sr = w.elite_max_stop_risk.min(0.18);
+        let tier = if !effective_allow {
+            "VETO"
+        } else if v6.stop_risk_prob <= max_elite_sr
+            && !climax_liq
+            && fc15.pred_ret_pct >= 0.02
+            && fc15.p_up > fc15.p_dn
+            && (elite_by_score || elite_by_liq)
+        {
+            "ELİT"
+        } else if final_score >= 46.0
+            || (c5 >= 0.50 && v6.stop_risk_prob <= 0.22)
+            || (short_liq_usdt >= 1_500.0 && final_score >= 38.0)
+            || (ignition_breakout && final_score >= 40.0)
+        {
+            "HIZLI"
+        } else {
+            "İZLE"
+        }
+        .to_string();
+
+        let eta_label = if is_ignition {
+            "5-15 dk"
+        } else if is_parabolic && !effective_allow {
+            "GEÇ GİRİŞ"
+        } else if !effective_allow {
+            "RİSKLİ"
+        } else if c1 >= 0.35 || short_liq_usdt >= 2_500.0 {
+            "5-15 dk"
+        } else if c5 >= 0.45 || v6.triple_barrier_prob >= 0.28 {
+            "15-30 dk"
+        } else {
+            "30-60 dk"
+        }
+        .to_string();
+
+        out.push(OpportunityRow {
+            symbol: snap.symbol.clone(),
+            base,
+            last_price: snap.last_close,
+            chg_1m,
+            chg_5m,
+            ch24: snap.ch24,
+            final_score,
+            tier,
+            short_liq_usdt,
+            short_liq_count,
+            spread_pct: snap.spread_pct,
+            quote_vol_try: snap.quote_vol_24h_try,
+            atr14_pct: snap.atr14_pct,
+            stop_risk_prob: v6.stop_risk_prob,
+            v6_allow: effective_allow,
+            eta_label,
+            pred_15m_pct: fc15.pred_ret_pct,
+            pred_15m_price: fc15.target_price,
+            pred_15m_up: fc15.p_up,
+            pred_15m_dn: fc15.p_dn,
+            pred_15m_fast: fc15.p_fast_riser,
+            pred_15m_rev: fc15.p_exit_rev,
+            dna_hit1_rate: fc15.dna.hit1_rate,
+            dna_samples: fc15.dna.sample_count,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.v6_allow
+            .cmp(&a.v6_allow)
+            .then_with(|| cmp_desc(a.final_score, b.final_score))
+    });
+    out
+}
+
+fn compute_ignition_score(s: &TechSnapshot) -> f64 {
+    let p_sc = ((s.score as f64 - 45.0) / 45.0).clamp(0.0, 1.0) * 32.0;
+    let p_vz = (s.vol_zscore_20 / 3.5).clamp(0.0, 1.0) * 26.0;
+    let p_adx = ((s.adx14 - 18.0) / 25.0).clamp(0.0, 1.0) * 18.0;
+    let p_rsi = ((s.rsi14 - 55.0) / 35.0).clamp(0.0, 1.0) * 12.0;
+    let p_ema = if (0.5..=6.5).contains(&s.dist_ema) {
+        12.0
+    } else if s.dist_ema > 6.5 && s.dist_ema <= 10.0 {
+        6.0
+    } else if s.dist_ema > 10.0 {
+        -12.0
+    } else {
+        2.0
+    };
+    let mut raw = p_sc + p_vz + p_adx + p_rsi + p_ema;
+    if s.atr14_pct <= 1.2 {
+        raw *= 1.08;
+    } else if s.atr14_pct >= 2.5 {
+        raw *= 0.60;
+    }
+    if s.spread_pct.unwrap_or(0.15) > 0.55 {
+        raw *= 0.65;
+    }
+    if s.quote_vol_24h_try < 2_000_000.0 {
+        raw *= 0.75;
+    }
+    raw.clamp(0.0, 100.0)
+}
+
+fn compute_window_speeds(pts: &[(i64, f64)]) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let Some(&(last_ts, last_px)) = pts.last() else {
+        return (None, None, None);
+    };
+    if last_px <= 0.0 || !last_px.is_finite() {
+        return (None, None, None);
+    }
+    let chg_1m = pct_change_at(pts, last_ts - 60, last_px);
+    let chg_3m = pct_change_at(pts, last_ts - 180, last_px);
+    let chg_5m = pct_change_at(pts, last_ts - 300, last_px);
+    (chg_1m, chg_3m, chg_5m)
+}
+
+fn pct_change_at(pts: &[(i64, f64)], target_ts: i64, last_px: f64) -> Option<f64> {
+    let mut best: Option<(i64, f64)> = None;
+    for &(ts, px) in pts {
+        if px <= 0.0 || !px.is_finite() {
+            continue;
+        }
+        let diff = (ts - target_ts).abs();
+        if diff <= 35 {
+            match best {
+                Some((bdiff, _)) if diff >= bdiff => {}
+                _ => best = Some((diff, px)),
+            }
+        }
+    }
+    best.map(|(_, ref_px)| ((last_px - ref_px) / ref_px) * 100.0)
+}
+
+fn base_from_symbol(sym: &str) -> String {
+    let u = sym.to_uppercase();
+    if let Some(b) = u.strip_suffix("_TRY") {
+        b.to_string()
+    } else if let Some(b) = u.strip_suffix("TRY") {
+        b.to_string()
+    } else {
+        u
+    }
+}
+
+fn cmp_desc(a: f64, b: f64) -> std::cmp::Ordering {
+    b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal)
+}

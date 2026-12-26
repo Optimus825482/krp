@@ -6,10 +6,13 @@ mod db;
 mod liquidation;
 mod market;
 mod ml;
+mod opportunity;
 mod paper;
+mod scanner;
 mod settings;
 mod smart_stop;
 mod ta;
+mod v6_gate;
 mod vector_memory;
 
 use auth::{require_auth, AuthState, AuthStatusResp, LoginReq, SESSION_COOKIE_NAME};

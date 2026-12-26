@@ -28,6 +28,44 @@ fn filter_cache() -> &'static RwLock<HashMap<String, SymbolFilter>> {
     C.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+pub async fn get_tr_try_global_set(
+    client: &reqwest::Client,
+) -> Option<std::collections::HashSet<String>> {
+    static CACHE: OnceLock<RwLock<Option<(std::time::Instant, std::collections::HashSet<String>)>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(None));
+    {
+        let guard = cache.read().await;
+        if let Some((ts, ref set)) = *guard {
+            if ts.elapsed().as_secs() < 600 && !set.is_empty() {
+                return Some(set.clone());
+            }
+        }
+    }
+    let resp = client
+        .get("https://www.binance.tr/open/v1/common/symbols")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    let v: Value = resp.json().await.ok()?;
+    let arr = v.pointer("/data/list").and_then(|x| x.as_array())?;
+    let mut set = std::collections::HashSet::new();
+    for s in arr {
+        let sym = s.get("symbol").and_then(|x| x.as_str()).unwrap_or("");
+        let base = s.get("baseAsset").and_then(|x| x.as_str()).unwrap_or("");
+        let quote = s.get("quoteAsset").and_then(|x| x.as_str()).unwrap_or("");
+        if (quote.eq_ignore_ascii_case("TRY") || sym.ends_with("_TRY")) && !base.is_empty() {
+            set.insert(format!("{}USDT", base.to_ascii_uppercase()));
+        }
+    }
+    if set.is_empty() {
+        return None;
+    }
+    *cache.write().await = Some((std::time::Instant::now(), set.clone()));
+    Some(set)
+}
+
 pub fn format_step(val: f64, step: f64, floor_mode: bool) -> String {
     if step <= 0.0 || !step.is_finite() {
         return format!("{val:.6}")

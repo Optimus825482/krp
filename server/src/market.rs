@@ -1,7 +1,8 @@
 use crate::config::AppConfig;
 use crate::liquidation::{self, SharedLiqState, ShortLiqSummary};
-use crate::ml::{self, LiveFeatureInput};
+use crate::opportunity;
 use crate::paper::{OpportunityRow, PaperPortfolio, PaperSummaryDto};
+use crate::scanner::{self, TechSnapshot, WsTicker};
 use crate::settings::{self, RuntimeSettings};
 use crate::smart_stop::{self, SmartStop};
 use crate::vector_memory::{self, MemoryItem};
@@ -84,6 +85,8 @@ pub struct AppRuntime {
     pub client: reqwest::Client,
     pub liq_state: SharedLiqState,
     pub last_all_prices: RwLock<HashMap<String, f64>>,
+    pub last_all_snapshots: RwLock<HashMap<String, TechSnapshot>>,
+    pub last_all_snapshots_at: RwLock<HashMap<String, i64>>,
     mom_hist: RwLock<HashMap<String, VecDeque<(i64, f64)>>>,
     last_forecast_ts: RwLock<HashMap<String, i64>>,
     prev_elites: RwLock<HashSet<String>>,
@@ -130,6 +133,8 @@ impl AppRuntime {
             client,
             liq_state,
             last_all_prices: RwLock::new(HashMap::new()),
+            last_all_snapshots: RwLock::new(HashMap::new()),
+            last_all_snapshots_at: RwLock::new(HashMap::new()),
             mom_hist: RwLock::new(HashMap::new()),
             last_forecast_ts: RwLock::new(HashMap::new()),
             prev_elites: RwLock::new(HashSet::new()),
@@ -159,218 +164,105 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    let books: Vec<BookTicker> = rt
-        .client
-        .get("https://api.binance.com/api/v3/ticker/bookTicker")
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let book_map: HashMap<String, (f64, f64)> = books
-        .into_iter()
-        .filter(|b| b.symbol.ends_with("TRY"))
-        .filter_map(|b| {
-            let bid: f64 = b.bid_price.parse().ok()?;
-            let ask: f64 = b.ask_price.parse().ok()?;
-            Some((b.symbol, (bid, ask)))
-        })
-        .collect();
-
     let now_sec = chrono::Utc::now().timestamp();
     let wall = chrono::Utc::now()
         .with_timezone(&chrono::FixedOffset::east_opt(3 * 3600).unwrap())
         .format("%H:%M:%S")
         .to_string();
 
-    // Tüm *TRY paritelerinin anlık fiyatları (tahmin değerlendirme ve Akıllı Stop için hacim filtresiz)
+    // Tüm *TRY paritelerinin anlık fiyatları + masaüstü tarayıcı için WsTicker haritası (*TRY ve *USDT)
     let mut all_prices: HashMap<String, f64> = HashMap::new();
+    let mut ws_tickers: HashMap<String, WsTicker> = HashMap::with_capacity(tickers.len());
     for t in &tickers {
+        let last_price: f64 = t.last_price.parse().unwrap_or(0.0);
+        if !(last_price > 0.0 && last_price.is_finite()) {
+            continue;
+        }
         if t.symbol.ends_with("TRY") {
-            if let Ok(px) = t.last_price.parse::<f64>() {
-                if px > 0.0 && px.is_finite() {
-                    all_prices.insert(t.symbol.clone(), px);
-                }
-            }
+            all_prices.insert(t.symbol.clone(), last_price);
+        }
+        if t.symbol.ends_with("TRY") || t.symbol.ends_with("USDT") {
+            ws_tickers.insert(
+                t.symbol.clone(),
+                WsTicker {
+                    symbol: t.symbol.clone(),
+                    last_price,
+                    ch24: t.price_change_percent.parse().unwrap_or(0.0),
+                    high24: t.high_price.parse().unwrap_or(last_price),
+                    low24: t.low_price.parse().unwrap_or(last_price),
+                    quote_vol: t.quote_volume.parse().unwrap_or(0.0),
+                },
+            );
         }
     }
     *rt.last_all_prices.write().await = all_prices.clone();
 
-    let try_tickers: Vec<&Ticker24h> = tickers
-        .iter()
-        .filter(|t| t.symbol.ends_with("TRY"))
-        .filter(|t| t.quote_volume.parse::<f64>().unwrap_or(0.0) >= 1_000_000.0)
-        .collect();
-
-    let up_count = try_tickers
-        .iter()
-        .filter(|t| t.price_change_percent.parse::<f64>().unwrap_or(0.0) > 0.0)
-        .count();
-    let breadth = if !try_tickers.is_empty() {
-        up_count as f64 / try_tickers.len() as f64 * 100.0
-    } else {
-        50.0
-    };
-
     {
         let mut mh = rt.mom_hist.write().await;
-        for t in &try_tickers {
-            let px: f64 = t.last_price.parse().unwrap_or(0.0);
-            if px > 0.0 && px.is_finite() {
-                let dq = mh.entry(t.symbol.clone()).or_default();
-                dq.push_back((now_sec, px));
-                while matches!(dq.front(), Some((ts, _)) if now_sec - *ts > 420) {
-                    dq.pop_front();
-                }
+        for (sym, px) in &all_prices {
+            let dq = mh.entry(sym.clone()).or_default();
+            dq.push_back((now_sec, *px));
+            while matches!(dq.front(), Some((ts, _)) if now_sec - *ts > 960) {
+                dq.pop_front();
             }
         }
     }
+
+    let mom_map: HashMap<String, (f64, f64)> = {
+        let mh = rt.mom_hist.read().await;
+        mh.iter()
+            .filter_map(|(sym, dq)| {
+                let m5 = window_change_pct(dq, now_sec, 300)?;
+                let m15 = window_change_pct(dq, now_sec, 900)?;
+                Some((sym.clone(), (m5, m15)))
+            })
+            .collect()
+    };
+
+    match scanner::run_scan(&rt.client, &ws_tickers, &mom_map).await {
+        Ok(out) => {
+            let mut snaps_g = rt.last_all_snapshots.write().await;
+            let mut ts_g = rt.last_all_snapshots_at.write().await;
+            for s in out.all_snapshots {
+                ts_g.insert(s.symbol.clone(), now_sec);
+                snaps_g.insert(s.symbol.clone(), s);
+            }
+        }
+        Err(e) => {
+            tracing::warn!("Tam masaüstü tarama turu hatası: {e}");
+        }
+    }
+
+    const MAX_SNAPSHOT_AGE_SEC: i64 = 180;
+    let fresh_snaps: Vec<TechSnapshot> = {
+        let snaps_g = rt.last_all_snapshots.read().await;
+        let ts_g = rt.last_all_snapshots_at.read().await;
+        snaps_g
+            .iter()
+            .filter(|(sym, _)| {
+                ts_g.get(*sym)
+                    .map(|&ts| ts > 0 && now_sec.saturating_sub(ts) <= MAX_SNAPSHOT_AGE_SEC)
+                    .unwrap_or(false)
+            })
+            .map(|(_, s)| s.clone())
+            .collect()
+    };
 
     let liq_summary: ShortLiqSummary = liquidation::snapshot_5m(&rt.liq_state);
-    let mh_guard = rt.mom_hist.read().await;
-    let ml_bundle = ml::bundle();
-    let mut rows = Vec::with_capacity(try_tickers.len());
-
-    for t in try_tickers {
-        let last_price: f64 = t.last_price.parse().unwrap_or(0.0);
-        if last_price <= 0.0 {
-            continue;
-        }
-        let ch24: f64 = t.price_change_percent.parse().unwrap_or(0.0);
-        let high: f64 = t.high_price.parse().unwrap_or(last_price);
-        let low: f64 = t.low_price.parse().unwrap_or(last_price);
-        let qvol: f64 = t.quote_volume.parse().unwrap_or(0.0);
-
-        let (chg_1m, chg_5m) = mh_guard
-            .get(&t.symbol)
-            .map(|dq| compute_1m_5m(dq))
-            .unwrap_or((None, None));
-
-        let spread_pct = book_map.get(&t.symbol).and_then(|&(bid, ask)| {
-            if bid > 0.0 && ask > bid {
-                Some((ask - bid) / bid * 100.0)
-            } else {
-                None
-            }
-        });
-
-        let base = t.symbol.strip_suffix("TRY").unwrap_or(&t.symbol).to_string();
-        let (short_liq_usdt, short_liq_count) = liq_summary
-            .per_symbol_5m
-            .get(&base)
-            .copied()
-            .unwrap_or((0.0, 0));
-
-        let adr14_pct = if low > 0.0 {
-            ((high - low) / low * 100.0).clamp(0.5, 35.0)
-        } else {
-            3.0
-        };
-        let atr14_pct = (adr14_pct * 0.24).clamp(0.4, 4.0);
-        let vel_5m = chg_5m.unwrap_or(0.0);
-        let vel_1m = chg_1m.unwrap_or(0.0);
-        let rsi_est = (50.0 + vel_5m * 6.5 + ch24 * 0.4).clamp(20.0, 88.0);
-        let raw_score = (35.0
-            + vel_5m * 8.0
-            + vel_1m * 10.0
-            + (short_liq_usdt / 500.0).min(18.0)
-            + (qvol / 25_000_000.0).min(8.0))
-        .clamp(5.0, 95.0);
-
-        let fc = ml_bundle.predict_15m(
-            &t.symbol,
-            last_price,
-            &LiveFeatureInput {
-                score: raw_score,
-                ch24,
-                rsi14: rsi_est,
-                adx14: 26.0 + vel_5m.abs() * 3.0,
-                chop14: 48.0,
-                quote_vol_24h_try: qvol,
-                atr14_pct,
-                adr14_pct,
-                dist_ema: vel_5m * 0.65,
-                market_breadth_up_pct: breadth,
-                taker_buy_pct_last: (0.50 + vel_1m * 0.04).clamp(0.30, 0.78),
-                cvd_20_pct: (vel_5m * 4.0).clamp(-35.0, 35.0),
-                vol_zscore_20: (vel_5m.abs() * 0.8 + if short_liq_usdt > 0.0 { 1.0 } else { 0.0 })
-                    .clamp(-1.0, 4.5),
-            },
-        );
-
-        let stop_risk_prob = (fc.dna.stop15_rate * 0.55
-            + if spread_pct.unwrap_or(0.15) > 0.35 {
-                0.14
-            } else {
-                0.03
+    let mom_snapshot: HashMap<String, Vec<(i64, f64)>> = {
+        let mh_guard = rt.mom_hist.read().await;
+        fresh_snaps
+            .iter()
+            .filter_map(|s| {
+                mh_guard
+                    .get(&s.symbol)
+                    .or_else(|| mh_guard.get(&s.symbol.replace('_', "")))
+                    .map(|dq| (s.symbol.clone(), dq.iter().copied().collect()))
             })
-        .clamp(0.02, 0.45);
-        let v6_allow = stop_risk_prob <= 0.30 && spread_pct.unwrap_or(0.15) <= 0.45;
-        let climax_liq = short_liq_usdt > 7_500.0 && vel_1m <= 0.0;
-        let mut final_score = (raw_score * 0.55 + fc.p_fast_riser * 100.0 * 0.45).clamp(1.0, 99.0);
-        if climax_liq {
-            final_score *= 0.80;
-        }
-        if stop_risk_prob > 0.18 {
-            final_score *= (1.0 - (stop_risk_prob - 0.18) * 2.5).clamp(0.45, 1.0);
-        }
+            .collect()
+    };
 
-        let tier = if v6_allow
-            && stop_risk_prob <= 0.18
-            && !climax_liq
-            && fc.pred_ret_pct >= 0.02
-            && fc.p_up > fc.p_dn
-            && final_score >= 56.0
-            && fc.p_fast_riser >= 0.45
-        {
-            "ELİT".to_string()
-        } else if v6_allow && (final_score >= 42.0 || (short_liq_usdt >= 2_500.0 && short_liq_usdt <= 7_500.0)) {
-            "HIZLI".to_string()
-        } else {
-            "İZLE".to_string()
-        };
-
-        let eta_label = if vel_5m >= 0.8 || short_liq_usdt >= 2_500.0 {
-            "5-15 dk"
-        } else if final_score >= 45.0 {
-            "15-30 dk"
-        } else {
-            "30-60 dk"
-        }
-        .to_string();
-
-        rows.push(OpportunityRow {
-            symbol: t.symbol.clone(),
-            base,
-            last_price,
-            chg_1m,
-            chg_5m,
-            ch24,
-            final_score,
-            tier,
-            short_liq_usdt,
-            short_liq_count,
-            spread_pct,
-            quote_vol_try: qvol,
-            atr14_pct,
-            stop_risk_prob,
-            v6_allow,
-            eta_label,
-            pred_15m_pct: fc.pred_ret_pct,
-            pred_15m_price: fc.target_price,
-            pred_15m_up: fc.p_up,
-            pred_15m_dn: fc.p_dn,
-            pred_15m_fast: fc.p_fast_riser,
-            pred_15m_rev: fc.p_exit_rev,
-            dna_hit1_rate: fc.dna.hit1_rate,
-            dna_samples: fc.dna.sample_count,
-        });
-    }
-    drop(mh_guard);
-
-    rows.sort_by(|a, b| b.final_score.partial_cmp(&a.final_score).unwrap());
+    let rows = opportunity::evaluate_batch(&fresh_snaps, &mom_snapshot, &liq_summary.per_symbol_5m);
 
     let (paper_dto, closed_batch) = {
         let mut pf = rt.paper.write().await;
@@ -612,6 +504,29 @@ pub async fn evaluate_due_ml_forecasts(
     updated
 }
 
+fn window_change_pct(dq: &VecDeque<(i64, f64)>, now_sec: i64, lookback_sec: i64) -> Option<f64> {
+    let &(_, last_px) = dq.back()?;
+    if last_px <= 0.0 || !last_px.is_finite() {
+        return None;
+    }
+    let target = now_sec - lookback_sec;
+    let mut best: Option<(i64, f64)> = None;
+    for &(ts, px) in dq {
+        if px <= 0.0 || !px.is_finite() {
+            continue;
+        }
+        let diff = (ts - target).abs();
+        if diff <= 35 {
+            match best {
+                Some((bd, _)) if diff >= bd => {}
+                _ => best = Some((diff, px)),
+            }
+        }
+    }
+    best.map(|(_, ref_px)| ((last_px - ref_px) / ref_px) * 100.0)
+}
+
+#[allow(dead_code)]
 fn compute_1m_5m(dq: &VecDeque<(i64, f64)>) -> (Option<f64>, Option<f64>) {
     let Some(&(last_ts, last_px)) = dq.back() else {
         return (None, None);

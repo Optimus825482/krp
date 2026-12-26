@@ -282,6 +282,60 @@ impl MasterBundle {
             dna,
         }
     }
+
+    pub fn predict_15m_from_snapshot(
+        &self,
+        snap: &crate::scanner::TechSnapshot,
+        h60_up: f64,
+        h60_prob: f64,
+    ) -> Forecast15m {
+        let dna = self.dna_for(&snap.symbol);
+        let x24 = crate::v6_gate::extract_features_from_snapshot(snap, h60_up, h60_prob);
+        let mut x28 = [0.0_f64; 28];
+        x28[..24].copy_from_slice(&x24);
+        x28[24] = dna.hit1_rate;
+        x28[25] = dna.stop15_rate;
+        x28[26] = dna.med_mfe_15m;
+        x28[27] = dna.rev_rate;
+
+        let p_fast_riser = self.fast_riser.predict_proba(&x28).clamp(0.0, 1.0);
+        let p_exit_rev = self.exit_reversal.predict_proba(&x28).clamp(0.0, 1.0);
+        let raw_up = self.up_15m.predict_proba(&x28).clamp(0.01, 0.99);
+        let raw_dn = self.dn_15m.predict_proba(&x28).clamp(0.01, 0.99);
+        let pred_ret_pct = self.ret_15m.predict_raw(&x28).clamp(-6.0, 6.0);
+
+        let raw_flat = (1.0 - 0.55 * (raw_up + raw_dn)).clamp(0.10, 0.85);
+        let sum = raw_up + raw_dn + raw_flat;
+        let p_up = raw_up / sum;
+        let p_dn = raw_dn / sum;
+        let p_flat = raw_flat / sum;
+
+        let target_price = if snap.last_close > 0.0 {
+            snap.last_close * (1.0 + pred_ret_pct / 100.0)
+        } else {
+            0.0
+        };
+        let gate_label = if p_up >= 0.45 && p_fast_riser >= 0.48 && p_dn <= 0.30 {
+            "ALIM"
+        } else if p_dn >= 0.42 || p_exit_rev >= 0.55 {
+            "RİSK"
+        } else {
+            "NÖTR"
+        };
+
+        Forecast15m {
+            last_price: snap.last_close,
+            pred_ret_pct,
+            target_price,
+            p_up,
+            p_flat,
+            p_dn,
+            p_fast_riser,
+            p_exit_rev,
+            gate_label: gate_label.to_string(),
+            dna,
+        }
+    }
 }
 
 pub fn bundle() -> &'static MasterBundle {
