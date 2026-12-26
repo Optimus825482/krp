@@ -83,6 +83,51 @@ pub struct ClosedOppTrade {
     pub exit_score: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EntryGateConfig {
+    pub min_score: f64,
+    pub max_stop_risk: f64,
+    pub max_stop_risk_fast: f64,
+    pub max_climax_liq_usdt: f64,
+    pub min_ml15_pct: f64,
+    pub max_spread_pct: f64,
+    pub require_up_gt_dn: bool,
+}
+
+impl Default for EntryGateConfig {
+    fn default() -> Self {
+        Self {
+            min_score: 38.0,
+            max_stop_risk: 0.18,
+            max_stop_risk_fast: 0.16,
+            max_climax_liq_usdt: 7_500.0,
+            min_ml15_pct: 0.0,
+            max_spread_pct: 0.30,
+            require_up_gt_dn: true,
+        }
+    }
+}
+
+impl EntryGateConfig {
+    pub fn sanitized(&self) -> Self {
+        let mut s = self.clone();
+        if !s.min_score.is_finite() { s.min_score = 38.0; }
+        s.min_score = s.min_score.clamp(15.0, 85.0);
+        if !s.max_stop_risk.is_finite() { s.max_stop_risk = 0.18; }
+        s.max_stop_risk = s.max_stop_risk.clamp(0.05, 0.50);
+        if !s.max_stop_risk_fast.is_finite() { s.max_stop_risk_fast = 0.16; }
+        s.max_stop_risk_fast = s.max_stop_risk_fast.clamp(0.05, 0.45).min(s.max_stop_risk);
+        if !s.max_climax_liq_usdt.is_finite() { s.max_climax_liq_usdt = 7_500.0; }
+        s.max_climax_liq_usdt = s.max_climax_liq_usdt.clamp(1_000.0, 50_000.0);
+        if !s.min_ml15_pct.is_finite() { s.min_ml15_pct = 0.0; }
+        s.min_ml15_pct = s.min_ml15_pct.clamp(-0.50, 1.00);
+        if !s.max_spread_pct.is_finite() { s.max_spread_pct = 0.30; }
+        s.max_spread_pct = s.max_spread_pct.clamp(0.05, 1.50);
+        s
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaperSummaryDto {
     pub enabled: bool,
@@ -99,6 +144,7 @@ pub struct PaperSummaryDto {
     pub profit_factor: f64,
     pub open_positions: Vec<OpenOppPosition>,
     pub closed_trades: Vec<ClosedOppTrade>,
+    pub entry_cfg: EntryGateConfig,
 }
 
 #[derive(Clone)]
@@ -113,6 +159,7 @@ pub struct PaperPortfolio {
     pub open_positions: Vec<OpenOppPosition>,
     pub closed_trades: Vec<ClosedOppTrade>,
     pub cooldowns: HashMap<String, i64>,
+    pub entry_cfg: EntryGateConfig,
 }
 
 impl Default for PaperPortfolio {
@@ -128,6 +175,7 @@ impl Default for PaperPortfolio {
             open_positions: Vec::new(),
             closed_trades: Vec::new(),
             cooldowns: HashMap::new(),
+            entry_cfg: EntryGateConfig::default(),
         }
     }
 }
@@ -376,6 +424,7 @@ impl PaperPortfolio {
             profit_factor,
             open_positions: self.open_positions.clone(),
             closed_trades: self.closed_trades.clone(),
+            entry_cfg: self.entry_cfg.clone(),
         }
     }
 
@@ -513,7 +562,7 @@ impl PaperPortfolio {
     }
 
     pub fn try_open_from_row(&mut self, row: &OpportunityRow, now_sec: i64, wall: &str) -> bool {
-        if !qualifies_for_entry(row) {
+        if !qualifies_for_entry_with(row, &self.entry_cfg) {
             return false;
         }
         let norm = row.symbol.to_uppercase();
@@ -689,37 +738,43 @@ enum ExitDecision {
 }
 
 pub fn qualifies_for_entry(row: &OpportunityRow) -> bool {
+    qualifies_for_entry_with(row, &EntryGateConfig::default())
+}
+
+pub fn qualifies_for_entry_with(row: &OpportunityRow, raw_cfg: &EntryGateConfig) -> bool {
+    let cfg = raw_cfg.sanitized();
     if !row.v6_allow
-        || row.stop_risk_prob > 0.18
-        || row.spread_pct.unwrap_or(0.15) > 0.30
+        || row.stop_risk_prob > cfg.max_stop_risk
+        || row.spread_pct.unwrap_or(0.15) > cfg.max_spread_pct
         || row.last_price < 0.02
     {
         return false;
     }
-    if row.short_liq_usdt > 7_500.0 {
+    if row.short_liq_usdt > cfg.max_climax_liq_usdt {
         return false;
     }
+    let dir_ok = !cfg.require_up_gt_dn || row.pred_15m_up > row.pred_15m_dn;
     let c1 = row.chg_1m.unwrap_or(0.0);
     let c5 = row.chg_5m.unwrap_or(0.0);
     let is_elite = row.tier == "ELİT"
-        && row.final_score >= 38.0
-        && row.pred_15m_pct >= 0.0
-        && row.pred_15m_up > row.pred_15m_dn
+        && row.final_score >= cfg.min_score
+        && row.pred_15m_pct >= cfg.min_ml15_pct
+        && dir_ok
         && (row.short_liq_usdt >= 250.0
             || (c5 >= 0.50 && c1 > 0.0 && row.pred_15m_fast >= 0.10));
     let is_liq_catalyst = row.short_liq_usdt >= 2_500.0
-        && row.short_liq_usdt <= 7_500.0
-        && row.final_score >= 38.0
+        && row.short_liq_usdt <= cfg.max_climax_liq_usdt
+        && row.final_score >= cfg.min_score
         && c5 >= 0.20
-        && row.pred_15m_pct >= -0.05
-        && (row.pred_15m_up + 0.04) >= row.pred_15m_dn;
+        && row.pred_15m_pct >= (cfg.min_ml15_pct - 0.05)
+        && (!cfg.require_up_gt_dn || (row.pred_15m_up + 0.04) >= row.pred_15m_dn);
     let is_fast_clean = row.tier == "HIZLI"
-        && row.final_score >= 38.0
-        && row.stop_risk_prob <= 0.16
+        && row.final_score >= cfg.min_score
+        && row.stop_risk_prob <= cfg.max_stop_risk_fast
         && c5 >= 0.60
         && c1 >= 0.20
-        && row.pred_15m_pct >= 0.0
-        && row.pred_15m_up > row.pred_15m_dn;
+        && row.pred_15m_pct >= cfg.min_ml15_pct
+        && dir_ok;
     is_elite || is_liq_catalyst || is_fast_clean
 }
 
@@ -859,6 +914,16 @@ mod tests {
         assert!(qualifies_for_entry(&score_38));
         let score_37 = sample_row("ELİT", 37.9, 1_500.0);
         assert!(!qualifies_for_entry(&score_37));
+
+        let custom = EntryGateConfig {
+            min_score: 30.0,
+            max_stop_risk: 0.25,
+            ..EntryGateConfig::default()
+        };
+        let mut relaxed = sample_row("ELİT", 32.0, 1_500.0);
+        relaxed.stop_risk_prob = 0.22;
+        assert!(!qualifies_for_entry(&relaxed));
+        assert!(qualifies_for_entry_with(&relaxed, &custom));
 
         let ok = sample_row("ELİT", 64.0, 1500.0);
         assert!(pf.try_open_from_row(&ok, 10_000, "10:00:00"));

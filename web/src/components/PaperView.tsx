@@ -1,6 +1,8 @@
 import { useState } from 'react';
-import { Power, RefreshCw, RotateCcw, X } from 'lucide-react';
+import { Power, RefreshCw, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 import { useAppStore } from '../store';
+import type { EntryGateConfig } from '../types';
+import { EntryGateSettings } from './EntryGateSettings';
 
 export function PaperView() {
   const snapshot = useAppStore((s) => s.snapshot);
@@ -8,6 +10,7 @@ export function PaperView() {
   const openChart = useAppStore((s) => s.openChart);
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [showCfg, setShowCfg] = useState(false);
   const [scanMsg, setScanMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [error, setError] = useState<string | null>(null);
@@ -159,9 +162,34 @@ export function PaperView() {
               <RotateCcw className="w-3.5 h-3.5" />
               10K Sıfırla
             </button>
+            <button
+              type="button"
+              onClick={() => setShowCfg((v) => !v)}
+              aria-expanded={showCfg}
+              className={`touch-target rounded-md border px-2.5 py-1.5 text-xs flex items-center gap-1 ${
+                showCfg
+                  ? 'border-[#F0B90B] bg-[#F0B90B]/15 text-[var(--gold)]'
+                  : 'border-[var(--border)] bg-[var(--subbar)] text-[var(--text)]'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Eşikler
+            </button>
           </div>
         </div>
       </div>
+
+      {showCfg && (
+        <EntryGateSettings
+          title="OTONOM PAPER GİRİŞ EŞİKLERİ"
+          value={paper.entry_cfg}
+          saving={busy}
+          onSave={async (cfg: EntryGateConfig) => {
+            await postAction('/api/paper/config', cfg);
+            setScanMsg({ ok: true, text: 'Otonom paper giriş eşikleri güncellendi.' });
+          }}
+        />
+      )}
 
       {/* Açık Pozisyonlar (Binance TR Tablosu) */}
       <div className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">

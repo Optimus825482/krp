@@ -95,6 +95,7 @@ async fn main() {
         .route("/api/paper/toggle", post(api_paper_toggle))
         .route("/api/paper/reset", post(api_paper_reset))
         .route("/api/paper/close", post(api_paper_close))
+        .route("/api/paper/config", post(api_paper_config))
         .route("/api/paper/scan", post(api_paper_scan))
         .route("/api/tr/auto", get(api_tr_auto_status))
         .route("/api/tr/auto/toggle", post(api_tr_auto_toggle))
@@ -325,6 +326,15 @@ async fn api_paper_close(
     Ok(Json(pf.summary()))
 }
 
+async fn api_paper_config(
+    State(st): State<ServerState>,
+    Json(cfg): Json<paper::EntryGateConfig>,
+) -> PaperResponse {
+    let mut pf = st.rt.paper.write().await;
+    pf.entry_cfg = cfg.sanitized();
+    Ok(Json(pf.summary()))
+}
+
 async fn api_paper_scan(State(st): State<ServerState>) -> impl IntoResponse {
     if !st.rt.paper.read().await.enabled {
         return (
@@ -385,6 +395,7 @@ async fn build_tr_auto_dto(rt: &market::AppRuntime) -> serde_json::Value {
         "configured": configured,
         "last_scan_msg": auto.last_scan_msg,
         "last_opened": auto.last_opened,
+        "entry_cfg": auto.entry_cfg,
     })
 }
 
@@ -396,6 +407,7 @@ async fn api_tr_auto_status(State(st): State<ServerState>) -> Json<serde_json::V
 struct TrAutoToggleReq {
     enabled: Option<bool>,
     alloc_pct: Option<f64>,
+    entry_cfg: Option<paper::EntryGateConfig>,
 }
 
 async fn api_tr_auto_toggle(
@@ -422,6 +434,9 @@ async fn api_tr_auto_toggle(
         }
         if let Some(pct) = req.alloc_pct {
             auto.set_alloc_pct(pct);
+        }
+        if let Some(cfg) = req.entry_cfg {
+            auto.entry_cfg = cfg.sanitized();
         }
     }
     Json(build_tr_auto_dto(&st.rt).await).into_response()

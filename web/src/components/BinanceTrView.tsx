@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Bot, Plus, Power, RefreshCw, Search, ShieldAlert, X, Zap } from 'lucide-react';
+import { Bot, Plus, Power, RefreshCw, Search, ShieldAlert, SlidersHorizontal, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
 import { confirmRotation, postTrAction, sendRotation, sendTrade } from '../tradeRequests';
+import type { EntryGateConfig } from '../types';
 import { ChartView } from './ChartView';
+import { EntryGateSettings } from './EntryGateSettings';
 import { ScannerAiView } from './ScannerAiView';
 
 interface TrAssetBalanceDto {
@@ -31,6 +33,7 @@ interface TrAutoState {
   configured: boolean;
   last_scan_msg: string | null;
   last_opened: string[];
+  entry_cfg?: EntryGateConfig;
 }
 
 interface TrAccountDto {
@@ -126,6 +129,7 @@ export function BinanceTrView() {
   const [autoState, setAutoState] = useState<TrAutoState | null>(null);
   const [autoBusy, setAutoBusy] = useState(false);
   const [autoScanning, setAutoScanning] = useState(false);
+  const [showAutoCfg, setShowAutoCfg] = useState(false);
   const [allocInput, setAllocInput] = useState('25');
   const [subTab, setSubTab] = useState<'positions' | 'orders' | 'history' | 'smart_stop'>('positions');
   const [hideSmall, setHideSmall] = useState(true);
@@ -732,12 +736,53 @@ export function BinanceTrView() {
                   Tarama Yap
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={() => setShowAutoCfg((v) => !v)}
+                aria-expanded={showAutoCfg}
+                className={`touch-target rounded-md border px-2.5 py-1.5 font-medium flex items-center gap-1 ${
+                  showAutoCfg
+                    ? 'border-[#F0B90B] bg-[#F0B90B]/15 text-[var(--gold)]'
+                    : 'border-[var(--border)] bg-[var(--subbar)] text-[var(--text)]'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                Eşikler
+              </button>
             </div>
 
             {autoState?.last_scan_msg && (
               <span className="text-[11px] text-[var(--muted)]">{autoState.last_scan_msg}</span>
             )}
           </div>
+
+          {showAutoCfg && (
+            <EntryGateSettings
+              title="GERÇEK HESAP OTONOM GİRİŞ EŞİKLERİ"
+              value={autoState?.entry_cfg}
+              saving={autoBusy}
+              onSave={async (cfg: EntryGateConfig) => {
+                setAutoBusy(true);
+                try {
+                  const res = await fetch('/api/tr/auto/toggle', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ entry_cfg: cfg }),
+                  });
+                  const data = await res.json().catch(() => ({}));
+                  if (res.ok) {
+                    setAutoState(data);
+                    setMsg('Gerçek hesap otonom giriş eşikleri güncellendi.');
+                  } else {
+                    setMsg(data.error || 'Eşikler kaydedilemedi.');
+                  }
+                } finally {
+                  setAutoBusy(false);
+                }
+              }}
+            />
+          )}
           {tr.error && (
             <div className="rounded-lg border border-[#F6465D]/40 bg-[#F6465D]/10 px-3 py-2 text-xs text-[var(--red)]">
               {tr.error}

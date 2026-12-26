@@ -69,6 +69,16 @@ export interface ClosedOppTrade {
   exit_score: number;
 }
 
+export interface EntryGateConfig {
+  min_score: number;
+  max_stop_risk: number;
+  max_stop_risk_fast: number;
+  max_climax_liq_usdt: number;
+  min_ml15_pct: number;
+  max_spread_pct: number;
+  require_up_gt_dn: boolean;
+}
+
 export interface PaperSummaryDto {
   enabled: boolean;
   initial_capital_try: number;
@@ -84,6 +94,7 @@ export interface PaperSummaryDto {
   profit_factor: number;
   open_positions: OpenOppPosition[];
   closed_trades: ClosedOppTrade[];
+  entry_cfg?: EntryGateConfig;
 }
 
 export interface MarketSnapshotDto {

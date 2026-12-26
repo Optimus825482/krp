@@ -82,6 +82,7 @@ pub struct RealAutoState {
     pub alloc_pct: f64,
     pub last_scan_msg: Option<String>,
     pub last_opened: Vec<String>,
+    pub entry_cfg: crate::paper::EntryGateConfig,
 }
 
 impl Default for RealAutoState {
@@ -91,6 +92,7 @@ impl Default for RealAutoState {
             alloc_pct: 25.0,
             last_scan_msg: None,
             last_opened: Vec::new(),
+            entry_cfg: crate::paper::EntryGateConfig::default(),
         }
     }
 }
@@ -1217,9 +1219,9 @@ const REAL_AUTO_MAX_POS: usize = 3;
 pub async fn execute_real_auto_entries(
     rt: &Arc<AppRuntime>,
 ) -> Result<(Vec<String>, String), String> {
-    let (enabled, alloc_pct) = {
+    let (enabled, alloc_pct, entry_cfg) = {
         let st = rt.real_auto.read().await;
-        (st.enabled, st.alloc_pct)
+        (st.enabled, st.alloc_pct, st.entry_cfg.clone())
     };
     if !enabled {
         return Err("Gerçek hesap otonom sistemi kapalı.".to_string());
@@ -1271,7 +1273,9 @@ pub async fn execute_real_auto_entries(
         if held_symbols.len() >= REAL_AUTO_MAX_POS {
             break;
         }
-        if !crate::paper::qualifies_for_entry(row) || scanner::is_banned_symbol(&row.symbol) {
+        if !crate::paper::qualifies_for_entry_with(row, &entry_cfg)
+            || scanner::is_banned_symbol(&row.symbol)
+        {
             continue;
         }
         let norm = row.symbol.replace('_', "").to_uppercase();
