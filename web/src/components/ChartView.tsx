@@ -218,7 +218,7 @@ export function ChartView() {
             TR Hızlı Al
           </button>
           <button
-            onClick={() => setTab('tr_ai')}
+            onClick={() => setTab('ai')}
             className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs text-[var(--text)] flex items-center gap-1"
           >
             <Bot className="w-3.5 h-3.5 text-[var(--gold)]" />

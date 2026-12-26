@@ -3,8 +3,97 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::Sha256;
 use std::collections::HashMap;
+use std::sync::OnceLock;
+use tokio::sync::RwLock;
 
 type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SymbolFilter {
+    pub step_size: f64,
+    pub tick_size: f64,
+}
+
+impl Default for SymbolFilter {
+    fn default() -> Self {
+        Self {
+            step_size: 0.0001,
+            tick_size: 0.0001,
+        }
+    }
+}
+
+fn filter_cache() -> &'static RwLock<HashMap<String, SymbolFilter>> {
+    static C: OnceLock<RwLock<HashMap<String, SymbolFilter>>> = OnceLock::new();
+    C.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn format_step(val: f64, step: f64, floor_mode: bool) -> String {
+    if step <= 0.0 || !step.is_finite() {
+        return format!("{val:.6}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string();
+    }
+    let ratio = val / step;
+    let units = if floor_mode {
+        (ratio + 1e-9).floor()
+    } else {
+        ratio.round()
+    };
+    let adjusted = (units * step).max(0.0);
+    let decimals = (-step.log10()).ceil().clamp(0.0, 8.0) as usize;
+    format!("{adjusted:.decimals$}")
+}
+
+pub async fn get_symbol_filter(client: &reqwest::Client, tr_sym: &str) -> SymbolFilter {
+    if let Some(f) = filter_cache().read().await.get(tr_sym).copied() {
+        return f;
+    }
+    let mut loaded = HashMap::new();
+    if let Ok(resp) = client
+        .get("https://www.binance.tr/open/v1/common/symbols")
+        .send()
+        .await
+    {
+        if let Ok(v) = resp.json::<Value>().await {
+            if let Some(arr) = v.pointer("/data/list").and_then(|x| x.as_array()) {
+                for s in arr {
+                    let Some(sym) = s.get("symbol").and_then(|x| x.as_str()) else {
+                        continue;
+                    };
+                    let mut step_size = 0.0001;
+                    let mut tick_size = 0.0001;
+                    if let Some(flts) = s.get("filters").and_then(|x| x.as_array()) {
+                        for f in flts {
+                            let ft = f.get("filterType").and_then(|x| x.as_str()).unwrap_or("");
+                            if ft == "LOT_SIZE" {
+                                step_size = f
+                                    .get("stepSize")
+                                    .and_then(|x| x.as_str())
+                                    .and_then(|n| n.parse().ok())
+                                    .unwrap_or(step_size);
+                            } else if ft == "PRICE_FILTER" {
+                                tick_size = f
+                                    .get("tickSize")
+                                    .and_then(|x| x.as_str())
+                                    .and_then(|n| n.parse().ok())
+                                    .unwrap_or(tick_size);
+                            }
+                        }
+                    }
+                    loaded.insert(sym.to_string(), SymbolFilter { step_size, tick_size });
+                }
+            }
+        }
+    }
+    if !loaded.is_empty() {
+        let mut g = filter_cache().write().await;
+        *g = loaded;
+        return g.get(tr_sym).copied().unwrap_or_default();
+    }
+    SymbolFilter::default()
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TrAssetBalance {
@@ -22,6 +111,18 @@ pub struct TrOpenOrder {
     pub price: f64,
     pub orig_qty: f64,
     pub executed_qty: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrTradeRecord {
+    pub order_id: String,
+    pub symbol: String,
+    pub side: String,
+    pub price: f64,
+    pub executed_qty: f64,
+    pub quote_qty: f64,
+    pub status: String,
+    pub time_wall: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -225,6 +326,76 @@ pub async fn list_open_orders(
     Ok(out)
 }
 
+pub async fn list_recent_trades(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+) -> Result<Vec<TrTradeRecord>, String> {
+    if api_key.trim().is_empty() || api_secret.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let tr_sym = to_tr_symbol(symbol);
+    let v = signed_request(
+        client,
+        api_key,
+        api_secret,
+        false,
+        "/open/v1/orders",
+        &[("symbol", tr_sym), ("limit", "25".to_string())],
+    )
+    .await?;
+    let mut out = Vec::new();
+    if let Some(arr) = v.pointer("/data/list").and_then(|x| x.as_array()) {
+        for o in arr {
+            let order_id = o
+                .get("orderId")
+                .and_then(|x| x.as_str().map(|s| s.to_string()).or_else(|| x.as_i64().map(|n| n.to_string())))
+                .unwrap_or_default();
+            let sym = o.get("symbol").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let side = if o.get("side").and_then(|x| x.as_i64()).unwrap_or(0) == 0 {
+                "ALIŞ"
+            } else {
+                "SATIŞ"
+            }
+            .to_string();
+            let pf = |k: &str| -> f64 {
+                o.get(k)
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0)
+            };
+            let ts_ms = o.get("createTime").and_then(|x| x.as_i64()).unwrap_or(0);
+            let time_wall = chrono::DateTime::from_timestamp_millis(ts_ms)
+                .map(|dt| {
+                    dt.with_timezone(&chrono::FixedOffset::east_opt(3 * 3600).unwrap())
+                        .format("%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "--".to_string());
+            let status_code = o.get("status").and_then(|x| x.as_i64()).unwrap_or(0);
+            let status = match status_code {
+                2 => "DOLDU",
+                3 | 4 => "İPTAL",
+                1 => "KISMİ",
+                _ => "AÇIK",
+            }
+            .to_string();
+            out.push(TrTradeRecord {
+                order_id,
+                symbol: sym,
+                side,
+                price: pf("price"),
+                executed_qty: pf("executedQty"),
+                quote_qty: pf("executedQuoteQty"),
+                status,
+                time_wall,
+            });
+        }
+    }
+    Ok(out)
+}
+
 pub async fn market_buy(
     client: &reqwest::Client,
     api_key: &str,
@@ -264,10 +435,11 @@ pub async fn market_sell(
         return Err("Satılacak miktar sıfırdan büyük olmalı.".to_string());
     }
     let tr_sym = to_tr_symbol(symbol);
-    let q_str = format!("{:.6}", quantity)
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string();
+    let flt = get_symbol_filter(client, &tr_sym).await;
+    let q_str = format_step(quantity, flt.step_size, true);
+    if q_str.parse::<f64>().unwrap_or(0.0) <= 0.0 {
+        return Err("Satılabilir miktar minimum adımın altında.".to_string());
+    }
     signed_request(
         client,
         api_key,
@@ -279,6 +451,130 @@ pub async fn market_sell(
             ("side", "1".to_string()),
             ("type", "2".to_string()),
             ("quantity", q_str),
+        ],
+    )
+    .await
+}
+
+pub async fn limit_buy(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+    quantity: f64,
+    price: f64,
+) -> Result<Value, String> {
+    let tr_sym = to_tr_symbol(symbol);
+    let flt = get_symbol_filter(client, &tr_sym).await;
+    let q_str = format_step(quantity, flt.step_size, true);
+    let p_str = format_step(price, flt.tick_size, false);
+    signed_request(
+        client,
+        api_key,
+        api_secret,
+        true,
+        "/open/v1/orders",
+        &[
+            ("symbol", tr_sym),
+            ("side", "0".to_string()),
+            ("type", "1".to_string()),
+            ("quantity", q_str),
+            ("price", p_str),
+        ],
+    )
+    .await
+}
+
+pub async fn limit_sell(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+    quantity: f64,
+    price: f64,
+) -> Result<Value, String> {
+    let tr_sym = to_tr_symbol(symbol);
+    let flt = get_symbol_filter(client, &tr_sym).await;
+    let q_str = format_step(quantity, flt.step_size, true);
+    let p_str = format_step(price, flt.tick_size, false);
+    signed_request(
+        client,
+        api_key,
+        api_secret,
+        true,
+        "/open/v1/orders",
+        &[
+            ("symbol", tr_sym),
+            ("side", "1".to_string()),
+            ("type", "1".to_string()),
+            ("quantity", q_str),
+            ("price", p_str),
+        ],
+    )
+    .await
+}
+
+pub async fn stop_limit_sell(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+    quantity: f64,
+    stop_price: f64,
+    limit_price: f64,
+) -> Result<Value, String> {
+    let tr_sym = to_tr_symbol(symbol);
+    let flt = get_symbol_filter(client, &tr_sym).await;
+    let q_str = format_step(quantity, flt.step_size, true);
+    let sp_str = format_step(stop_price, flt.tick_size, false);
+    let lp_str = format_step(limit_price, flt.tick_size, false);
+    signed_request(
+        client,
+        api_key,
+        api_secret,
+        true,
+        "/open/v1/orders",
+        &[
+            ("symbol", tr_sym),
+            ("side", "1".to_string()),
+            ("type", "4".to_string()),
+            ("quantity", q_str),
+            ("stopPrice", sp_str),
+            ("price", lp_str),
+        ],
+    )
+    .await
+}
+
+pub async fn oco_sell(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+    quantity: f64,
+    tp_price: f64,
+    sl_stop_price: f64,
+    sl_limit_price: f64,
+) -> Result<Value, String> {
+    let tr_sym = to_tr_symbol(symbol);
+    let flt = get_symbol_filter(client, &tr_sym).await;
+    let q_str = format_step(quantity, flt.step_size, true);
+    let tp_str = format_step(tp_price, flt.tick_size, false);
+    let sp_str = format_step(sl_stop_price, flt.tick_size, false);
+    let slp_str = format_step(sl_limit_price, flt.tick_size, false);
+    signed_request(
+        client,
+        api_key,
+        api_secret,
+        true,
+        "/open/v1/orders/oco",
+        &[
+            ("symbol", tr_sym),
+            ("side", "1".to_string()),
+            ("quantity", q_str),
+            ("price", tp_str),
+            ("stopPrice", sp_str),
+            ("stopLimitPrice", slp_str),
         ],
     )
     .await

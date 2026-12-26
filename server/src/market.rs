@@ -3,6 +3,7 @@ use crate::liquidation::{self, SharedLiqState, ShortLiqSummary};
 use crate::ml::{self, LiveFeatureInput};
 use crate::paper::{OpportunityRow, PaperPortfolio, PaperSummaryDto};
 use crate::settings::RuntimeSettings;
+use crate::smart_stop::{self, SmartStop};
 use crate::vector_memory::{self, MemoryItem};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -75,6 +76,7 @@ pub struct AppRuntime {
     pub paper: RwLock<PaperPortfolio>,
     pub settings: RwLock<RuntimeSettings>,
     pub mem_cache: RwLock<Vec<MemoryItem>>,
+    pub smart_stops: RwLock<HashMap<String, SmartStop>>,
     pub tx: broadcast::Sender<String>,
     pub pool: Option<PgPool>,
     pub client: reqwest::Client,
@@ -94,6 +96,7 @@ impl AppRuntime {
         let paper_dto = paper.summary();
         let settings = RuntimeSettings::load_from_db(pool.as_ref(), cfg).await;
         let mem_cache = vector_memory::load_cache_from_db(pool.as_ref()).await;
+        let smart_stops = smart_stop::load_all(pool.as_ref()).await;
         let (tx, _) = broadcast::channel(64);
         let init_snap = MarketSnapshotDto {
             scanned_at_wall: "--:--:--".to_string(),
@@ -114,6 +117,7 @@ impl AppRuntime {
             paper: RwLock::new(paper),
             settings: RwLock::new(settings),
             mem_cache: RwLock::new(mem_cache),
+            smart_stops: RwLock::new(smart_stops),
             tx,
             pool,
             client,
@@ -349,6 +353,94 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
 
     let price_map: HashMap<String, f64> = rows.iter().map(|r| (r.symbol.clone(), r.last_price)).collect();
     vector_memory::evaluate_due_predictions(rt.pool.as_ref(), &price_map).await;
+
+    // 7/24 Akıllı Stop (BE + Trailing) canlı fiyat değerlendirmesi
+    {
+        let mut to_persist: Vec<SmartStop> = Vec::new();
+        let mut to_exit: Vec<(String, f64, f64, &'static str)> = Vec::new();
+        let mut events: Vec<(String, &'static str, String)> = Vec::new();
+        {
+            let mut sg = rt.smart_stops.write().await;
+            for (sym, st) in sg.iter_mut() {
+                let norm = if sym.ends_with("TRY") {
+                    sym.clone()
+                } else {
+                    format!("{sym}TRY")
+                };
+                if let Some(&px) = price_map.get(&norm) {
+                    let t = st.on_price(px);
+                    if t.activated_be {
+                        events.push((
+                            sym.clone(),
+                            "BE_AKTİF",
+                            format!("Fiyat {:.4} → Stop {:.4}", px, st.stop_price),
+                        ));
+                    }
+                    if t.activated_trail {
+                        events.push((
+                            sym.clone(),
+                            "TRL_AKTİF",
+                            format!("Fiyat {:.4} → Stop {:.4}", px, st.stop_price),
+                        ));
+                    }
+                    if let Some(ex) = t.exit {
+                        to_exit.push((sym.clone(), st.qty, px, ex.label()));
+                    } else if t.activated_be || t.activated_trail || t.peak_updated {
+                        to_persist.push(st.clone());
+                    }
+                }
+            }
+            for (sym, _, _, _) in &to_exit {
+                sg.remove(sym);
+            }
+        }
+        for s in to_persist {
+            smart_stop::upsert(rt.pool.as_ref(), &s).await;
+        }
+        for (sym, ev, det) in events {
+            smart_stop::log_event(rt.pool.as_ref(), &sym, &ev, &det).await;
+        }
+        if !to_exit.is_empty() {
+            let cfg_s = rt.settings.read().await.clone();
+            for (sym, qty, px, label) in to_exit {
+                smart_stop::delete_by_symbol(rt.pool.as_ref(), &sym).await;
+                if !cfg_s.binance_tr_api_key.trim().is_empty() {
+                    if let Ok(ords) = crate::binance_tr::list_open_orders(
+                        &rt.client,
+                        &cfg_s.binance_tr_api_key,
+                        &cfg_s.binance_tr_api_secret,
+                        Some(&sym),
+                    )
+                    .await
+                    {
+                        for o in ords {
+                            let _ = crate::binance_tr::cancel_order(
+                                &rt.client,
+                                &cfg_s.binance_tr_api_key,
+                                &cfg_s.binance_tr_api_secret,
+                                &o.symbol,
+                                &o.order_id,
+                            )
+                            .await;
+                        }
+                    }
+                    let res = crate::binance_tr::market_sell(
+                        &rt.client,
+                        &cfg_s.binance_tr_api_key,
+                        &cfg_s.binance_tr_api_secret,
+                        &sym,
+                        qty,
+                    )
+                    .await;
+                    let detail = match res {
+                        Ok(_) => format!("{label} @ {px:.4} → Piyasa satışı gönderildi (qty {qty:.4})"),
+                        Err(e) => format!("{label} @ {px:.4} satış hatası: {e}"),
+                    };
+                    smart_stop::log_event(rt.pool.as_ref(), &sym, "OTOMATİK_ÇIKIŞ", &detail).await;
+                }
+            }
+        }
+    }
 
     if let Some(pool) = &rt.pool {
         for r in rows.iter().take(25) {

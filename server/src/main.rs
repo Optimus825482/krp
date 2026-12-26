@@ -8,6 +8,7 @@ mod market;
 mod ml;
 mod paper;
 mod settings;
+mod smart_stop;
 mod ta;
 mod vector_memory;
 
@@ -80,10 +81,18 @@ async fn main() {
         .route("/api/settings", get(api_settings_get).put(api_settings_put))
         .route("/api/settings/test-llm", post(api_settings_test_llm))
         .route("/api/tr/account", get(api_tr_account))
+        .route("/api/tr/trades", get(api_tr_trades))
         .route("/api/tr/buy", post(api_tr_buy))
         .route("/api/tr/sell", post(api_tr_sell))
+        .route("/api/tr/limit-buy", post(api_tr_limit_buy))
+        .route("/api/tr/limit-sell", post(api_tr_limit_sell))
+        .route("/api/tr/stop-limit-sell", post(api_tr_stop_limit_sell))
+        .route("/api/tr/oco-sell", post(api_tr_oco_sell))
         .route("/api/tr/cancel", post(api_tr_cancel))
         .route("/api/tr/rotate", post(api_tr_rotate))
+        .route("/api/tr/smart-stops", get(api_tr_smart_stops))
+        .route("/api/tr/smart-stops/arm", post(api_tr_smart_stops_arm))
+        .route("/api/tr/smart-stops/cancel", post(api_tr_smart_stops_cancel))
         .route("/api/ai/messages", get(api_ai_messages))
         .route("/api/ai/ask", post(api_ai_ask))
         .route("/api/ai/reflect", post(api_ai_reflect))
@@ -490,6 +499,34 @@ async fn api_tr_account(State(st): State<ServerState>) -> Json<binance_tr::TrAcc
 }
 
 #[derive(Deserialize)]
+struct TrTradesQuery {
+    symbol: Option<String>,
+}
+
+async fn api_tr_trades(
+    State(st): State<ServerState>,
+    Query(q): Query<TrTradesQuery>,
+) -> impl IntoResponse {
+    let s = st.rt.settings.read().await.clone();
+    let sym = q.symbol.as_deref().unwrap_or("BTCTRY");
+    match binance_tr::list_recent_trades(
+        &st.rt.client,
+        &s.binance_tr_api_key,
+        &s.binance_tr_api_secret,
+        sym,
+    )
+    .await
+    {
+        Ok(list) => Json(serde_json::json!({ "ok": true, "trades": list })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
 struct TrBuyReq {
     symbol: String,
     try_amount: f64,
@@ -537,6 +574,215 @@ async fn api_tr_sell(
         Ok(v) => Json(serde_json::json!({ "ok": true, "data": v })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct TrLimitReq {
+    symbol: String,
+    quantity: f64,
+    price: f64,
+}
+
+async fn api_tr_limit_buy(
+    State(st): State<ServerState>,
+    Json(req): Json<TrLimitReq>,
+) -> impl IntoResponse {
+    let s = st.rt.settings.read().await.clone();
+    match binance_tr::limit_buy(
+        &st.rt.client,
+        &s.binance_tr_api_key,
+        &s.binance_tr_api_secret,
+        &req.symbol,
+        req.quantity,
+        req.price,
+    )
+    .await
+    {
+        Ok(v) => Json(serde_json::json!({ "ok": true, "data": v })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_tr_limit_sell(
+    State(st): State<ServerState>,
+    Json(req): Json<TrLimitReq>,
+) -> impl IntoResponse {
+    let s = st.rt.settings.read().await.clone();
+    match binance_tr::limit_sell(
+        &st.rt.client,
+        &s.binance_tr_api_key,
+        &s.binance_tr_api_secret,
+        &req.symbol,
+        req.quantity,
+        req.price,
+    )
+    .await
+    {
+        Ok(v) => Json(serde_json::json!({ "ok": true, "data": v })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TrStopLimitReq {
+    symbol: String,
+    quantity: f64,
+    stop_price: f64,
+    limit_price: f64,
+}
+
+async fn api_tr_stop_limit_sell(
+    State(st): State<ServerState>,
+    Json(req): Json<TrStopLimitReq>,
+) -> impl IntoResponse {
+    let s = st.rt.settings.read().await.clone();
+    match binance_tr::stop_limit_sell(
+        &st.rt.client,
+        &s.binance_tr_api_key,
+        &s.binance_tr_api_secret,
+        &req.symbol,
+        req.quantity,
+        req.stop_price,
+        req.limit_price,
+    )
+    .await
+    {
+        Ok(v) => Json(serde_json::json!({ "ok": true, "data": v })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TrOcoReq {
+    symbol: String,
+    quantity: f64,
+    tp_price: f64,
+    sl_stop_price: f64,
+    sl_limit_price: f64,
+}
+
+async fn api_tr_oco_sell(
+    State(st): State<ServerState>,
+    Json(req): Json<TrOcoReq>,
+) -> impl IntoResponse {
+    let s = st.rt.settings.read().await.clone();
+    match binance_tr::oco_sell(
+        &st.rt.client,
+        &s.binance_tr_api_key,
+        &s.binance_tr_api_secret,
+        &req.symbol,
+        req.quantity,
+        req.tp_price,
+        req.sl_stop_price,
+        req.sl_limit_price,
+    )
+    .await
+    {
+        Ok(v) => Json(serde_json::json!({ "ok": true, "data": v })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_tr_smart_stops(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    let stops: Vec<smart_stop::SmartStop> =
+        st.rt.smart_stops.read().await.values().cloned().collect();
+    let logs = smart_stop::list_logs(st.rt.pool.as_ref()).await;
+    Json(serde_json::json!({ "stops": stops, "logs": logs }))
+}
+
+#[derive(Deserialize)]
+struct ArmStopReq {
+    symbol: String,
+    entry_price: f64,
+    qty: f64,
+    mode: String,
+    trigger_pct: Option<f64>,
+    dist_pct: Option<f64>,
+}
+
+async fn api_tr_smart_stops_arm(
+    State(st): State<ServerState>,
+    Json(req): Json<ArmStopReq>,
+) -> Json<serde_json::Value> {
+    let sym = req.symbol.replace('_', "").to_uppercase();
+    let dist = req.dist_pct.unwrap_or(1.0);
+    let updated = {
+        let mut g = st.rt.smart_stops.write().await;
+        let entry = g
+            .entry(sym.clone())
+            .or_insert_with(|| smart_stop::SmartStop::new(&sym, req.entry_price, req.qty, dist));
+        if req.entry_price > 0.0 && entry.entry_price <= 0.0 {
+            entry.entry_price = req.entry_price;
+        }
+        if req.qty > 0.0 {
+            entry.qty = req.qty;
+        }
+        if req.mode == "be" {
+            entry.arm_breakeven(req.trigger_pct.unwrap_or(1.0));
+        } else {
+            entry.arm_trailing(req.trigger_pct.unwrap_or(2.5), dist);
+        }
+        entry.clone()
+    };
+    smart_stop::upsert(st.rt.pool.as_ref(), &updated).await;
+    smart_stop::log_event(
+        st.rt.pool.as_ref(),
+        &sym,
+        if req.mode == "be" { "BE_SİLAH" } else { "TRL_SİLAH" },
+        &format!(
+            "Giriş {:.4} · Tetik %{:.1} · Mesafe %{:.1}",
+            updated.entry_price,
+            if req.mode == "be" {
+                updated.be_trigger_pct
+            } else {
+                updated.trail_trigger_pct
+            },
+            updated.trail_dist_pct
+        ),
+    )
+    .await;
+    Json(serde_json::json!({ "ok": true, "stop": updated }))
+}
+
+#[derive(Deserialize)]
+struct CancelStopReq {
+    symbol: String,
+    mode: String,
+}
+
+async fn api_tr_smart_stops_cancel(
+    State(st): State<ServerState>,
+    Json(req): Json<CancelStopReq>,
+) -> Json<serde_json::Value> {
+    let sym = req.symbol.replace('_', "").to_uppercase();
+    let mut remove_db = false;
+    let mut updated_opt = None;
+    {
+        let mut g = st.rt.smart_stops.write().await;
+        if let Some(entry) = g.get_mut(&sym) {
+            if req.mode == "be" {
+                entry.cancel_breakeven();
+            } else if req.mode == "trail" {
+                entry.cancel_trailing();
+            } else {
+                entry.cancel_breakeven();
+                entry.cancel_trailing();
+            }
+            if !entry.is_any_armed_or_active() {
+                g.remove(&sym);
+                remove_db = true;
+            } else {
+                updated_opt = Some(entry.clone());
+            }
+        }
+    }
+    if remove_db {
+        smart_stop::delete_by_symbol(st.rt.pool.as_ref(), &sym).await;
+    } else if let Some(u) = updated_opt {
+        smart_stop::upsert(st.rt.pool.as_ref(), &u).await;
+    }
+    smart_stop::log_event(st.rt.pool.as_ref(), &sym, "İPTAL", &req.mode).await;
+    Json(serde_json::json!({ "ok": true }))
 }
 
 #[derive(Deserialize)]
