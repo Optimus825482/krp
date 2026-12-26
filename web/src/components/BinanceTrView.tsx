@@ -1040,68 +1040,6 @@ export function BinanceTrView() {
             </div>
           )}
 
-          {/* Masaüstü: 50/50 Yan Yana Canlı Grafik & Scanner AI */}
-          {subTab === 'positions' && splitSymbol && (
-            <div className="hidden md:grid md:grid-cols-2 gap-3 items-stretch">
-              <div className="min-w-0">
-                <ChartView embedded symbolOverride={splitSymbol} />
-              </div>
-              <div className="min-w-0">
-                <ScannerAiView
-                  embedded
-                  symbolOverride={splitSymbol}
-                  onClose={() => setSplitSymbol(null)}
-                />
-              </div>
-            </div>
-          )}
-
-          {/* Mobil / PWA: Seçili Grafik */}
-          {subTab === 'positions' && splitSymbol && (
-            <div className="md:hidden">
-              <ChartView embedded symbolOverride={splitSymbol} />
-            </div>
-          )}
-
-          {/* Mobil / PWA: Yüzen Sohbet Asistanı Butonu (FAB) */}
-          <button
-            type="button"
-            onClick={() => setAssistantOpen(true)}
-            className="md:hidden fixed bottom-20 right-4 z-40 rounded-full bg-[#F0B90B] text-[#0B0E11] px-4 py-2.5 shadow-xl font-bold text-xs flex items-center gap-1.5"
-          >
-            <Bot className="w-4 h-4" />
-            Scanner AI
-          </button>
-
-          {/* Mobil / PWA: Açılır Sohbet Asistanı Penceresi */}
-          {assistantOpen && (
-            <div className="md:hidden fixed inset-0 z-50 flex flex-col justify-end bg-black/50 backdrop-blur-[1px]">
-              <div className="h-[80dvh] rounded-t-2xl border-t border-[#F0B90B]/50 bg-[var(--surface)] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)]">
-                <div className="flex items-center justify-between px-4 py-2.5 border-b border-[var(--border)] bg-[var(--subbar)]">
-                  <div className="flex items-center gap-2 text-xs font-bold text-[var(--gold)]">
-                    <Bot className="w-4 h-4" />
-                    <span>{activeAiSymbol} · Scanner AI Asistan</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setAssistantOpen(false)}
-                    className="rounded border border-[var(--border)] bg-[var(--surface)] p-1 text-[var(--muted)]"
-                    aria-label="Kapat"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-                <div className="flex-1 min-h-0 p-2">
-                  <ScannerAiView
-                    embedded
-                    symbolOverride={activeAiSymbol}
-                    onClose={() => setAssistantOpen(false)}
-                  />
-                </div>
-              </div>
-            </div>
-          )}
-
           {/* 4) Akıllı Stop (BE + Trailing) Ayarları & Günlük */}
           {subTab === 'smart_stop' && (
             <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 space-y-3">

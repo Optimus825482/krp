@@ -145,7 +145,7 @@ export function ScannerAiView({
   return (
     <div
       className={`min-w-0 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-col ${
-        embedded ? 'h-full md:h-[520px]' : 'h-[calc(100dvh-160px)] min-h-[460px]'
+        embedded ? 'h-full min-h-[460px]' : 'h-[calc(100dvh-160px)] min-h-[460px]'
       }`}
     >
       {embedded && (

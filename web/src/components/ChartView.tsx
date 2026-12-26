@@ -675,7 +675,7 @@ export function ChartView({
             className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-xs font-semibold text-[var(--gold)] flex items-center gap-1"
           >
             <Plus className="w-3.5 h-3.5" />
-            {embedded ? 'Göst.' : 'İndikatör'}
+            {embedded ? `Göst. (${indicators.length})` : 'İndikatör'}
           </button>
           <button
             onClick={() => {
@@ -827,7 +827,7 @@ export function ChartView({
       )}
 
       {/* Aktif İndikatör Rozetleri */}
-      {indicators.length > 0 && (
+      {(!embedded || showPicker) && indicators.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
           {indicators.map((ind) => (
             <div
