@@ -101,6 +101,7 @@ pub struct TrAssetBalance {
     pub free: f64,
     pub locked: f64,
     pub try_value: f64,
+    pub avg_cost: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -258,11 +259,32 @@ pub async fn fetch_account_summary(
                             free,
                             locked,
                             try_value,
+                            avg_cost: None,
                         });
                     }
                 }
             }
             balances.sort_by(|a, b| b.try_value.partial_cmp(&a.try_value).unwrap());
+            for b in &mut balances {
+                if b.asset != "TRY" && b.try_value >= 50.0 {
+                    if let Ok(trades) = list_recent_trades(client, api_key, api_secret, &b.asset).await {
+                        let mut sum_qty = 0.0;
+                        let mut sum_quote = 0.0;
+                        for t in trades {
+                            if t.side == "ALIŞ" && t.executed_qty > 0.0 && t.quote_qty > 0.0 {
+                                sum_qty += t.executed_qty;
+                                sum_quote += t.quote_qty;
+                                if sum_qty >= (b.free + b.locked) * 0.98 {
+                                    break;
+                                }
+                            }
+                        }
+                        if sum_qty > 0.0 {
+                            b.avg_cost = Some(sum_quote / sum_qty);
+                        }
+                    }
+                }
+            }
             let open_orders = list_open_orders(client, api_key, api_secret, None)
                 .await
                 .unwrap_or_default();
