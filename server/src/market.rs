@@ -2,7 +2,7 @@ use crate::config::AppConfig;
 use crate::liquidation::{self, SharedLiqState, ShortLiqSummary};
 use crate::ml::{self, LiveFeatureInput};
 use crate::paper::{OpportunityRow, PaperPortfolio, PaperSummaryDto};
-use crate::settings::RuntimeSettings;
+use crate::settings::{self, RuntimeSettings};
 use crate::smart_stop::{self, SmartStop};
 use crate::vector_memory::{self, MemoryItem};
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,8 @@ pub struct AppRuntime {
     pub smart_stops: RwLock<HashMap<String, SmartStop>>,
     pub tx: broadcast::Sender<String>,
     pub pool: Option<PgPool>,
+    pub db_error: Option<String>,
+    pub enc_key: String,
     pub client: reqwest::Client,
     pub liq_state: SharedLiqState,
     mom_hist: RwLock<HashMap<String, VecDeque<(i64, f64)>>>,
@@ -89,12 +91,14 @@ pub struct AppRuntime {
 impl AppRuntime {
     pub async fn new(
         pool: Option<PgPool>,
+        db_error: Option<String>,
         liq_state: SharedLiqState,
         cfg: &AppConfig,
     ) -> Arc<Self> {
+        let enc_key = settings::resolve_master_key(pool.as_ref(), &cfg.session_secret).await;
         let paper = PaperPortfolio::load_from_db(pool.as_ref()).await;
         let paper_dto = paper.summary();
-        let settings = RuntimeSettings::load_from_db(pool.as_ref(), cfg).await;
+        let settings = RuntimeSettings::load_from_db(pool.as_ref(), cfg, &enc_key).await;
         let mem_cache = vector_memory::load_cache_from_db(pool.as_ref()).await;
         let smart_stops = smart_stop::load_all(pool.as_ref()).await;
         let (tx, _) = broadcast::channel(64);
@@ -120,6 +124,8 @@ impl AppRuntime {
             smart_stops: RwLock::new(smart_stops),
             tx,
             pool,
+            db_error,
+            enc_key,
             client,
             liq_state,
             mom_hist: RwLock::new(HashMap::new()),

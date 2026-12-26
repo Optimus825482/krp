@@ -18,6 +18,36 @@ pub struct RuntimeSettings {
     pub elite_alerts_enabled: bool,
 }
 
+pub async fn resolve_master_key(pool: Option<&PgPool>, fallback_secret: &str) -> String {
+    let Some(p) = pool else {
+        return fallback_secret.to_string();
+    };
+    if let Ok(Some(existing)) = sqlx::query_scalar::<_, String>(
+        "SELECT value FROM app_meta WHERE key = 'settings_enc_key'",
+    )
+    .fetch_optional(p)
+    .await
+    {
+        if existing.len() >= 16 {
+            return existing;
+        }
+    }
+    let _ = sqlx::query(
+        "INSERT INTO app_meta (key, value) VALUES ('settings_enc_key', $1) ON CONFLICT (key) DO NOTHING",
+    )
+    .bind(fallback_secret)
+    .execute(p)
+    .await;
+
+    sqlx::query_scalar::<_, String>("SELECT value FROM app_meta WHERE key = 'settings_enc_key'")
+        .fetch_optional(p)
+        .await
+        .ok()
+        .flatten()
+        .filter(|v| v.len() >= 16)
+        .unwrap_or_else(|| fallback_secret.to_string())
+}
+
 impl RuntimeSettings {
     pub fn from_config(cfg: &AppConfig) -> Self {
         Self {
@@ -35,7 +65,7 @@ impl RuntimeSettings {
         }
     }
 
-    pub async fn load_from_db(pool: Option<&PgPool>, cfg: &AppConfig) -> Self {
+    pub async fn load_from_db(pool: Option<&PgPool>, cfg: &AppConfig, enc_key: &str) -> Self {
         let mut s = Self::from_config(cfg);
         let Some(p) = pool else { return s };
         let Ok(rows) = sqlx::query_as::<_, (String, String)>(
@@ -48,7 +78,10 @@ impl RuntimeSettings {
         };
 
         for (k, enc) in rows {
-            let Ok(val) = decrypt_value(&cfg.session_secret, &enc) else {
+            let val = decrypt_value(enc_key, &enc)
+                .or_else(|_| decrypt_value(&cfg.session_secret, &enc))
+                .ok();
+            let Some(val) = val else {
                 continue;
             };
             match k.as_str() {
@@ -73,9 +106,9 @@ impl RuntimeSettings {
         s
     }
 
-    pub async fn save_to_db(&self, pool: Option<&PgPool>, secret: &str) -> Result<(), String> {
+    pub async fn save_to_db(&self, pool: Option<&PgPool>, enc_key: &str) -> Result<(), String> {
         let Some(p) = pool else {
-            return Ok(());
+            return Err("PostgreSQL veritabanı bağlı değil; ayarlar kalıcı kaydedilemedi.".to_string());
         };
         let models_json = serde_json::to_string(&self.llm_models).unwrap_or_else(|_| "[]".to_string());
         let pairs = [
@@ -92,7 +125,7 @@ impl RuntimeSettings {
             ),
         ];
         for (k, v) in pairs {
-            let enc = encrypt_value(secret, v);
+            let enc = encrypt_value(enc_key, v);
             sqlx::query(
                 "INSERT INTO app_settings (key, value_enc, updated_at)
                  VALUES ($1, $2, NOW())
@@ -107,8 +140,10 @@ impl RuntimeSettings {
         Ok(())
     }
 
-    pub fn to_public_dto(&self) -> SettingsPublicDto {
+    pub fn to_public_dto(&self, db_connected: bool, db_error: Option<String>) -> SettingsPublicDto {
         SettingsPublicDto {
+            db_connected,
+            db_error,
             binance_tr_configured: !self.binance_tr_api_key.trim().is_empty()
                 && !self.binance_tr_api_secret.trim().is_empty(),
             binance_tr_api_key_masked: mask_secret(&self.binance_tr_api_key),
@@ -126,6 +161,8 @@ impl RuntimeSettings {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SettingsPublicDto {
+    pub db_connected: bool,
+    pub db_error: Option<String>,
     pub binance_tr_configured: bool,
     pub binance_tr_api_key_masked: String,
     pub binance_tr_api_secret_masked: String,

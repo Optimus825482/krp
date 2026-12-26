@@ -21,7 +21,7 @@ use axum::{
     http::{header, StatusCode},
     middleware,
     response::IntoResponse,
-    routing::{delete, get, post, put},
+    routing::{delete, get, post},
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -56,9 +56,9 @@ async fn main() {
         .init();
 
     let cfg = config::AppConfig::from_env();
-    let pool = db::connect_and_migrate(cfg.database_url.as_deref()).await;
+    let (pool, db_error) = db::connect_and_migrate(cfg.database_url.as_deref()).await;
     let liq_state = liquidation::spawn_liquidation_listener();
-    let rt = AppRuntime::new(pool, liq_state, &cfg).await;
+    let rt = AppRuntime::new(pool, db_error, liq_state, &cfg).await;
     market::spawn_scanner_loop(rt.clone());
 
     let auth = AuthState::new(cfg.app_pin.clone(), cfg.session_secret.clone());
@@ -129,8 +129,13 @@ async fn main() {
     .expect("serve");
 }
 
-async fn api_health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "service": "crypto-scanner-pro-web" }))
+async fn api_health(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "crypto-scanner-pro-web",
+        "db_connected": st.rt.pool.is_some(),
+        "db_error": st.rt.db_error,
+    }))
 }
 
 async fn api_auth_status(
@@ -368,7 +373,13 @@ async fn api_reports(State(st): State<ServerState>) -> Json<serde_json::Value> {
 }
 
 async fn api_settings_get(State(st): State<ServerState>) -> Json<settings::SettingsPublicDto> {
-    Json(st.rt.settings.read().await.to_public_dto())
+    let dto = st
+        .rt
+        .settings
+        .read()
+        .await
+        .to_public_dto(st.rt.pool.is_some(), st.rt.db_error.clone());
+    Json(dto)
 }
 
 async fn api_settings_put(
@@ -429,43 +440,72 @@ async fn api_settings_put(
         if let Some(ea) = req.elite_alerts_enabled {
             s.elite_alerts_enabled = ea;
         }
-        if let Err(e) = s.save_to_db(st.rt.pool.as_ref(), &st.cfg.session_secret).await {
+        if let Err(e) = s.save_to_db(st.rt.pool.as_ref(), &st.rt.enc_key).await {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": e })),
             )
                 .into_response();
         }
-        s.to_public_dto()
+        s.to_public_dto(st.rt.pool.is_some(), st.rt.db_error.clone())
     };
     Json(dto).into_response()
 }
 
 #[derive(Deserialize)]
 struct TestLlmReq {
+    llm_provider: Option<String>,
     llm_base_url: Option<String>,
     llm_api_key: Option<String>,
     llm_model: Option<String>,
+    llm_models: Option<Vec<String>>,
 }
 
 async fn api_settings_test_llm(
     State(st): State<ServerState>,
     body: Option<Json<TestLlmReq>>,
 ) -> impl IntoResponse {
-    let mut s = st.rt.settings.read().await.clone();
+    let mut candidate = st.rt.settings.read().await.clone();
     if let Some(Json(req)) = body {
+        if let Some(p) = req.llm_provider.filter(|v| !v.trim().is_empty()) {
+            candidate.llm_provider = p.trim().to_string();
+        }
         if let Some(u) = req.llm_base_url.filter(|v| !v.trim().is_empty()) {
-            s.llm_base_url = u.trim().to_string();
+            candidate.llm_base_url = u.trim().to_string();
         }
         if let Some(k) = req.llm_api_key.filter(|v| !v.trim().is_empty()) {
-            s.llm_api_key = k.trim().to_string();
+            candidate.llm_api_key = k.trim().to_string();
         }
         if let Some(m) = req.llm_model.filter(|v| !v.trim().is_empty()) {
-            s.llm_model = m.trim().to_string();
+            candidate.llm_model = m.trim().to_string();
+        }
+        if let Some(models) = req.llm_models {
+            let clean: Vec<String> = models
+                .into_iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
+            if !clean.is_empty() {
+                candidate.llm_models = clean;
+            }
+        }
+        if !candidate.llm_model.trim().is_empty() && !candidate.llm_models.contains(&candidate.llm_model) {
+            candidate.llm_models.insert(0, candidate.llm_model.clone());
         }
     }
-    match ai::test_llm_connection(&st.rt.client, &s).await {
-        Ok(msg) => Json(serde_json::json!({ "ok": true, "message": msg })).into_response(),
+    match ai::test_llm_connection(&st.rt.client, &candidate).await {
+        Ok(msg) => {
+            // Test başarılıysa belleğe ve PostgreSQL'e otomatik kaydet
+            *st.rt.settings.write().await = candidate.clone();
+            let db_res = candidate.save_to_db(st.rt.pool.as_ref(), &st.rt.enc_key).await;
+            let dto = candidate.to_public_dto(st.rt.pool.is_some(), st.rt.db_error.clone());
+            Json(serde_json::json!({
+                "ok": true,
+                "message": if db_res.is_ok() { format!("{msg} (Otomatik kaydedildi)") } else { msg },
+                "settings": dto,
+            }))
+            .into_response()
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({ "ok": false, "message": e })),

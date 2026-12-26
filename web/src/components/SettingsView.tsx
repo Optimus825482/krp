@@ -3,6 +3,8 @@ import { Bell, CheckCircle2, KeyRound, Moon, Plus, Sparkles, Sun, Trash2, Type, 
 import { useAppStore, type FontScale } from '../store';
 
 interface SettingsDto {
+  db_connected: boolean;
+  db_error: string | null;
   binance_tr_configured: boolean;
   binance_tr_api_key_masked: string;
   binance_tr_api_secret_masked: string;
@@ -124,7 +126,8 @@ export function SettingsView() {
         setLlmKey('');
         setStatusMsg('Ayarlar şifreli olarak PostgreSQL veritabanına kaydedildi.');
       } else {
-        setStatusMsg('Kayıt sırasında hata oluştu.');
+        const err = await res.json().catch(() => ({}));
+        setStatusMsg(err.error || 'Kayıt sırasında hata oluştu.');
       }
     } finally {
       setSaving(false);
@@ -152,13 +155,20 @@ export function SettingsView() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          llm_provider: provider,
           llm_base_url: baseUrl.trim(),
           llm_api_key: llmKey.trim() || undefined,
           llm_model: model.trim(),
+          llm_models: models,
         }),
       });
       const data = await res.json().catch(() => ({ ok: false, message: 'Hata' }));
       setTestResult({ ok: Boolean(data.ok), msg: data.message ?? 'Bilinmeyen sonuç' });
+      if (data.ok && data.settings) {
+        setDto(data.settings);
+        setModels(data.settings.llm_models);
+        setLlmKey('');
+      }
     } finally {
       setTesting(false);
     }
@@ -172,6 +182,22 @@ export function SettingsView() {
 
   return (
     <form onSubmit={save} className="space-y-3 max-w-4xl mx-auto">
+      {dto && (
+        <div
+          className={`rounded-lg border px-3 py-2 text-xs flex items-center justify-between ${
+            dto.db_connected
+              ? 'border-[#0ECB81]/35 bg-[#0ECB81]/10 text-[var(--green)]'
+              : 'border-[#F6465D]/40 bg-[#F6465D]/10 text-[var(--red)]'
+          }`}
+        >
+          <span>
+            {dto.db_connected
+              ? 'PostgreSQL: Bağlı · Tüm API anahtarları ve modeller kalıcı saklanıyor.'
+              : `PostgreSQL Bağlı Değil: ${dto.db_error || 'Geçici bellek modu (redeployda sıfırlanır)'}`}
+          </span>
+        </div>
+      )}
+
       {/* Görünüm / Tema */}
       <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3">
         <div>
