@@ -62,6 +62,7 @@ interface AppStore {
   setTheme: (t: ThemeMode) => void;
   setFontScale: (f: FontScale) => void;
   openChart: (symbol: string) => void;
+  openTechnical: (symbol: string) => void;
   openAi: (symbol: string) => void;
   setSnapshot: (s: MarketSnapshotDto) => void;
   applyLivePrices: (prices: Record<string, number>) => void;
@@ -92,6 +93,7 @@ export const useAppStore = create<AppStore>((set) => ({
     set({ fontScale });
   },
   openChart: (symbol) => set({ selectedSymbol: symbol, tab: 'chart' }),
+  openTechnical: (symbol) => set({ selectedSymbol: symbol, tab: 'technical' }),
   openAi: (symbol) => set({ selectedSymbol: symbol, tab: 'ai' }),
   setSnapshot: (snapshot) => set({ snapshot }),
   applyLivePrices: (prices) =>

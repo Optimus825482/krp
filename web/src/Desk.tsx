@@ -78,7 +78,7 @@ export function DeskHeader({control,logout}:{control:Control;logout:()=>Promise<
     };
     window.addEventListener('keydown',keys);return()=>window.removeEventListener('keydown',keys)
   },[run,s,busy,update,menu]);
-  useEffect(()=>{if(menu)dialog.current?.showModal();else dialog.current?.close()},[menu]);
+  useEffect(()=>{if(menu){if(!dialog.current?.open)dialog.current?.showModal()}else if(dialog.current?.open){dialog.current.close()}},[menu]);
   useEffect(()=>()=>pinWindow.current?.close(),[]);
   const pin=async()=>{
     if(top){pinWindow.current?.close();return}
@@ -97,12 +97,12 @@ export function DeskHeader({control,logout}:{control:Control;logout:()=>Promise<
   const status=offline?'ÇEVRİMDIŞI':s?.failed?'HATA':s?.running?'TARANIYOR':s?.paused?'DURAKLATILDI':wsConnected?'CANLI':'BAĞLANIYOR';
   const money=(v?:number)=>hidden?'•••••':v==null?'—':v.toFixed(2);
   const actions=<>
-    <button onClick={()=>choose('ml')} aria-pressed={tab==='ml'}>ML Takip</button>
-    <button onClick={()=>choose('settings')} aria-pressed={tab==='settings'}>Ayarlar</button>
-    {window.self===window.top&&<button aria-pressed={top} onClick={pin}>Üstte Tut</button>}
-    <button disabled={!s||busy} onClick={()=>void update({paused:!s?.paused})}>{s?.paused?'Devam':'Duraklat'}</button>
-    <button className="primary" disabled={busy||s?.running||offline} onClick={run}>Yenile</button>
-    <button onClick={logout} aria-label="Oturumu kapat" title="Oturumu kapat"><LogOut size={14}/></button>
+    <button type="button" onClick={()=>choose('ml')} aria-pressed={tab==='ml'}>ML Takip</button>
+    <button type="button" onClick={()=>choose('settings')} aria-pressed={tab==='settings'}>Ayarlar</button>
+    {window.self===window.top&&<button type="button" aria-pressed={top} onClick={pin}>Üstte Tut</button>}
+    <button type="button" disabled={!s||busy} onClick={()=>void update({paused:!s?.paused})}>{s?.paused?'Devam':'Duraklat'}</button>
+    <button type="button" className="primary" disabled={busy||s?.running||offline} onClick={run}>Yenile</button>
+    <button type="button" onClick={logout} aria-label="Oturumu kapat" title="Oturumu kapat"><LogOut size={14}/></button>
   </>;
   return <>
     <header className="desk-header">
@@ -111,29 +111,29 @@ export function DeskHeader({control,logout}:{control:Control;logout:()=>Promise<
         <span className={'status '+(status==='CANLI'?'up':s?.failed||offline?'down':'gold')}>{status}</span>
         <span className={'api status '+(account?'up':'muted')}>API: {account?'Bağlı':s?.configured?'Kontrol':'Kapalı'}</span>
         <div className="desk-tools">{actions}</div>
-        <div className="phone-tools"><button aria-label={s?.paused?'Devam':'Duraklat'} disabled={!s||busy} onClick={()=>void update({paused:!s?.paused})}>{s?.paused?<Play size={16}/>:<Pause size={16}/>}</button>
-        <button aria-label="Yenile" onClick={run} disabled={busy||s?.running||offline}><RefreshCw size={16}/></button></div>
+        <div className="phone-tools"><button type="button" aria-label={s?.paused?'Devam':'Duraklat'} disabled={!s||busy} onClick={()=>void update({paused:!s?.paused})}>{s?.paused?<Play size={16}/>:<Pause size={16}/>}</button>
+        <button type="button" aria-label="Yenile" onClick={run} disabled={busy||s?.running||offline}><RefreshCw size={16}/></button></div>
       </div>
       <div className="scan-progress"><div style={{width:(s&&!s.paused?Math.min(100,100*s.left/s.seconds):0)+'%'}}/></div>
-      <nav className="desktop-tabs" aria-label="Ana sekmeler">{tabs.map(([key,name,count,positive])=><button key={key} aria-current={tab===key?'page':undefined} className={positive?'up':'gold'} onClick={()=>choose(key)}>{name}  [{count}]</button>)}</nav>
+      <nav className="desktop-tabs" aria-label="Ana sekmeler">{tabs.map(([key,name,count,positive])=><button type="button" key={key} aria-current={tab===key?'page':undefined} className={positive?'up':'gold'} onClick={()=>choose(key)}>{name}  [{count}]</button>)}</nav>
       {tab!=='tr'&&<div className="desk-balances">
         <span>Bakiye: <b>{money(account?.total_try_estimate)} TRY</b></span>
         <b className={(account?.total_pnl_try??0)<0?'down':'up'}>{money(account?.total_pnl_try)} TL</b>
         <span>Serbest TRY: <b className="up">{money(account?.free_try)} TRY</b></span>
-        <button onClick={()=>{localStorage.setItem('desk-hide',hidden?'0':'1');setHidden(!hidden)}} aria-label={hidden?'Bakiyeyi göster':'Bakiyeyi gizle'}>{hidden?<Eye size={14}/>:<EyeOff size={14}/>}</button>
+        <button type="button" onClick={()=>{localStorage.setItem('desk-hide',hidden?'0':'1');setHidden(!hidden)}} aria-label={hidden?'Bakiyeyi göster':'Bakiyeyi gizle'}>{hidden?<Eye size={14}/>:<EyeOff size={14}/>}</button>
       </div>}
       {tab!=='tr'&&<div className="desk-stats">{['Sinyal','Güçlü (YÜKSELİR)','A+','Roket','Temiz'].map((name,i)=><span key={name}>{name}: <b>{s?.counts[i]??'—'}</b></span>)}
         <span>Tur: <b>#{s?.round??0}</b></span><span className="push">Son: <b>{snapshot?.scanned_at_wall??'—'}</b></span><span>Süre: <b>{s?.duration.toFixed(2)??'—'}sn</b></span><span>Sonraki: <b className="gold">{s&&!s.paused&&!s.running?s.left+'sn':'—'}</b></span>
       </div>}
     </header>
-    {(issue||pinError)&&<div className="desk-warning" role="status">{issue||pinError}{pinError&&<button onClick={()=>setPinError('')}>Kapat</button>}</div>}
+    {(issue||pinError)&&<div className="desk-warning" role="status">{issue||pinError}{pinError&&<button type="button" onClick={()=>setPinError('')}>Kapat</button>}</div>}
     <nav aria-label="Mobil sekmeler" className="phone-tabs">
-      {mobile.map(([id,name,Icon])=><button key={id} aria-current={tab===id?'page':undefined} onClick={()=>choose(id)}><Icon size={19}/>{name}</button>)}
-      <button aria-expanded={menu} className={!mobile.some(([key])=>key===tab)?'gold':''} onClick={()=>setMenu(true)}><Menu size={19}/>Menü</button>
+      {mobile.map(([id,name,Icon])=><button type="button" key={id} aria-current={tab===id?'page':undefined} onClick={()=>choose(id)}><Icon size={19}/>{name}</button>)}
+      <button type="button" aria-expanded={menu} className={!mobile.some(([key])=>key===tab)?'gold':''} onClick={()=>setMenu(true)}><Menu size={19}/>Menü</button>
     </nav>
     <dialog className="desk-menu" ref={dialog} onCancel={()=>setMenu(false)} aria-label="Tüm bölümler" onClick={e=>{if(e.target===dialog.current)setMenu(false)}}>
-      <div><div className="menu-heading"><Settings size={17}/><b>Tüm bölümler</b><button className="push" aria-label="Kapat" onClick={()=>setMenu(false)}><X size={18}/></button></div>
-      {tabs.map(([key,name,count])=><button key={key} aria-current={tab===key?'page':undefined} onClick={()=>choose(key)}>{name}<span>{count}</span></button>)}
+      <div><div className="menu-heading"><Settings size={17}/><b>Tüm bölümler</b><button type="button" className="push" aria-label="Kapat" onClick={()=>setMenu(false)}><X size={18}/></button></div>
+      {tabs.map(([key,name,count])=><button type="button" key={key} aria-current={tab===key?'page':undefined} onClick={()=>choose(key)}>{name}<span>{count}</span></button>)}
       <div className="menu-tools">{actions}</div></div>
     </dialog>
     <footer className="desk-footer"><span>Satıra tıkla: Grafik　•　Sağ tık: İşlemler　•　F5/R: Yenile　•　Boşluk: Duraklat</span><span>{s?.persistent?'PostgreSQL':'Geçici bellek'}　•　{wsConnected?'WebSocket bağlı':'Bağlantı bekleniyor'}</span></footer>

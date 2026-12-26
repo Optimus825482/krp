@@ -106,5 +106,5 @@ export interface KlineCandleDto {
   volume: number;
 }
 
-export const TAB_KEYS = ['opp', 'tr', 'paper', 'chart', 'ai', 'ml', 'settings'] as const;
+export const TAB_KEYS = ['opp', 'chart', 'technical', 'ai', 'symbols', 'paper', 'tr', 'reports', 'ml', 'settings'] as const;
 export type TabKey = (typeof TAB_KEYS)[number];

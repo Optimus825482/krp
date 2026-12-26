@@ -1,56 +1,27 @@
-import { useEffect, useState } from 'react';
-import {
-  Activity,
-  BarChart3,
-  Bot,
-  Briefcase,
-  CandlestickChart,
-  Flame,
-  LogOut,
-  Settings,
-  Wallet,
-  Wifi,
-  WifiOff,
-  X,
-} from 'lucide-react';
+import { Suspense, lazy, useEffect, useState } from 'react';
+import { Flame, X } from 'lucide-react';
+import { DeskHeader, useDesk } from './Desk';
 import { useAppStore } from './store';
 import { confirmRotation, sendRotation } from './tradeRequests';
-import type { MarketSnapshotDto, OpportunityRow, TabKey } from './types';
+import type { MarketSnapshotDto, OpportunityRow } from './types';
 import { LoginGate } from './components/LoginGate';
 import { PwaInstallBanner } from './components/PwaInstallBanner';
 import { OpportunityView } from './components/OpportunityView';
 import { BinanceTrView } from './components/BinanceTrView';
-import { ChartView } from './components/ChartView';
 import { PaperView } from './components/PaperView';
-import { ReportsMlView } from './components/ReportsMlView';
 import { ScannerAiView } from './components/ScannerAiView';
 import { SettingsView } from './components/SettingsView';
 
-const DESKTOP_TABS: Array<{ key: TabKey; label: string; icon: typeof Activity }> = [
-  { key: 'opp', label: 'Fırsatlar', icon: Activity },
-  { key: 'tr', label: 'Binance TR', icon: Wallet },
-  { key: 'paper', label: 'Paper 10K', icon: Briefcase },
-  { key: 'chart', label: 'Grafik', icon: CandlestickChart },
-  { key: 'ai', label: 'Scanner AI', icon: Bot },
-  { key: 'ml', label: 'ML / Rapor', icon: BarChart3 },
-  { key: 'settings', label: 'Ayarlar', icon: Settings },
-];
-
-const MOBILE_BOTTOM_TABS: Array<{ key: TabKey; label: string; icon: typeof Activity }> = [
-  { key: 'opp', label: 'Fırsatlar', icon: Activity },
-  { key: 'tr', label: 'Binance TR', icon: Wallet },
-  { key: 'paper', label: 'Paper', icon: Briefcase },
-  { key: 'chart', label: 'Grafik', icon: CandlestickChart },
-  { key: 'ai', label: 'AI', icon: Bot },
-];
+const ChartView = lazy(() => import('./components/ChartView').then((m) => ({ default: m.ChartView })));
+const ReportsMlView = lazy(() => import('./components/ReportsMlView').then((m) => ({ default: m.ReportsMlView })));
+const SymbolsView = lazy(() => import('./components/SymbolsView'));
+const TechnicalView = lazy(() => import('./components/TechnicalView'));
 
 export function App() {
   const {
     authenticated,
-    wsConnected,
     offline,
     tab,
-    snapshot,
     eliteAlert,
     setAuthenticated,
     setWsConnected,
@@ -61,6 +32,8 @@ export function App() {
     applyLivePrices,
     setEliteAlert,
   } = useAppStore();
+
+  const desk = useDesk(Boolean(authenticated));
 
   useEffect(() => {
     const onOnline = () => setOffline(false);
@@ -86,12 +59,17 @@ export function App() {
     let timer: number | undefined;
     let closedByClean = false;
 
-    fetch('/api/opportunities')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d: MarketSnapshotDto | null) => {
-        if (d) setSnapshot(d);
-      })
-      .catch(() => {});
+    const loadOpportunities = () => {
+      fetch('/api/opportunities', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: MarketSnapshotDto | null) => {
+          if (d) setSnapshot(d);
+        })
+        .catch(() => {});
+    };
+
+    loadOpportunities();
+    window.addEventListener('desk-refresh', loadOpportunities);
 
     function connect() {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -129,6 +107,7 @@ export function App() {
     connect();
     return () => {
       closedByClean = true;
+      window.removeEventListener('desk-refresh', loadOpportunities);
       if (timer) window.clearTimeout(timer);
       ws?.close();
     };
@@ -170,90 +149,9 @@ export function App() {
     return <LoginGate onSuccess={() => setAuthenticated(true)} />;
   }
 
-  const equity = snapshot?.paper.total_equity_try ?? 10000;
-  const pnl = snapshot?.paper.total_pnl_try ?? 0;
-
   return (
     <div className="app-shell flex flex-col bg-[var(--bg)] text-[var(--text)]">
-      {/* Üst Başlık */}
-      <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--header-bg)] backdrop-blur px-3 py-2">
-        <div className="max-w-7xl mx-auto flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <img src="/icon-192.png" alt="Logo" className="w-7 h-7 rounded-md" />
-            <div>
-              <div className="text-xs font-bold tracking-wide text-[var(--text)]">CRYPTO SCANNER PRO</div>
-              <div className="text-[10px] text-[var(--muted)]">
-                {snapshot?.scanned_at_wall ?? '--:--:--'} · {snapshot?.total_symbols ?? 0} parite · Liq $
-                {Math.round(snapshot?.total_short_liq_usdt ?? 0).toLocaleString('tr-TR')}
-              </div>
-            </div>
-          </div>
-
-          <div className="hidden lg:flex items-center gap-1">
-            {DESKTOP_TABS.map(({ key, label, icon: Icon }) => (
-              <button
-                key={key}
-                onClick={() => setTab(key)}
-                className={`rounded-md px-2.5 py-1.5 text-xs font-medium flex items-center gap-1.5 ${
-                  tab === key
-                    ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
-                    : 'text-[var(--muted)] hover:text-[var(--text)]'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <div className="hidden sm:block text-right text-[11px] font-mono mr-1">
-              <div className="text-[var(--text)]">{equity.toFixed(0)} TL</div>
-              <div className={pnl >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'}>
-                {pnl >= 0 ? '+' : ''}
-                {pnl.toFixed(2)} TL
-              </div>
-            </div>
-            <button
-              onClick={() => setTab('ml')}
-              title="ML / Rapor"
-              className={`lg:hidden rounded-md border p-1.5 ${
-                tab === 'ml'
-                  ? 'border-[#F0B90B] bg-[#F0B90B]/15 text-[var(--gold)]'
-                  : 'border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]'
-              }`}
-            >
-              <BarChart3 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={() => setTab('settings')}
-              title="Ayarlar"
-              className={`lg:hidden rounded-md border p-1.5 ${
-                tab === 'settings'
-                  ? 'border-[#F0B90B] bg-[#F0B90B]/15 text-[var(--gold)]'
-                  : 'border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]'
-              }`}
-            >
-              <Settings className="w-3.5 h-3.5" />
-            </button>
-            <span
-              title={wsConnected ? 'Canlı WS bağlı' : 'Yeniden bağlanıyor'}
-              className={`rounded-full p-1.5 ${
-                wsConnected ? 'bg-[#0ECB81]/15 text-[var(--green)]' : 'bg-[#F6465D]/15 text-[var(--red)]'
-              }`}
-            >
-              {wsConnected ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
-            </span>
-            <button
-              onClick={logout}
-              title="Çıkış"
-              className="rounded-md border border-[var(--border)] bg-[var(--subbar)] p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-      </header>
+      <DeskHeader control={desk} logout={logout} />
 
       {offline && (
         <div className="bg-[#F6465D] px-3 py-1.5 text-center text-xs font-semibold text-white">
@@ -288,22 +186,24 @@ export function App() {
           </div>
           <div className="flex items-center gap-1.5">
             <button
+              type="button"
               onClick={() => {
                 openChart(eliteAlert.symbol);
                 setEliteAlert(null);
               }}
-              className="rounded bg-[var(--subbar)] border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--text)]"
+              className="touch-target rounded bg-[var(--subbar)] border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--text)]"
             >
               Grafik
             </button>
             <button
+              type="button"
               onClick={() => quickRotateFromAlert(eliteAlert.symbol)}
               disabled={rotating}
               className="touch-target rounded bg-[#0ECB81] px-2.5 py-1 text-xs font-semibold text-[#0B0E11] disabled:opacity-50"
             >
               Hızlı Al
             </button>
-            <button onClick={() => setEliteAlert(null)} className="p-1 text-[var(--muted)]">
+            <button type="button" onClick={() => setEliteAlert(null)} className="touch-target p-1 text-[var(--muted)]">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -312,39 +212,30 @@ export function App() {
 
       <PwaInstallBanner />
 
-      {/* Ana İçerik */}
       <main
-        className={`flex-1 w-full mx-auto p-3 pb-20 lg:pb-4 ${
+        className={`flex-1 w-full mx-auto p-3 pb-24 lg:pb-12 ${
           tab === 'tr' ? 'max-w-[1600px]' : 'max-w-7xl'
         }`}
       >
-        {tab === 'opp' && <OpportunityView />}
-        {tab === 'tr' && <BinanceTrView />}
-        {tab === 'paper' && <PaperView />}
-        {tab === 'chart' && <ChartView />}
-        {tab === 'ai' && <ScannerAiView />}
-        {tab === 'ml' && <ReportsMlView />}
-        {tab === 'settings' && <SettingsView />}
+        <Suspense
+          fallback={
+            <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-6 text-center text-xs text-[var(--muted)]">
+              Görünüm yükleniyor...
+            </div>
+          }
+        >
+          {tab === 'opp' && <OpportunityView />}
+          {tab === 'tr' && <BinanceTrView />}
+          {tab === 'paper' && <PaperView />}
+          {tab === 'chart' && <ChartView />}
+          {tab === 'technical' && <TechnicalView />}
+          {tab === 'symbols' && <SymbolsView />}
+          {tab === 'ai' && <ScannerAiView />}
+          {tab === 'reports' && <ReportsMlView mode="reports" />}
+          {tab === 'ml' && <ReportsMlView mode="ml" />}
+          {tab === 'settings' && <SettingsView control={desk} />}
+        </Suspense>
       </main>
-
-      {/* Mobil Alt Navigasyon Barı */}
-      <nav
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border)] bg-[var(--header-bg)] backdrop-blur grid grid-cols-5"
-        style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
-      >
-        {MOBILE_BOTTOM_TABS.map(({ key, label, icon: Icon }) => (
-          <button
-            key={key}
-            onClick={() => setTab(key)}
-            className={`touch-target flex flex-col items-center justify-center py-2 text-[10px] ${
-              tab === key ? 'text-[var(--gold)] font-semibold' : 'text-[var(--muted)]'
-            }`}
-          >
-            <Icon className="w-4 h-4 mb-0.5" />
-            <span>{label}</span>
-          </button>
-        ))}
-      </nav>
     </div>
   );
 }

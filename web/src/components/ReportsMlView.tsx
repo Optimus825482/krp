@@ -47,7 +47,7 @@ interface ReportsDto {
   fast_now: number;
 }
 
-export function ReportsMlView() {
+export function ReportsMlView({ mode = 'all' }: { mode?: 'all' | 'ml' | 'reports' }) {
   const snapshot = useAppStore((s) => s.snapshot);
   const openChart = useAppStore((s) => s.openChart);
   const [ml, setMl] = useState<MlStatusDto | null>(null);
@@ -68,7 +68,12 @@ export function ReportsMlView() {
   useEffect(() => {
     refreshAll();
     const timer = window.setInterval(refreshAll, 20000);
-    return () => window.clearInterval(timer);
+    const onRefresh = () => void refreshAll();
+    window.addEventListener('desk-refresh', onRefresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('desk-refresh', onRefresh);
+    };
   }, []);
 
   function exportPaperCsv() {
@@ -197,7 +202,7 @@ export function ReportsMlView() {
       </div>
 
       {/* 5 Master ML Model Kartı */}
-      {ml && (
+      {ml && mode !== 'reports' && (
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
           <ModelCard name="Fast-Riser" metric={`AUC ${ml.meta.oos_auc_fast_riser.toFixed(4)}`} />
           <ModelCard name="Exit-Reversal" metric={`AUC ${ml.meta.oos_auc_exit_reversal.toFixed(4)}`} />
@@ -207,8 +212,62 @@ export function ReportsMlView() {
         </div>
       )}
 
+      {/* Kapalı Paper İşlemleri Özeti (Raporlar modunda) */}
+      {mode === 'reports' && (
+        <div className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
+          <div className="border-b border-[var(--border)] bg-[var(--subbar)] px-3 py-2 text-xs font-semibold text-[var(--text)]">
+            KAPALI 10K PAPER İŞLEMLERİ ({paper?.closed_trades.length ?? 0})
+          </div>
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-[var(--border)] text-[var(--muted)]">
+                <th className="py-2 px-3">Çıkış</th>
+                <th className="py-2 px-2">Sembol</th>
+                <th className="py-2 px-2 text-right">Tutar</th>
+                <th className="py-2 px-2 text-right">Net K/Z</th>
+                <th className="py-2 px-3 text-right">Neden</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(paper?.closed_trades ?? []).slice(0, 40).map((t) => (
+                <tr key={t.id} className="hover-row border-b border-[var(--border)]/60 last:border-0">
+                  <td className="py-2 px-3 font-mono text-[var(--muted)]">{t.exit_wall}</td>
+                  <td
+                    onClick={() => openChart(t.symbol)}
+                    className="py-2 px-2 font-semibold text-[var(--text)] cursor-pointer"
+                  >
+                    {t.symbol}
+                  </td>
+                  <td className="py-2 px-2 text-right font-mono text-[var(--text)]">
+                    {t.qty_try.toFixed(0)} TL
+                  </td>
+                  <td
+                    className={`py-2 px-2 text-right font-mono ${
+                      t.net_pnl_try >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]'
+                    }`}
+                  >
+                    {t.net_pnl_try >= 0 ? '+' : ''}
+                    {t.net_pnl_try.toFixed(2)} TL ({t.net_pnl_pct >= 0 ? '+' : ''}
+                    {t.net_pnl_pct.toFixed(2)}%)
+                  </td>
+                  <td className="py-2 px-3 text-right text-[var(--muted)]">{t.exit_reason}</td>
+                </tr>
+              ))}
+              {(paper?.closed_trades ?? []).length === 0 && (
+                <tr>
+                  <td colSpan={5} className="py-6 text-center text-[var(--muted)]">
+                    Henüz kapanmış paper işlemi yok.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {/* Son 15dk ML Tahminleri Tablosu */}
-      <div className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
+      {mode !== 'reports' && (
+        <div className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
         <div className="border-b border-[var(--border)] bg-[var(--subbar)] px-3 py-2 text-xs font-semibold text-[var(--text)]">
           SON 15 DK ML TAHMİNLERİ VE DEĞERLENDİRME SONUÇLARI
         </div>
@@ -275,6 +334,7 @@ export function ReportsMlView() {
           </tbody>
         </table>
       </div>
+      )}
     </div>
   );
 }

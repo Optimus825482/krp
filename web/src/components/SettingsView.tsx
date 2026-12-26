@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Bell, CheckCircle2, KeyRound, Moon, Plus, Sparkles, Sun, Trash2, Type, X } from 'lucide-react';
+import { Bell, CheckCircle2, KeyRound, Moon, Pause, Play, Plus, RefreshCw, Sparkles, Sun, Trash2, Type, X } from 'lucide-react';
+import type { Control } from '../Desk';
 import { useAppStore, type FontScale } from '../store';
 
 interface SettingsDto {
@@ -29,7 +30,7 @@ const PRESETS: Record<string, { label: string; url: string; model: string }> = {
   custom: { label: 'Özel / 9Router', url: 'http://localhost:20128/v1', model: 'deepseek-chat' },
 };
 
-export function SettingsView() {
+export function SettingsView({ control }: { control?: Control }) {
   const theme = useAppStore((s) => s.theme);
   const setTheme = useAppStore((s) => s.setTheme);
   const fontScale = useAppStore((s) => s.fontScale);
@@ -189,6 +190,60 @@ export function SettingsView() {
               ? 'PostgreSQL: Bağlı · Tüm API anahtarları ve modeller kalıcı saklanıyor.'
               : `PostgreSQL Bağlı Değil: ${dto.db_error || 'Geçici bellek modu (redeployda sıfırlanır)'}`}
           </span>
+        </div>
+      )}
+
+      {/* Tarama Döngüsü Kontrolü */}
+      {control && (
+        <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-bold text-[var(--text)]">TARAMA DÖNGÜSÜ</h2>
+              <p className="text-[11px] text-[var(--muted)]">
+                Tur #{control.scan?.round ?? 0} ·{' '}
+                {control.scan?.running
+                  ? 'Tarama çalışıyor…'
+                  : control.scan?.paused
+                    ? 'Duraklatıldı'
+                    : `Sonraki tarama ${control.scan?.left ?? 0}sn`}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {([5, 10, 15, 30] as const).map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  disabled={control.busy}
+                  onClick={() => void control.update({ seconds: sec })}
+                  className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-mono font-semibold ${
+                    control.scan?.seconds === sec
+                      ? 'bg-[#F0B90B] text-[#0B0E11]'
+                      : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]'
+                  }`}
+                >
+                  {sec}sn
+                </button>
+              ))}
+              <button
+                type="button"
+                disabled={!control.scan || control.busy}
+                onClick={() => void control.update({ paused: !control.scan?.paused })}
+                className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)] inline-flex items-center gap-1.5"
+              >
+                {control.scan?.paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                {control.scan?.paused ? 'Devam Et' : 'Duraklat'}
+              </button>
+              <button
+                type="button"
+                disabled={control.busy || control.scan?.running}
+                onClick={() => void control.update({ scan: true })}
+                className="touch-target rounded-md bg-[#0ECB81] px-3 py-1.5 text-xs font-bold text-[#0B0E11] inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${control.scan?.running ? 'animate-spin' : ''}`} />
+                Şimdi Tara
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
