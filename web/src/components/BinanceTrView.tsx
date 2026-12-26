@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Plus, RefreshCw, Search, ShieldAlert, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
+import { ChartView } from './ChartView';
+import { ScannerAiView } from './ScannerAiView';
 
 interface TrAssetBalanceDto {
   asset: string;
@@ -89,12 +91,12 @@ export function BinanceTrView() {
   const snapshot = useAppStore((s) => s.snapshot);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const openChart = useAppStore((s) => s.openChart);
-  const openAi = useAppStore((s) => s.openAi);
 
   const [tr, setTr] = useState<TrAccountDto | null>(null);
   const [subTab, setSubTab] = useState<'positions' | 'orders' | 'history' | 'smart_stop'>('positions');
   const [hideSmall, setHideSmall] = useState(true);
   const [showOrderPanel, setShowOrderPanel] = useState(false);
+  const [splitSymbol, setSplitSymbol] = useState<string | null>(null);
 
   const [orderMode, setOrderMode] = useState<OrderMode>('market_buy');
   const [orderSymbol, setOrderSymbol] = useState(selectedSymbol || 'BTCTRY');
@@ -749,8 +751,12 @@ export function BinanceTrView() {
                             <div className="inline-flex items-center gap-1">
                               <button
                                 type="button"
-                                onClick={() => openAi(sym)}
-                                className="rounded border border-[#F0B90B]/40 bg-[#F0B90B]/15 px-2 py-1 text-[10px] font-semibold text-[var(--gold)]"
+                                onClick={() => setSplitSymbol((prev) => (prev === sym ? null : sym))}
+                                className={`rounded border px-2 py-1 text-[10px] font-semibold ${
+                                  splitSymbol === sym
+                                    ? 'border-[#F0B90B] bg-[#F0B90B] text-[#0B0E11]'
+                                    : 'border-[#F0B90B]/40 bg-[#F0B90B]/15 text-[var(--gold)]'
+                                }`}
                               >
                                 SC-AI
                               </button>
@@ -838,6 +844,29 @@ export function BinanceTrView() {
             </div>
           )}
 
+          {/* Yan Yana Canlı Grafik & Scanner AI Bölümü */}
+          {subTab === 'positions' && splitSymbol && (
+            <div className="rounded-lg border border-[#F0B90B]/40 bg-[var(--surface)] p-3 space-y-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-[var(--gold)]">
+                  {splitSymbol} · Canlı Grafik & Scanner AI
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSplitSymbol(null)}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Kapat
+                </button>
+              </div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
+                <ChartView embedded symbolOverride={splitSymbol} />
+                <ScannerAiView embedded symbolOverride={splitSymbol} />
+              </div>
+            </div>
+          )}
+
           {/* 2) Açık Emirler */}
           {subTab === 'orders' && (
             <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2">
@@ -918,6 +947,29 @@ export function BinanceTrView() {
                   </tbody>
                 </table>
               )}
+            </div>
+          )}
+
+          {/* Yan Yana Canlı Grafik & Scanner AI Bölümü */}
+          {subTab === 'positions' && splitSymbol && (
+            <div className="rounded-lg border border-[#F0B90B]/40 bg-[var(--surface)] p-3 space-y-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-[var(--gold)]">
+                  {splitSymbol} · Canlı Grafik & Scanner AI
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSplitSymbol(null)}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Kapat
+                </button>
+              </div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
+                <ChartView embedded symbolOverride={splitSymbol} />
+                <ScannerAiView embedded symbolOverride={splitSymbol} />
+              </div>
             </div>
           )}
 

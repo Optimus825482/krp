@@ -28,8 +28,15 @@ interface PredictionItem {
   hit: boolean | null;
 }
 
-export function ScannerAiView() {
-  const selectedSymbol = useAppStore((s) => s.selectedSymbol);
+export function ScannerAiView({
+  embedded = false,
+  symbolOverride,
+}: {
+  embedded?: boolean;
+  symbolOverride?: string;
+} = {}) {
+  const storeSymbol = useAppStore((s) => s.selectedSymbol);
+  const selectedSymbol = symbolOverride ?? storeSymbol;
   const [aiSubTab, setAiSubTab] = useState<'chat' | 'memory' | 'preds'>('chat');
   const [msgs, setMsgs] = useState<AiMsg[]>([]);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
@@ -54,6 +61,9 @@ export function ScannerAiView() {
 
   useEffect(() => {
     refreshAi();
+  }, [selectedSymbol]);
+
+  useEffect(() => {
     fetch('/api/settings')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
@@ -131,7 +141,11 @@ export function ScannerAiView() {
   }
 
   return (
-    <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-col h-[calc(100dvh-160px)] min-h-[460px]">
+    <div
+      className={`rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-col ${
+        embedded ? 'h-[480px]' : 'h-[calc(100dvh-160px)] min-h-[460px]'
+      }`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
         <div className="flex items-center gap-1">
           {(

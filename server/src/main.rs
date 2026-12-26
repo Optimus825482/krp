@@ -275,6 +275,7 @@ async fn api_paper_toggle(State(st): State<ServerState>) -> Json<paper::PaperSum
 }
 
 async fn api_paper_reset(State(st): State<ServerState>) -> Json<paper::PaperSummaryDto> {
+    paper::PaperPortfolio::clear_closed_trades_db(st.rt.pool.as_ref()).await;
     let dto = {
         let mut pf = st.rt.paper.write().await;
         pf.reset_10k();

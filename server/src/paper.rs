@@ -197,6 +197,11 @@ impl PaperPortfolio {
         pf
     }
 
+    pub async fn clear_closed_trades_db(pool: Option<&PgPool>) {
+        let Some(p) = pool else { return };
+        let _ = sqlx::query("DELETE FROM paper_closed_trades").execute(p).await;
+    }
+
     pub async fn persist_state(&self, pool: Option<&PgPool>) {
         let Some(p) = pool else { return };
         let cds = serde_json::to_value(&self.cooldowns).unwrap_or_else(|_| serde_json::json!({}));

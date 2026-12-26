@@ -115,8 +115,15 @@ interface TaData {
   };
 }
 
-export function ChartView() {
-  const symbol = useAppStore((s) => s.selectedSymbol);
+export function ChartView({
+  embedded = false,
+  symbolOverride,
+}: {
+  embedded?: boolean;
+  symbolOverride?: string;
+} = {}) {
+  const storeSymbol = useAppStore((s) => s.selectedSymbol);
+  const symbol = symbolOverride ?? storeSymbol;
   const snapshot = useAppStore((s) => s.snapshot);
   const theme = useAppStore((s) => s.theme);
   const openChart = useAppStore((s) => s.openChart);
@@ -628,7 +635,7 @@ export function ChartView() {
               </div>
             )}
           </div>
-          {row && (
+          {!embedded && row && (
             <span className="font-mono text-sm font-semibold text-[var(--text)]">
               {row.last_price.toFixed(row.last_price >= 1 ? 4 : 6)}
             </span>
@@ -958,7 +965,7 @@ export function ChartView() {
         </div>
       )}
 
-      {row && (
+      {!embedded && row && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           <MiniStat
             label="Master ML 15dk"
@@ -1027,7 +1034,7 @@ export function ChartView() {
       </div>
 
       {/* Teknik Analiz & Orderbook Duvarları */}
-      {taData?.ta && (
+      {!embedded && taData?.ta && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
           <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
             <div className="text-xs font-bold text-[var(--text)] mb-2">TEKNİK ANALİZ ({interval})</div>
