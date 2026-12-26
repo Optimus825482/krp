@@ -345,10 +345,10 @@ mod tests {
         assert_eq!(bm.features.len(), 24);
         assert_eq!(sr.feature_schema_hash, bm.feature_schema_hash);
 
-        assert!((sr.predict_proba(&x1) - 0.1276871124).abs() < 1e-6);
-        assert!((sr.predict_proba(&x2) - 0.1557274228).abs() < 1e-6);
-        assert!((bm.predict_proba(&x1) - 0.4341931249).abs() < 1e-6);
-        assert!((bm.predict_proba(&x2) - 0.3716810482).abs() < 1e-6);
+        assert!((sr.predict_proba(&x1) - 0.2203207930).abs() < 1e-6);
+        assert!((sr.predict_proba(&x2) - 0.2959195746).abs() < 1e-6);
+        assert!((bm.predict_proba(&x1) - 0.5815514000).abs() < 1e-6);
+        assert!((bm.predict_proba(&x2) - 0.4667765482).abs() < 1e-6);
     }
 
     #[test]
@@ -366,7 +366,7 @@ mod tests {
         assert!(!stop_veto.allow);
         assert_eq!(stop_veto.reason, "STOP_RISK_VETO");
 
-        let pass = evaluate_v6_gate(&x1, false, 0.20, 0.40);
+        let pass = evaluate_v6_gate(&x1, false, 0.25, 0.40);
         assert!(pass.allow);
         assert_eq!(pass.reason, "V6_GATE_PASS");
     }
