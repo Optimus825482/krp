@@ -16,6 +16,7 @@ import { Bot, Clock, Eye, EyeOff, Palette, Plus, RotateCcw, Search, Settings2, X
 import { useAppStore } from '../store';
 import { confirmRotation, sendRotation } from '../tradeRequests';
 import type { KlineCandleDto } from '../types';
+import { ScannerAiView } from './ScannerAiView';
 import {
   DEFAULT_INDICATORS,
   INDICATOR_CATALOG,
@@ -137,6 +138,16 @@ export function ChartView({
   const [err, setErr] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [rotating, setRotating] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+
+  useEffect(() => {
+    if (!assistantOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAssistantOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [assistantOpen]);
 
   const [indicators, setIndicators] = useState<ChartIndicator[]>(() => loadSavedIndicators());
   const [showPicker, setShowPicker] = useState(false);
@@ -1097,6 +1108,27 @@ export function ChartView({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Grafik Sayfası Yüzen Asistan Butonu & Penceresi */}
+      {!embedded && !assistantOpen && (
+        <button
+          type="button"
+          onClick={() => setAssistantOpen(true)}
+          className="touch-target fixed bottom-20 right-4 lg:bottom-11 lg:right-5 z-40 rounded-full bg-[#0ECB81] text-[#0B0E11] px-4 py-2.5 shadow-xl font-bold text-xs flex items-center gap-2"
+        >
+          <Bot className="w-4 h-4" />
+          Asistan
+        </button>
+      )}
+      {!embedded && assistantOpen && (
+        <div className="fixed bottom-20 right-3 lg:bottom-11 lg:right-5 z-50 w-[min(94vw,430px)] h-[min(74dvh,560px)] rounded-2xl shadow-2xl border border-[#0ECB81]/50 bg-[var(--surface)] overflow-hidden">
+          <ScannerAiView
+            floating
+            symbolOverride={symbol}
+            onClose={() => setAssistantOpen(false)}
+          />
         </div>
       )}
     </div>

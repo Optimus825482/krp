@@ -1,6 +1,13 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { Brain, Send, Trash2, X } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Bot, Brain, RefreshCw, Send, Trash2, X } from 'lucide-react';
 import { useAppStore } from '../store';
+
+function fmtPrice(p?: number): string {
+  if (!p || !Number.isFinite(p)) return '';
+  if (p >= 100) return p.toFixed(2);
+  if (p >= 1) return p.toFixed(4);
+  return p.toFixed(6);
+}
 
 interface AiMsg {
   role: string;
@@ -30,15 +37,22 @@ interface PredictionItem {
 
 export function ScannerAiView({
   embedded = false,
+  floating = false,
   symbolOverride,
   onClose,
 }: {
   embedded?: boolean;
+  floating?: boolean;
   symbolOverride?: string;
   onClose?: () => void;
 } = {}) {
   const storeSymbol = useAppStore((s) => s.selectedSymbol);
+  const livePrices = useAppStore((s) => s.livePrices);
+  const snapshot = useAppStore((s) => s.snapshot);
   const selectedSymbol = symbolOverride ?? storeSymbol;
+  const livePrice =
+    livePrices[selectedSymbol] ??
+    snapshot?.rows.find((r) => r.symbol === selectedSymbol)?.last_price;
   const [aiSubTab, setAiSubTab] = useState<'chat' | 'memory' | 'preds'>('chat');
   const [msgs, setMsgs] = useState<AiMsg[]>([]);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
@@ -49,6 +63,8 @@ export function ScannerAiView({
   const [sending, setSending] = useState(false);
   const [llmModels, setLlmModels] = useState<string[]>([]);
   const [activeModel, setActiveModel] = useState('');
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const prevSymbolRef = useRef<string | null>(null);
 
   async function refreshAi() {
     const [mRes, memRes, pRes] = await Promise.all([
@@ -64,6 +80,29 @@ export function ScannerAiView({
   useEffect(() => {
     refreshAi();
   }, [selectedSymbol]);
+
+  useEffect(() => {
+    if (!floating) {
+      prevSymbolRef.current = selectedSymbol;
+      return;
+    }
+    if (prevSymbolRef.current && prevSymbolRef.current !== selectedSymbol) {
+      setMsgs((prev) => [
+        ...prev,
+        {
+          role: 'assistant',
+          symbol: selectedSymbol,
+          content: `Grafikte **${selectedSymbol}** sembolüne geçtin. Bu coin için ne öğrenmek istersin?`,
+          created_at: 'şimdi',
+        },
+      ]);
+    }
+    prevSymbolRef.current = selectedSymbol;
+  }, [floating, selectedSymbol]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [msgs.length, sending, aiSubTab]);
 
   useEffect(() => {
     fetch('/api/settings')
@@ -144,134 +183,212 @@ export function ScannerAiView({
 
   return (
     <div
-      className={`min-w-0 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 flex flex-col ${
-        embedded ? 'h-full min-h-[460px]' : 'h-[calc(100dvh-160px)] min-h-[460px]'
+      className={`min-w-0 w-full flex flex-col ${
+        floating
+          ? 'h-full bg-[var(--surface)] p-3'
+          : embedded
+            ? 'h-full min-h-[460px] rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3'
+            : 'h-[calc(100dvh-160px)] min-h-[460px] rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3'
       }`}
     >
-      {embedded && (
-        <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-[var(--border)]">
-          <div className="flex items-center gap-2 text-xs">
-            <span className="font-bold text-[var(--gold)] tracking-wide">SCANNER AI</span>
-            <span className="text-[11px] text-[var(--muted)]">{selectedSymbol}</span>
+      {floating ? (
+        <div className="flex items-center justify-between gap-2 pb-2.5 mb-2 border-b border-[var(--border)]">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-7 h-7 rounded-lg bg-[#0ECB81]/15 border border-[#0ECB81]/40 text-[var(--green)] flex items-center justify-center shrink-0">
+              <Bot className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--text)]">
+                <span className="truncate">{selectedSymbol}</span>
+                {livePrice != null && (
+                  <span className="font-mono text-[var(--green)]">₺{fmtPrice(livePrice)}</span>
+                )}
+              </div>
+              <div className="text-[10px] text-[var(--muted)] truncate">
+                Grafik Asistanı · Scanner AI
+              </div>
+            </div>
           </div>
-          {onClose && (
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={onClose}
-              className="rounded border border-[var(--border)] bg-[var(--subbar)] p-1 text-[var(--muted)] hover:text-[var(--text)]"
-              aria-label="Kapat"
+              onClick={() => void refreshAi()}
+              className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
+              title="Sohbeti yenile"
+              aria-label="Sohbeti yenile"
             >
-              <X className="w-3.5 h-3.5" />
+              <RefreshCw className="w-3.5 h-3.5" />
             </button>
-          )}
-        </div>
-      )}
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-        <div className="flex items-center gap-1">
-          {(
-            [
-              ['chat', 'Sohbet'],
-              ['memory', `Vektörel Hafıza (${memories.length})`],
-              ['preds', `Tahminler (${preds.length})`],
-            ] as const
-          ).map(([k, lbl]) => (
-            <button
-              key={k}
-              onClick={() => setAiSubTab(k)}
-              className={`touch-target rounded px-3 py-1 text-xs font-medium ${
-                aiSubTab === k
-                  ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
-                  : 'bg-[var(--subbar)] text-[var(--muted)]'
-              }`}
-            >
-              {lbl}
-            </button>
-          ))}
-        </div>
-        <div className="flex items-center gap-1.5">
-          {llmModels.length > 1 && (
-            <select
-              value={activeModel}
-              onChange={(e) => switchActiveModel(e.target.value)}
-              className="rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] text-[var(--text)]"
-              title="Aktif LLM Modeli"
-            >
-              {llmModels.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
-          )}
-          <button
-            onClick={reflectNow}
-            disabled={sending}
-            className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-[11px] text-[var(--gold)] flex items-center gap-1"
-          >
-            <Brain className="w-3.5 h-3.5" />
-            Kendini Geliştir
-          </button>
-        </div>
-      </div>
-
-      {aiSubTab === 'chat' && (
-        <>
-          <div className="flex flex-wrap gap-1.5 mb-2">
-            <button
-              onClick={() =>
-                sendQuestion(`${selectedSymbol} için anlık kısa durum ve çıkış riski nedir?`, selectedSymbol)
-              }
-              className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-[11px] text-[var(--text)]"
-            >
-              ⚡ Anlık Analiz ({selectedSymbol})
-            </button>
-            <button
-              onClick={() =>
-                sendQuestion('Şu an en hızlı yükselme potansiyeli taşıyan top fırsatları kısaca özetle.')
-              }
-              className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-[11px] text-[var(--text)]"
-            >
-              🔎 Fırsat Tara
-            </button>
+            {onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
+                aria-label="Asistanı kapat"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
-          <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+        </div>
+      ) : (
+        <>
+          {embedded && (
+            <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-[var(--border)]">
+              <div className="flex items-center gap-2 text-xs">
+                <span className="font-bold text-[var(--gold)] tracking-wide">SCANNER AI</span>
+                <span className="text-[11px] font-semibold text-[var(--text)]">{selectedSymbol}</span>
+                {livePrice != null && (
+                  <span className="font-mono text-[11px] text-[var(--green)]">₺{fmtPrice(livePrice)}</span>
+                )}
+              </div>
+              {onClose && (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] p-1 text-[var(--muted)] hover:text-[var(--text)]"
+                  aria-label="Kapat"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  ['chat', 'Sohbet'],
+                  ['memory', `Vektörel Hafıza (${memories.length})`],
+                  ['preds', `Tahminler (${preds.length})`],
+                ] as const
+              ).map(([k, lbl]) => (
+                <button
+                  type="button"
+                  key={k}
+                  onClick={() => setAiSubTab(k)}
+                  className={`touch-target rounded px-3 py-1 text-xs font-medium ${
+                    aiSubTab === k
+                      ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
+                      : 'bg-[var(--subbar)] text-[var(--muted)]'
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5">
+              {!embedded && (
+                <span className="hidden sm:inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] font-semibold text-[var(--text)]">
+                  {selectedSymbol}
+                  {livePrice != null && (
+                    <span className="font-mono text-[var(--green)]">₺{fmtPrice(livePrice)}</span>
+                  )}
+                </span>
+              )}
+              {llmModels.length > 1 && (
+                <select
+                  value={activeModel}
+                  onChange={(e) => switchActiveModel(e.target.value)}
+                  className="rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] text-[var(--text)]"
+                  title="Aktif LLM Modeli"
+                >
+                  {llmModels.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="button"
+                onClick={reflectNow}
+                disabled={sending}
+                className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-[11px] text-[var(--gold)] flex items-center gap-1"
+              >
+                <Brain className="w-3.5 h-3.5" />
+                Kendini Geliştir
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {(floating || aiSubTab === 'chat') && (
+        <>
+          <div className="flex-1 overflow-y-auto overscroll-contain space-y-2.5 pr-1">
             {msgs.map((m, idx) => (
               <div
                 key={idx}
                 className={`rounded-lg px-3 py-2.5 text-xs ${
                   m.role === 'user'
                     ? 'bg-[#F0B90B]/15 text-[var(--text)] ml-8 whitespace-pre-wrap'
-                    : 'bg-[var(--subbar)] text-[var(--text)] mr-4 border border-[var(--border)]'
+                    : 'bg-[var(--subbar)] text-[var(--text)] mr-2 border border-[var(--border)]'
                 }`}
               >
                 {m.role === 'user' ? m.content : <FormattedAiReply text={m.content} />}
               </div>
             ))}
+            {sending && (
+              <div
+                role="status"
+                className="rounded-lg px-3 py-2 text-xs bg-[var(--subbar)] text-[var(--muted)] border border-[var(--border)] mr-8"
+              >
+                Analiz hazırlanıyor…
+              </div>
+            )}
+            <div ref={messagesEndRef} />
           </div>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const q = question;
-              setQuestion('');
-              sendQuestion(q, selectedSymbol);
-            }}
-            className="mt-2 flex items-center gap-2"
-          >
-            <input
-              value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-              placeholder="Kısa analiz sor..."
-              className="flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
-            />
-            <button
-              type="submit"
-              disabled={sending}
-              className="touch-target rounded-md bg-[#F0B90B] px-3.5 py-2 text-xs font-semibold text-[#0B0E11] flex items-center gap-1"
+
+          <div className="mt-2 pt-2 border-t border-[var(--border)] space-y-2">
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              {(
+                [
+                  ['📊 Genel Durum', `${selectedSymbol} için anlık genel durum ve yapı nedir?`, selectedSymbol],
+                  ['🎯 Tahmin Motoru', `${selectedSymbol} için ML 15dk tahmin, olasılıklar ve yön beklentisi nedir?`, selectedSymbol],
+                  ['🧱 Likidite & Duvar', `${selectedSymbol} emir defteri duvarları, spread ve alıcı/satıcı dengesi nasıl?`, selectedSymbol],
+                  ['🛡️ Risk & Çıkış', `${selectedSymbol} için kritik destek, stop seviyesi ve çıkış riski nedir?`, selectedSymbol],
+                  ['🔎 Fırsat Tara', 'Şu an en hızlı yükselme potansiyeli taşıyan top fırsatları kısaca özetle.', undefined],
+                ] as const
+              ).map(([label, prompt, sym]) => (
+                <button
+                  key={label}
+                  type="button"
+                  disabled={sending}
+                  onClick={() => void sendQuestion(prompt, sym)}
+                  className="shrink-0 touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text)] hover:border-[#F0B90B]/60 disabled:opacity-50"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const q = question;
+                setQuestion('');
+                void sendQuestion(q, selectedSymbol);
+              }}
+              className="flex items-center gap-2"
             >
-              <Send className="w-3.5 h-3.5" />
-              Sor
-            </button>
-          </form>
+              <input
+                value={question}
+                onChange={(e) => setQuestion(e.target.value)}
+                placeholder={`${selectedSymbol} hakkında bir soru sor...`}
+                enterKeyHint="send"
+                className="flex-1 min-w-0 rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
+              />
+              <button
+                type="submit"
+                disabled={sending}
+                className="touch-target rounded-md bg-[#F0B90B] px-3.5 py-2 text-xs font-semibold text-[#0B0E11] flex items-center gap-1 disabled:opacity-50"
+              >
+                <Send className="w-3.5 h-3.5" />
+                Gönder
+              </button>
+            </form>
+          </div>
         </>
       )}
 
