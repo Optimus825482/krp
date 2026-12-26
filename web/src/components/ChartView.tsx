@@ -6,6 +6,9 @@ import {
   HistogramSeries,
   LineSeries,
   createChart,
+  type IChartApi,
+  type IPriceLine,
+  type ISeriesApi,
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { Bot, Clock, Eye, EyeOff, Palette, Plus, RotateCcw, Search, Settings2, X, Zap } from 'lucide-react';
@@ -136,6 +139,13 @@ export function ChartView() {
   const [symFocused, setSymFocused] = useState(false);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const volSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const indicatorUpdatersRef = useRef<Array<(cs: KlineCandleDto[]) => void>>([]);
+  const priceLinesRef = useRef<IPriceLine[]>([]);
+  const hasFittedRef = useRef(false);
+  const candlesRef = useRef<KlineCandleDto[]>(candles);
 
   useEffect(() => {
     setSymQuery(symbol);
@@ -199,22 +209,20 @@ export function ChartView() {
     const trMatch = trBalances.find((b) => b.asset.toUpperCase() === base && b.try_value >= 50);
     if (trMatch) {
       const qty = trMatch.free + trMatch.locked;
-      const entry = trMatch.avg_cost && trMatch.avg_cost > 0 ? trMatch.avg_cost : livePx;
+      const entry = trMatch.avg_cost && trMatch.avg_cost > 0 ? trMatch.avg_cost : 0;
       let pnlTry: number | null = null;
       let pnlPct: number | null = null;
-      if (trMatch.avg_cost && trMatch.avg_cost > 0 && livePx > 0) {
-        pnlPct = ((livePx - trMatch.avg_cost) / trMatch.avg_cost) * 100;
-        pnlTry = (livePx - trMatch.avg_cost) * qty;
+      if (entry > 0 && livePx > 0) {
+        pnlPct = ((livePx - entry) / entry) * 100;
+        pnlTry = (livePx - entry) * qty;
       }
-      if (entry > 0) {
-        list.push({
-          source: 'TR',
-          entryPrice: entry,
-          valueTry: trMatch.try_value,
-          pnlTry,
-          pnlPct,
-        });
-      }
+      list.push({
+        source: 'TR',
+        entryPrice: entry,
+        valueTry: trMatch.try_value,
+        pnlTry,
+        pnlPct,
+      });
     }
 
     const paperPos = snapshot?.paper.open_positions.find(
@@ -276,10 +284,46 @@ export function ChartView() {
     return () => window.clearInterval(timer);
   }, [interval]);
 
+  function applyCandleData(cs: KlineCandleDto[]) {
+    const csSeries = candleSeriesRef.current;
+    const vSeries = volSeriesRef.current;
+    const chart = chartRef.current;
+    if (!csSeries || !vSeries || !chart || cs.length === 0) return;
+
+    csSeries.setData(
+      cs.map((c) => ({
+        time: c.time as UTCTimestamp,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+      }))
+    );
+    vSeries.setData(
+      cs.map((c) => ({
+        time: c.time as UTCTimestamp,
+        value: c.volume,
+        color: c.close >= c.open ? 'rgba(14,203,129,0.26)' : 'rgba(246,70,93,0.26)',
+      }))
+    );
+    for (const fn of indicatorUpdatersRef.current) {
+      fn(cs);
+    }
+    if (!hasFittedRef.current) {
+      if (containerRef.current && containerRef.current.clientWidth > 0) {
+        chart.applyOptions({ width: containerRef.current.clientWidth });
+      }
+      chart.timeScale().fitContent();
+      hasFittedRef.current = true;
+    }
+  }
+
   useEffect(() => {
     let alive = true;
+    let first = true;
+    setCandles([]);
     async function load() {
-      setLoading(true);
+      if (first) setLoading(true);
       setErr(null);
       try {
         const [kRes, taRes, trRes] = await Promise.all([
@@ -299,7 +343,10 @@ export function ChartView() {
       } catch (e) {
         if (alive) setErr(e instanceof Error ? e.message : 'Grafik hatası');
       } finally {
-        if (alive) setLoading(false);
+        if (alive && first) {
+          setLoading(false);
+          first = false;
+        }
       }
     }
     load();
@@ -310,9 +357,10 @@ export function ChartView() {
     };
   }, [symbol, interval]);
 
+  // Yapısal grafik yaşam döngüsü: sadece sembol, periyot, tema, indikatör veya stil değişince yeniden kurulur
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || candles.length === 0) return;
+    if (!el) return;
 
     const visiblePanes = indicators.filter((i) => i.visible && i.placement === 'pane');
     const baseHeight = window.innerWidth < 640 ? 290 : 380;
@@ -340,7 +388,6 @@ export function ChartView() {
       rightPriceScale: { borderColor: isLight ? '#DCE1E8' : '#232A35' },
     });
 
-    // Pane 0: Mum + Hacim
     const candleSeries = chart.addSeries(CandlestickSeries, {
       upColor: '#0ECB81',
       downColor: '#F6465D',
@@ -348,18 +395,123 @@ export function ChartView() {
       wickUpColor: '#0ECB81',
       wickDownColor: '#F6465D',
     }, 0);
-    candleSeries.setData(
-      candles.map((c) => ({
-        time: c.time as UTCTimestamp,
-        open: c.open,
-        high: c.high,
-        low: c.low,
-        close: c.close,
-      }))
-    );
 
-    // 50 TL+ Açık Pozisyon Alım Çizgileri
+    const volSeries = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: 'volume' },
+      priceScaleId: '',
+    }, 0);
+    volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
+
+    const updaters: Array<(cs: KlineCandleDto[]) => void> = [];
+
+    // Pane 0 Overlays
+    for (const ind of indicators.filter((i) => i.visible && i.placement === 'overlay')) {
+      if (ind.kind === 'ema') {
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, 0);
+        updaters.push((cs) => s.setData(calcEma(cs, ind.period)));
+      } else if (ind.kind === 'sma') {
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, 0);
+        updaters.push((cs) => s.setData(calcSma(cs, ind.period)));
+      } else if (ind.kind === 'vwap') {
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: 'VWAP' }, 0);
+        updaters.push((cs) => s.setData(calcVwap(cs)));
+      } else if (ind.kind === 'bb') {
+        const su = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: `${formatIndicatorTitle(ind)} Üst` }, 0);
+        const sm = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, lineStyle: 2 }, 0);
+        const sl = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1 }, 0);
+        updaters.push((cs) => {
+          const bb = calcBollinger(cs, ind.period, ind.mult ?? 2);
+          su.setData(bb.upper);
+          sm.setData(bb.middle);
+          sl.setData(bb.lower);
+        });
+      }
+    }
+
+    // Alt Paneler (Pane 1..N)
+    visiblePanes.forEach((ind, idx) => {
+      const paneIdx = idx + 1;
+      if (ind.kind === 'rsi') {
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
+        s.createPriceLine({ price: 70, color: 'rgba(246,70,93,0.45)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
+        s.createPriceLine({ price: 30, color: 'rgba(14,203,129,0.45)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
+        updaters.push((cs) => s.setData(calcRsi(cs, ind.period)));
+      } else if (ind.kind === 'macd') {
+        const h = chart.addSeries(HistogramSeries, { title: formatIndicatorTitle(ind) }, paneIdx);
+        const ml = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1 }, paneIdx);
+        const sl = chart.addSeries(LineSeries, { color: ind.color2 ?? '#F97316', lineWidth: 1 }, paneIdx);
+        updaters.push((cs) => {
+          const m = calcMacd(cs, ind.period, ind.period2 ?? 26, ind.period3 ?? 9);
+          h.setData(m.hist);
+          ml.setData(m.macd);
+          sl.setData(m.signal);
+        });
+      } else if (ind.kind === 'stoch') {
+        const sk = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
+        const sd = chart.addSeries(LineSeries, { color: ind.color2 ?? '#F0B90B', lineWidth: 1 }, paneIdx);
+        sk.createPriceLine({ price: 80, color: 'rgba(246,70,93,0.4)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
+        sk.createPriceLine({ price: 20, color: 'rgba(14,203,129,0.4)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
+        updaters.push((cs) => {
+          const st = calcStoch(cs, ind.period, ind.period2 ?? 3);
+          sk.setData(st.k);
+          sd.setData(st.d);
+        });
+      } else if (ind.kind === 'adx') {
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
+        s.createPriceLine({ price: 25, color: 'rgba(240,185,11,0.5)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
+        updaters.push((cs) => s.setData(calcAdx(cs, ind.period)));
+      } else if (ind.kind === 'atr') {
+        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
+        updaters.push((cs) => s.setData(calcAtrPct(cs, ind.period)));
+      }
+    });
+
+    chartRef.current = chart;
+    candleSeriesRef.current = candleSeries;
+    volSeriesRef.current = volSeries;
+    indicatorUpdatersRef.current = updaters;
+    priceLinesRef.current = [];
+    hasFittedRef.current = false;
+
+    if (candlesRef.current.length > 0) {
+      applyCandleData(candlesRef.current);
+    }
+
+    const ro = new ResizeObserver(() => {
+      if (containerRef.current) chart.applyOptions({ width: containerRef.current.clientWidth });
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      chartRef.current = null;
+      candleSeriesRef.current = null;
+      volSeriesRef.current = null;
+      indicatorUpdatersRef.current = [];
+      priceLinesRef.current = [];
+      chart.remove();
+    };
+  }, [symbol, interval, theme, indicators, chartStyle]);
+
+  // 15 sn canlı mum güncellemesi: kullanıcının sol/sağ kaydırma ve zoom pozisyonunu bozmaz
+  useEffect(() => {
+    candlesRef.current = candles;
+    applyCandleData(candles);
+  }, [candles]);
+
+  // 50 TL+ Açık Pozisyon Alım Çizgileri: sadece çizgileri günceller, grafiği sıfırlamaz
+  useEffect(() => {
+    const series = candleSeriesRef.current;
+    if (!series) return;
+    for (const line of priceLinesRef.current) {
+      try {
+        series.removePriceLine(line);
+      } catch {
+        // ignore
+      }
+    }
+    priceLinesRef.current = [];
     for (const pos of activePositions) {
+      if (!(pos.entryPrice > 0)) continue;
       const col =
         pos.pnlTry == null
           ? '#F0B90B'
@@ -370,7 +522,7 @@ export function ChartView() {
         pos.pnlPct != null && pos.pnlTry != null
           ? ` (${pos.pnlPct >= 0 ? '+' : ''}${pos.pnlPct.toFixed(2)}% / ${pos.pnlTry >= 0 ? '+' : ''}${pos.pnlTry.toFixed(0)} TL)`
           : '';
-      candleSeries.createPriceLine({
+      const line = series.createPriceLine({
         price: pos.entryPrice,
         color: col,
         lineWidth: 2,
@@ -378,88 +530,9 @@ export function ChartView() {
         axisLabelVisible: true,
         title: `${pos.source} ALIM · ${pos.valueTry.toFixed(0)} TL${pnlStr}`,
       });
+      priceLinesRef.current.push(line);
     }
-
-    const volSeries = chart.addSeries(HistogramSeries, {
-      priceFormat: { type: 'volume' },
-      priceScaleId: '',
-    }, 0);
-    volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
-    volSeries.setData(
-      candles.map((c) => ({
-        time: c.time as UTCTimestamp,
-        value: c.volume,
-        color: c.close >= c.open ? 'rgba(14,203,129,0.26)' : 'rgba(246,70,93,0.26)',
-      }))
-    );
-
-    // Pane 0 Overlays
-    for (const ind of indicators.filter((i) => i.visible && i.placement === 'overlay')) {
-      if (ind.kind === 'ema') {
-        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, 0);
-        s.setData(calcEma(candles, ind.period));
-      } else if (ind.kind === 'sma') {
-        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, 0);
-        s.setData(calcSma(candles, ind.period));
-      } else if (ind.kind === 'vwap') {
-        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: 'VWAP' }, 0);
-        s.setData(calcVwap(candles));
-      } else if (ind.kind === 'bb') {
-        const bb = calcBollinger(candles, ind.period, ind.mult ?? 2);
-        const su = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: `${formatIndicatorTitle(ind)} Üst` }, 0);
-        const sm = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, lineStyle: 2 }, 0);
-        const sl = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1 }, 0);
-        su.setData(bb.upper);
-        sm.setData(bb.middle);
-        sl.setData(bb.lower);
-      }
-    }
-
-    // Alt Paneler (Pane 1..N)
-    visiblePanes.forEach((ind, idx) => {
-      const paneIdx = idx + 1;
-      if (ind.kind === 'rsi') {
-        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
-        s.setData(calcRsi(candles, ind.period));
-        s.createPriceLine({ price: 70, color: 'rgba(246,70,93,0.45)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
-        s.createPriceLine({ price: 30, color: 'rgba(14,203,129,0.45)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
-      } else if (ind.kind === 'macd') {
-        const m = calcMacd(candles, ind.period, ind.period2 ?? 26, ind.period3 ?? 9);
-        const h = chart.addSeries(HistogramSeries, { title: formatIndicatorTitle(ind) }, paneIdx);
-        h.setData(m.hist);
-        const ml = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1 }, paneIdx);
-        ml.setData(m.macd);
-        const sl = chart.addSeries(LineSeries, { color: ind.color2 ?? '#F97316', lineWidth: 1 }, paneIdx);
-        sl.setData(m.signal);
-      } else if (ind.kind === 'stoch') {
-        const st = calcStoch(candles, ind.period, ind.period2 ?? 3);
-        const sk = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
-        sk.setData(st.k);
-        const sd = chart.addSeries(LineSeries, { color: ind.color2 ?? '#F0B90B', lineWidth: 1 }, paneIdx);
-        sd.setData(st.d);
-        sk.createPriceLine({ price: 80, color: 'rgba(246,70,93,0.4)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
-        sk.createPriceLine({ price: 20, color: 'rgba(14,203,129,0.4)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
-      } else if (ind.kind === 'adx') {
-        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
-        s.setData(calcAdx(candles, ind.period));
-        s.createPriceLine({ price: 25, color: 'rgba(240,185,11,0.5)', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '' });
-      } else if (ind.kind === 'atr') {
-        const s = chart.addSeries(LineSeries, { color: ind.color, lineWidth: 1, title: formatIndicatorTitle(ind) }, paneIdx);
-        s.setData(calcAtrPct(candles, ind.period));
-      }
-    });
-
-    chart.timeScale().fitContent();
-
-    const ro = new ResizeObserver(() => {
-      if (containerRef.current) chart.applyOptions({ width: containerRef.current.clientWidth });
-    });
-    ro.observe(el);
-    return () => {
-      ro.disconnect();
-      chart.remove();
-    };
-  }, [candles, theme, indicators, chartStyle, activePositions]);
+  }, [activePositions, symbol, interval, theme, indicators, chartStyle]);
 
   async function quickRotate() {
     setActionMsg('Rotasyon emri gönderiliyor...');

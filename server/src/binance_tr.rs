@@ -267,22 +267,10 @@ pub async fn fetch_account_summary(
             balances.sort_by(|a, b| b.try_value.partial_cmp(&a.try_value).unwrap());
             for b in &mut balances {
                 if b.asset != "TRY" && b.try_value >= 50.0 {
-                    if let Ok(trades) = list_recent_trades(client, api_key, api_secret, &b.asset).await {
-                        let mut sum_qty = 0.0;
-                        let mut sum_quote = 0.0;
-                        for t in trades {
-                            if t.side == "ALIŞ" && t.executed_qty > 0.0 && t.quote_qty > 0.0 {
-                                sum_qty += t.executed_qty;
-                                sum_quote += t.quote_qty;
-                                if sum_qty >= (b.free + b.locked) * 0.98 {
-                                    break;
-                                }
-                            }
-                        }
-                        if sum_qty > 0.0 {
-                            b.avg_cost = Some(sum_quote / sum_qty);
-                        }
-                    }
+                    let held_qty = b.free + b.locked;
+                    b.avg_cost =
+                        compute_avg_entry_cost(client, api_key, api_secret, &b.asset, held_qty)
+                            .await;
                 }
             }
             let open_orders = list_open_orders(client, api_key, api_secret, None)
@@ -348,6 +336,144 @@ pub async fn list_open_orders(
     Ok(out)
 }
 
+fn parse_json_f64(v: Option<&Value>) -> f64 {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn compute_avg_cost_from_fills(
+    fills: &mut [(i64, bool, f64, f64)],
+    held_qty: f64,
+) -> Option<f64> {
+    if held_qty <= 0.0 || fills.is_empty() {
+        return None;
+    }
+    fills.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut rem = held_qty;
+    let mut sum_q = 0.0;
+    let mut sum_c = 0.0;
+    for &(_ts, is_buy, qty, quote_total) in fills.iter() {
+        if !is_buy || qty <= 0.0 || quote_total <= 0.0 {
+            continue;
+        }
+        let take = qty.min(rem);
+        let unit_price = quote_total / qty;
+        sum_q += take;
+        sum_c += take * unit_price;
+        rem -= take;
+        if rem <= held_qty * 0.001 {
+            break;
+        }
+    }
+    if sum_q > 0.0 {
+        Some(sum_c / sum_q)
+    } else {
+        None
+    }
+}
+
+async fn compute_avg_entry_cost(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    asset: &str,
+    held_qty: f64,
+) -> Option<f64> {
+    if held_qty <= 0.0 {
+        return None;
+    }
+    let tr_sym = to_tr_symbol(asset);
+
+    // 1) Birincil kaynak: gerçekleşen trade fill'leri (/open/v1/orders/trades)
+    if let Ok(v) = signed_request(
+        client,
+        api_key,
+        api_secret,
+        false,
+        "/open/v1/orders/trades",
+        &[("symbol", tr_sym.clone()), ("limit", "50".to_string())],
+    )
+    .await
+    {
+        let arr_opt = v
+            .pointer("/data/list")
+            .and_then(|x| x.as_array())
+            .or_else(|| v.get("data").and_then(|x| x.as_array()));
+        if let Some(arr) = arr_opt {
+            let mut fills: Vec<(i64, bool, f64, f64)> = Vec::with_capacity(arr.len());
+            for item in arr {
+                let ts = item
+                    .get("time")
+                    .or_else(|| item.get("tradeTime"))
+                    .or_else(|| item.get("id"))
+                    .and_then(|x| {
+                        x.as_i64()
+                            .or_else(|| x.as_str().and_then(|s| s.parse::<i64>().ok()))
+                    })
+                    .unwrap_or(0);
+                let is_buy = item
+                    .get("isBuyer")
+                    .and_then(|x| x.as_bool().or_else(|| x.as_i64().map(|n| n == 1)))
+                    .unwrap_or_else(|| {
+                        item.get("side")
+                            .and_then(|s| {
+                                s.as_i64()
+                                    .map(|n| n == 0)
+                                    .or_else(|| s.as_str().map(|st| st.eq_ignore_ascii_case("BUY")))
+                            })
+                            .unwrap_or(false)
+                    });
+                let qty = parse_json_f64(item.get("qty"));
+                let price = parse_json_f64(item.get("price"));
+                let raw_quote = parse_json_f64(item.get("quoteQty"));
+                let quote = if raw_quote > 0.0 { raw_quote } else { qty * price };
+                fills.push((ts, is_buy, qty, quote));
+            }
+            if let Some(avg) = compute_avg_cost_from_fills(&mut fills, held_qty) {
+                return Some(avg);
+            }
+        }
+    }
+
+    // 2) Yedek kaynak: son emirler (/open/v1/orders)
+    if let Ok(v) = signed_request(
+        client,
+        api_key,
+        api_secret,
+        false,
+        "/open/v1/orders",
+        &[("symbol", tr_sym), ("limit", "30".to_string())],
+    )
+    .await
+    {
+        if let Some(arr) = v.pointer("/data/list").and_then(|x| x.as_array()) {
+            let mut fills: Vec<(i64, bool, f64, f64)> = Vec::with_capacity(arr.len());
+            for o in arr {
+                let ts = o
+                    .get("createTime")
+                    .or_else(|| o.get("orderId"))
+                    .and_then(|x| {
+                        x.as_i64()
+                            .or_else(|| x.as_str().and_then(|s| s.parse::<i64>().ok()))
+                    })
+                    .unwrap_or(0);
+                let is_buy = o.get("side").and_then(|x| x.as_i64()).unwrap_or(-1) == 0;
+                let qty = parse_json_f64(o.get("executedQty"));
+                let price = parse_json_f64(o.get("price"));
+                let raw_quote = parse_json_f64(o.get("executedQuoteQty"));
+                let quote = if raw_quote > 0.0 { raw_quote } else { qty * price };
+                fills.push((ts, is_buy, qty, quote));
+            }
+            return compute_avg_cost_from_fills(&mut fills, held_qty);
+        }
+    }
+
+    None
+}
+
 pub async fn list_recent_trades(
     client: &reqwest::Client,
     api_key: &str,
@@ -367,7 +493,7 @@ pub async fn list_recent_trades(
         &[("symbol", tr_sym), ("limit", "25".to_string())],
     )
     .await?;
-    let mut out = Vec::new();
+    let mut rows: Vec<(i64, TrTradeRecord)> = Vec::new();
     if let Some(arr) = v.pointer("/data/list").and_then(|x| x.as_array()) {
         for o in arr {
             let order_id = o
@@ -403,19 +529,23 @@ pub async fn list_recent_trades(
                 _ => "AÇIK",
             }
             .to_string();
-            out.push(TrTradeRecord {
-                order_id,
-                symbol: sym,
-                side,
-                price: pf("price"),
-                executed_qty: pf("executedQty"),
-                quote_qty: pf("executedQuoteQty"),
-                status,
-                time_wall,
-            });
+            rows.push((
+                ts_ms,
+                TrTradeRecord {
+                    order_id,
+                    symbol: sym,
+                    side,
+                    price: pf("price"),
+                    executed_qty: pf("executedQty"),
+                    quote_qty: pf("executedQuoteQty"),
+                    status,
+                    time_wall,
+                },
+            ));
         }
     }
-    Ok(out)
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(rows.into_iter().map(|(_, r)| r).collect())
 }
 
 pub async fn market_buy(
@@ -666,4 +796,28 @@ pub async fn quick_rotate_buy(
         spend,
         if sold.is_empty() { "yok".to_string() } else { sold.join(", ") }
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_avg_cost_from_fills;
+
+    #[test]
+    fn avg_cost_uses_newest_fills_descending() {
+        let mut fills = vec![
+            (1000, true, 100.0, 100.0), // eski ucuz alım (1.0)
+            (2000, true, 50.0, 100.0),  // yeni alım (2.0)
+        ];
+        let avg = compute_avg_cost_from_fills(&mut fills, 50.0).unwrap();
+        assert!((avg - 2.0).abs() < 1e-6);
+
+        let mut partial = vec![
+            (1500, true, 100.0, 150.0), // 1.5
+            (2000, true, 30.0, 60.0),   // 2.0
+            (2500, false, 10.0, 22.0),  // satış sayılmamalı
+        ];
+        let avg2 = compute_avg_cost_from_fills(&mut partial, 50.0).unwrap();
+        // 30 * 2.0 + 20 * 1.5 = 90 / 50 = 1.8
+        assert!((avg2 - 1.8).abs() < 1e-6);
+    }
 }
