@@ -687,7 +687,7 @@ pub fn qualifies_for_entry(row: &OpportunityRow) -> bool {
         && row.pred_15m_up > row.pred_15m_dn
         && (row.short_liq_usdt >= 250.0
             || (c5 >= 0.50 && c1 > 0.0 && row.pred_15m_fast >= 0.10));
-    let is_liq_catalyst = row.short_liq_usdt >= 1_200.0
+    let is_liq_catalyst = row.short_liq_usdt >= 2_500.0
         && row.short_liq_usdt <= 7_500.0
         && row.final_score >= 46.0
         && c5 >= 0.20
