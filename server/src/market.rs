@@ -8,7 +8,7 @@ use crate::vector_memory::{self, MemoryItem};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{broadcast, RwLock};
 
 #[derive(Debug, Clone, Serialize)]
@@ -629,4 +629,41 @@ pub async fn fetch_klines(
         });
     }
     Ok(out)
+}
+
+pub async fn fetch_all_try_symbols(client: &reqwest::Client) -> Vec<String> {
+    static CACHE: OnceLock<RwLock<(i64, Vec<String>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new((0, Vec::new())));
+    let now = chrono::Utc::now().timestamp();
+    {
+        let g = cache.read().await;
+        if !g.1.is_empty() && now - g.0 < 600 {
+            return g.1.clone();
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct PriceItem {
+        symbol: String,
+    }
+    if let Ok(resp) = client
+        .get("https://api.binance.com/api/v3/ticker/price")
+        .send()
+        .await
+    {
+        if let Ok(items) = resp.json::<Vec<PriceItem>>().await {
+            let mut syms: Vec<String> = items
+                .into_iter()
+                .map(|p| p.symbol)
+                .filter(|s| s.ends_with("TRY"))
+                .collect();
+            syms.sort();
+            syms.dedup();
+            if !syms.is_empty() {
+                *cache.write().await = (now, syms.clone());
+                return syms;
+            }
+        }
+    }
+    cache.read().await.1.clone()
 }

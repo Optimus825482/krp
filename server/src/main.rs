@@ -70,6 +70,7 @@ async fn main() {
 
     let protected_api = Router::new()
         .route("/api/opportunities", get(api_opportunities))
+        .route("/api/symbols", get(api_symbols))
         .route("/api/klines", get(api_klines))
         .route("/api/ta", get(api_ta))
         .route("/api/paper", get(api_paper))
@@ -196,6 +197,23 @@ async fn api_auth_logout() -> impl IntoResponse {
 
 async fn api_opportunities(State(st): State<ServerState>) -> Json<market::MarketSnapshotDto> {
     Json(st.rt.latest.read().await.clone())
+}
+
+async fn api_symbols(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    let mut syms = market::fetch_all_try_symbols(&st.rt.client).await;
+    if syms.is_empty() {
+        syms = st
+            .rt
+            .latest
+            .read()
+            .await
+            .rows
+            .iter()
+            .map(|r| r.symbol.clone())
+            .collect();
+        syms.sort();
+    }
+    Json(serde_json::json!({ "symbols": syms }))
 }
 
 #[derive(Deserialize)]

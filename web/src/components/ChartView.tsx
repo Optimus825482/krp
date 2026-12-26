@@ -8,7 +8,7 @@ import {
   createChart,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import { Bot, Clock, Eye, EyeOff, Palette, Plus, RotateCcw, Settings2, X, Zap } from 'lucide-react';
+import { Bot, Clock, Eye, EyeOff, Palette, Plus, RotateCcw, Search, Settings2, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
 import type { KlineCandleDto } from '../types';
 import {
@@ -131,7 +131,53 @@ export function ChartView() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [chartStyle, setChartStyle] = useState<ChartStyleConfig>(() => loadChartStyle());
   const [countdown, setCountdown] = useState(() => formatCountdown(INTERVAL_SEC['5m']));
+  const [allSymbols, setAllSymbols] = useState<string[]>([]);
+  const [symQuery, setSymQuery] = useState(symbol);
+  const [symFocused, setSymFocused] = useState(false);
+  const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setSymQuery(symbol);
+  }, [symbol]);
+
+  useEffect(() => {
+    fetch('/api/symbols')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && Array.isArray(d.symbols)) setAllSymbols(d.symbols);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (searchWrapRef.current && !searchWrapRef.current.contains(e.target as Node)) {
+        setSymFocused(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  const mergedSymbols = useMemo(() => {
+    const set = new Set<string>(allSymbols);
+    for (const r of snapshot?.rows ?? []) set.add(r.symbol);
+    set.add(symbol);
+    return Array.from(set).sort();
+  }, [allSymbols, snapshot, symbol]);
+
+  const suggestions = useMemo(() => {
+    const q = symQuery.trim().toUpperCase();
+    if (q.length < 2) return [];
+    const starts: string[] = [];
+    const contains: string[] = [];
+    for (const s of mergedSymbols) {
+      if (s.startsWith(q)) starts.push(s);
+      else if (s.includes(q)) contains.push(s);
+    }
+    return [...starts, ...contains].slice(0, 25);
+  }, [symQuery, mergedSymbols]);
 
   const row = useMemo(
     () => snapshot?.rows.find((r) => r.symbol === symbol),
@@ -430,20 +476,82 @@ export function ChartView() {
 
   return (
     <div className="space-y-3">
-      {/* Üst Sembol & Periyot Barı */}
+      {/* Üst Sembol SearchBox & Periyot Barı */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
         <div className="flex items-center gap-2">
-          <select
-            value={symbol}
-            onChange={(e) => openChart(e.target.value)}
-            className="rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm font-semibold text-[var(--text)]"
-          >
-            {(snapshot?.rows ?? [{ symbol }]).slice(0, 60).map((r) => (
-              <option key={r.symbol} value={r.symbol}>
-                {r.symbol}
-              </option>
-            ))}
-          </select>
+          <div ref={searchWrapRef} className="relative w-44 sm:w-52">
+            <div className="flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 focus-within:border-[#F0B90B]">
+              <Search className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+              <input
+                value={symQuery}
+                onFocus={() => {
+                  setSymFocused(true);
+                  if (symQuery === symbol) setSymQuery('');
+                }}
+                onChange={(e) => {
+                  setSymQuery(e.target.value.toUpperCase());
+                  setSymFocused(true);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && suggestions.length > 0) {
+                    e.preventDefault();
+                    openChart(suggestions[0]);
+                    setSymFocused(false);
+                  } else if (e.key === 'Escape') {
+                    setSymQuery(symbol);
+                    setSymFocused(false);
+                  }
+                }}
+                placeholder="Sembol ara (2+ harf)..."
+                enterKeyHint="search"
+                className="w-full bg-transparent text-sm font-semibold text-[var(--text)] outline-none placeholder:text-[var(--muted)] placeholder:font-normal"
+              />
+              {symQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSymQuery('');
+                    setSymFocused(true);
+                  }}
+                  className="text-[var(--muted)] hover:text-[var(--text)]"
+                  aria-label="Temizle"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {symFocused && symQuery.trim().length >= 2 && (
+              <div className="absolute left-0 right-0 top-full mt-1 z-40 max-h-64 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-xl">
+                {suggestions.length === 0 ? (
+                  <div className="px-3 py-2 text-xs text-[var(--muted)]">Eşleşen sembol yok</div>
+                ) : (
+                  suggestions.map((sym) => {
+                    const info = snapshot?.rows.find((r) => r.symbol === sym);
+                    return (
+                      <button
+                        key={sym}
+                        type="button"
+                        onClick={() => {
+                          openChart(sym);
+                          setSymQuery(sym);
+                          setSymFocused(false);
+                        }}
+                        className="hover-row w-full px-3 py-2 text-left text-xs flex items-center justify-between border-b border-[var(--border)]/50 last:border-0"
+                      >
+                        <span className="font-semibold text-[var(--text)]">{sym}</span>
+                        {info && (
+                          <span className="font-mono text-[11px] text-[var(--muted)]">
+                            {info.last_price.toFixed(info.last_price >= 1 ? 4 : 6)}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
           {row && (
             <span className="font-mono text-sm font-semibold text-[var(--text)]">
               {row.last_price.toFixed(row.last_price >= 1 ? 4 : 6)}
