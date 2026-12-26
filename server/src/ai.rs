@@ -75,7 +75,8 @@ pub async fn ask_scanner_ai(
     question: &str,
     context_summary: &str,
 ) -> String {
-    let user_msg = if let Some(sym) = symbol {
+    let clean_sym = symbol.map(str::trim).filter(|s| !s.is_empty());
+    let user_msg = if let Some(sym) = clean_sym {
         format!("[{sym}] {question}")
     } else {
         question.to_string()
@@ -85,13 +86,13 @@ pub async fn ask_scanner_ai(
         let _ = sqlx::query(
             "INSERT INTO ai_messages (role, symbol, content) VALUES ('user', $1, $2)",
         )
-        .bind(symbol)
+        .bind(clean_sym)
         .bind(&user_msg)
         .execute(p)
         .await;
     }
 
-    let recalled = vector_memory::recall_layered(mem_cache, question, symbol, 5).await;
+    let recalled = vector_memory::recall_layered(mem_cache, question, clean_sym, 5).await;
     let mem_block = if recalled.is_empty() {
         "Kayıtlı vektörel ders yok.".to_string()
     } else {
@@ -104,7 +105,7 @@ pub async fn ask_scanner_ai(
 
     let reply = if !settings.llm_api_key.trim().is_empty() {
         let url = normalize_chat_url(&settings.llm_base_url);
-        let sys = "Sen Crypto Scanner Pro'nun kısa ve net Türkçe piyasa analistisin. Her madde en fazla 1-2 kısa cümle olsun, yanıtı asla yarım bırakma. Yanıtını tam ve kesilmeden şu yapılandırılmış formatta ver:\nBaşlık satırı (Sembol — Kısa Durum)\n- Yön: ...\n- Likidite/Duvar: ...\n- Risk/Çıkış: ...\n- ML & Hafıza: ...\n- Net Karar: ...";
+        let sys = "Sen Crypto Scanner Pro'nun kısa ve net Türkçe piyasa analistisin. Her madde en fazla 1-2 kısa cümle olsun, yanıtı asla yarım bırakma. Eğer soru genel piyasa/fırsat taraması ise başlıkta 'GENEL PİYASA — ...' yaz. Yanıtını tam ve kesilmeden şu yapılandırılmış formatta ver:\nBaşlık satırı (Sembol veya GENEL PİYASA — Kısa Durum)\n- Yön: ...\n- Likidite/Duvar: ...\n- Risk/Çıkış: ...\n- ML & Hafıza: ...\n- Net Karar: ...";
         let prompt = format!(
             "Katmanlı Vektörel Hafıza:\n{mem_block}\n\nCanlı Piyasa & TA & ML Özeti:\n{context_summary}\n\nSoru: {user_msg}"
         );
@@ -144,13 +145,13 @@ pub async fn ask_scanner_ai(
         let _ = sqlx::query(
             "INSERT INTO ai_messages (role, symbol, content) VALUES ('assistant', $1, $2)",
         )
-        .bind(symbol)
+        .bind(clean_sym)
         .bind(&reply)
         .execute(p)
         .await;
     }
 
-    if let Some(sym) = symbol {
+    if let Some(sym) = clean_sym {
         if entry_price > 0.0 {
             vector_memory::record_prediction(
                 pool,
@@ -262,4 +263,11 @@ pub async fn load_recent_messages(pool: Option<&PgPool>) -> Vec<AiMessageItem> {
                 .to_string(),
         })
         .collect()
+}
+
+pub async fn clear_messages(pool: Option<&PgPool>) {
+    let Some(p) = pool else {
+        return;
+    };
+    let _ = sqlx::query("DELETE FROM ai_messages").execute(p).await;
 }

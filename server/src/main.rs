@@ -111,7 +111,7 @@ async fn main() {
         .route("/api/tr/smart-stops", get(api_tr_smart_stops))
         .route("/api/tr/smart-stops/arm", post(api_tr_smart_stops_arm))
         .route("/api/tr/smart-stops/cancel", post(api_tr_smart_stops_cancel))
-        .route("/api/ai/messages", get(api_ai_messages))
+        .route("/api/ai/messages", get(api_ai_messages).delete(api_ai_clear))
         .route("/api/ai/ask", post(api_ai_ask))
         .route("/api/ai/reflect", post(api_ai_reflect))
         .route("/api/memory", get(api_memory_list).post(api_memory_add))
@@ -1322,6 +1322,11 @@ async fn api_ai_messages(State(st): State<ServerState>) -> Json<Vec<ai::AiMessag
     Json(ai::load_recent_messages(st.rt.pool.as_ref()).await)
 }
 
+async fn api_ai_clear(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    ai::clear_messages(st.rt.pool.as_ref()).await;
+    Json(serde_json::json!({ "ok": true }))
+}
+
 #[derive(Deserialize)]
 struct AiAskReq {
     symbol: Option<String>,
@@ -1334,71 +1339,114 @@ async fn api_ai_ask(
 ) -> Json<serde_json::Value> {
     let snap = st.rt.latest.read().await.clone();
     let s = st.rt.settings.read().await.clone();
-    let sym_row = req
+    let all_prices = st.rt.last_all_prices.read().await.clone();
+    let mut target_sym = req
         .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_uppercase());
+    if target_sym.is_none() {
+        let q_up = req.question.to_uppercase();
+        target_sym = all_prices
+            .keys()
+            .filter(|k| k.ends_with("TRY") && k.len() >= 5)
+            .filter(|k| q_up.contains(k.as_str()))
+            .max_by_key(|k| k.len())
+            .cloned();
+    }
+
+    let sym_row = target_sym
         .as_deref()
         .and_then(|sym| snap.rows.iter().find(|r| r.symbol.eq_ignore_ascii_case(sym)));
 
     let mut ctx_parts = vec![format!(
-        "Tarama {} | {} parite | ELİT:{} HIZLI:{} | Toplam ShortLiq:${:.0}",
+        "Tarama {} | {} parite ({} canlı fiyat) | ELİT:{} HIZLI:{} | Toplam ShortLiq:${:.0}",
         snap.scanned_at_wall,
         snap.total_symbols,
+        all_prices.len(),
         snap.elite_count,
         snap.fast_count,
         snap.total_short_liq_usdt
     )];
 
-    if let Some(r) = sym_row {
-        ctx_parts.push(format!(
-            "Seçili {}: Fiyat:{:.4} 1dk:{:+.2}% 5dk:{:+.2}% Skor:{:.0} ({}) ML15:{:+.2}% (Up:%{:.0}/Dn:%{:.0}/Rev:%{:.0}) Liq:${:.0}",
-            r.symbol,
-            r.last_price,
-            r.chg_1m.unwrap_or(0.0),
-            r.chg_5m.unwrap_or(0.0),
-            r.final_score,
-            r.tier,
-            r.pred_15m_pct,
-            r.pred_15m_up * 100.0,
-            r.pred_15m_dn * 100.0,
-            r.pred_15m_rev * 100.0,
-            r.short_liq_usdt
-        ));
-        if let Ok(candles) = market::fetch_klines(&st.rt.client, &r.symbol, "5m", 60).await {
-            if let Some(ta_s) = ta::compute_ta(&candles) {
+    let mut entry_px = sym_row.map(|r| r.last_price).unwrap_or(0.0);
+    let pred_pct = sym_row.map(|r| r.pred_15m_pct).unwrap_or(0.0);
+
+    if let Some(sym) = target_sym.as_deref() {
+        if let Some(r) = sym_row {
+            ctx_parts.push(format!(
+                "Seçili {}: Fiyat:{:.4} 1dk:{:+.2}% 5dk:{:+.2}% Skor:{:.0} ({}) ML15:{:+.2}% (Up:%{:.0}/Dn:%{:.0}/Rev:%{:.0}) Liq:${:.0}",
+                r.symbol,
+                r.last_price,
+                r.chg_1m.unwrap_or(0.0),
+                r.chg_5m.unwrap_or(0.0),
+                r.final_score,
+                r.tier,
+                r.pred_15m_pct,
+                r.pred_15m_up * 100.0,
+                r.pred_15m_dn * 100.0,
+                r.pred_15m_rev * 100.0,
+                r.short_liq_usdt
+            ));
+        } else {
+            if let Some(&px) = all_prices.get(sym) {
+                entry_px = px;
+                ctx_parts.push(format!("Seçili {} (genel evren): Anlık Fiyat:{:.4}", sym, px));
+            }
+            if let Some(ts) = st.rt.last_all_snapshots.read().await.get(sym) {
                 ctx_parts.push(format!(
-                    "TA(5m): RSI:{:.1} ADX:{:.1} Ribbon:{} BB:{:.2} distVWAP:{:+.2}% ATR:{:.2}%",
-                    ta_s.rsi14, ta_s.adx14, ta_s.ribbon, ta_s.bb_pos, ta_s.dist_vwap_pct, ta_s.atr14_pct
+                    "Snapshot {}: 24s:{:+.2}% Skor:{:.0} RSI:{:.1} ADX:{:.1} Taker:%{:.0}",
+                    sym, ts.ch24, ts.score, ts.rsi14, ts.adx14, ts.taker_buy_pct_last
                 ));
             }
         }
-        if let Some(ob) = ta::fetch_orderbook_walls(&st.rt.client, &r.symbol).await {
+        if let Ok(candles) = market::fetch_klines(&st.rt.client, sym, "5m", 60).await {
+            if let Some(ta_s) = ta::compute_ta(&candles) {
+                if entry_px <= 0.0 {
+                    entry_px = ta_s.last_close;
+                }
+                ctx_parts.push(format!(
+                    "TA(5m): Fiyat:{:.4} RSI:{:.1} ADX:{:.1} Ribbon:{} BB:{:.2} distVWAP:{:+.2}% ATR:{:.2}%",
+                    ta_s.last_close, ta_s.rsi14, ta_s.adx14, ta_s.ribbon, ta_s.bb_pos, ta_s.dist_vwap_pct, ta_s.atr14_pct
+                ));
+            }
+        }
+        if let Some(ob) = ta::fetch_orderbook_walls(&st.rt.client, sym).await {
             ctx_parts.push(format!(
                 "Defter: Spread:{:.3}% Dengesizlik:{:+.1}% BidTop:{:.0}TL AskTop:{:.0}TL",
                 ob.spread_pct, ob.imbalance_pct, ob.bid_total_try, ob.ask_total_try
             ));
         }
     } else {
-        for r in snap.rows.iter().take(5) {
+        for r in snap.rows.iter().take(8) {
             ctx_parts.push(format!(
-                "{} ({}) Skor:{:.0} 5dk:{:+.2}% ML15:{:+.2}% Liq:${:.0}",
+                "{} ({}) Fiyat:{:.4} Skor:{:.0} 1dk:{:+.2}% 5dk:{:+.2}% ML15:{:+.2}% Liq:${:.0}",
                 r.symbol,
                 r.tier,
+                r.last_price,
                 r.final_score,
+                r.chg_1m.unwrap_or(0.0),
                 r.chg_5m.unwrap_or(0.0),
                 r.pred_15m_pct,
                 r.short_liq_usdt
             ));
         }
+        ctx_parts.push(format!(
+            "Paper 10K: Nakit:{:.0}TL Açık:{} Bakiye:{:.0}TL K/Z:{:+.2}TL",
+            snap.paper.cash_try,
+            snap.paper.open_positions.len(),
+            snap.paper.total_equity_try,
+            snap.paper.total_pnl_try
+        ));
     }
 
-    let entry_px = sym_row.map(|r| r.last_price).unwrap_or(0.0);
-    let pred_pct = sym_row.map(|r| r.pred_15m_pct).unwrap_or(0.0);
     let reply = ai::ask_scanner_ai(
         &st.rt.client,
         st.rt.pool.as_ref(),
         &st.rt.mem_cache,
         &s,
-        req.symbol.as_deref(),
+        target_sym.as_deref(),
         entry_px,
         pred_pct,
         &req.question,

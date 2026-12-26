@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Bot, Brain, RefreshCw, Send, Trash2, X } from 'lucide-react';
+import { Bot, Brain, MessageSquarePlus, RefreshCw, Send, Trash2, X } from 'lucide-react';
 import { useAppStore } from '../store';
 
 function fmtPrice(p?: number): string {
@@ -49,10 +49,15 @@ export function ScannerAiView({
   const storeSymbol = useAppStore((s) => s.selectedSymbol);
   const livePrices = useAppStore((s) => s.livePrices);
   const snapshot = useAppStore((s) => s.snapshot);
-  const selectedSymbol = symbolOverride ?? storeSymbol;
-  const livePrice =
-    livePrices[selectedSymbol] ??
-    snapshot?.rows.find((r) => r.symbol === selectedSymbol)?.last_price;
+  const [scopeSymbol, setScopeSymbol] = useState<string | null>(null);
+  const [symDraft, setSymDraft] = useState('');
+  const [allSymbols, setAllSymbols] = useState<string[]>([]);
+  const activeSymbol: string | null =
+    embedded || floating ? (symbolOverride ?? storeSymbol) : scopeSymbol;
+  const livePrice = activeSymbol
+    ? (livePrices[activeSymbol] ??
+      snapshot?.rows.find((r) => r.symbol === activeSymbol)?.last_price)
+    : undefined;
   const [aiSubTab, setAiSubTab] = useState<'chat' | 'memory' | 'preds'>('chat');
   const [msgs, setMsgs] = useState<AiMsg[]>([]);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
@@ -67,9 +72,10 @@ export function ScannerAiView({
   const prevSymbolRef = useRef<string | null>(null);
 
   async function refreshAi() {
+    const symParam = activeSymbol ? `&symbol=${encodeURIComponent(activeSymbol)}` : '';
     const [mRes, memRes, pRes] = await Promise.all([
       fetch('/api/ai/messages'),
-      fetch(`/api/memory?q=${encodeURIComponent(memQuery)}&symbol=${encodeURIComponent(selectedSymbol)}`),
+      fetch(`/api/memory?q=${encodeURIComponent(memQuery)}${symParam}`),
       fetch('/api/predictions'),
     ]);
     if (mRes.ok) setMsgs(await mRes.json());
@@ -79,26 +85,36 @@ export function ScannerAiView({
 
   useEffect(() => {
     refreshAi();
-  }, [selectedSymbol]);
+  }, [activeSymbol]);
 
   useEffect(() => {
-    if (!floating) {
-      prevSymbolRef.current = selectedSymbol;
+    if (embedded || floating) return;
+    fetch('/api/symbols')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && Array.isArray(d.symbols)) setAllSymbols(d.symbols);
+      })
+      .catch(() => {});
+  }, [embedded, floating]);
+
+  useEffect(() => {
+    if (!floating || !activeSymbol) {
+      prevSymbolRef.current = activeSymbol;
       return;
     }
-    if (prevSymbolRef.current && prevSymbolRef.current !== selectedSymbol) {
+    if (prevSymbolRef.current && prevSymbolRef.current !== activeSymbol) {
       setMsgs((prev) => [
         ...prev,
         {
           role: 'assistant',
-          symbol: selectedSymbol,
-          content: `Grafikte **${selectedSymbol}** sembolüne geçtin. Bu coin için ne öğrenmek istersin?`,
+          symbol: activeSymbol,
+          content: `Grafikte **${activeSymbol}** sembolüne geçtin. Bu coin için ne öğrenmek istersin?`,
           created_at: 'şimdi',
         },
       ]);
     }
-    prevSymbolRef.current = selectedSymbol;
-  }, [floating, selectedSymbol]);
+    prevSymbolRef.current = activeSymbol;
+  }, [floating, activeSymbol]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -112,7 +128,7 @@ export function ScannerAiView({
         if (Array.isArray(d.llm_models)) setLlmModels(d.llm_models);
         if (d.llm_model) setActiveModel(d.llm_model);
       });
-  }, [selectedSymbol]);
+  }, []);
 
   async function switchActiveModel(m: string) {
     setActiveModel(m);
@@ -123,20 +139,30 @@ export function ScannerAiView({
     });
   }
 
-  async function sendQuestion(qText: string, sym?: string) {
+  async function startNewChat() {
+    if (sending) return;
+    await fetch('/api/ai/messages', { method: 'DELETE' });
+    setMsgs([]);
+  }
+
+  async function sendQuestion(qText: string, sym?: string | null) {
     if (!qText.trim() || sending) return;
+    const targetSym = sym === undefined ? activeSymbol : sym;
     setSending(true);
-    setMsgs((prev) => [...prev, { role: 'user', symbol: sym ?? null, content: qText, created_at: 'şimdi' }]);
+    setMsgs((prev) => [
+      ...prev,
+      { role: 'user', symbol: targetSym ?? null, content: qText, created_at: 'şimdi' },
+    ]);
     try {
       const res = await fetch('/api/ai/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ symbol: sym ?? selectedSymbol, question: qText }),
+        body: JSON.stringify({ symbol: targetSym ?? null, question: qText }),
       });
       const data = await res.json();
       setMsgs((prev) => [
         ...prev,
-        { role: 'assistant', symbol: sym ?? null, content: data.reply ?? 'Yanıt yok', created_at: 'şimdi' },
+        { role: 'assistant', symbol: targetSym ?? null, content: data.reply ?? 'Yanıt yok', created_at: 'şimdi' },
       ]);
       refreshAi();
     } finally {
@@ -153,7 +179,7 @@ export function ScannerAiView({
       body: JSON.stringify({
         layer: 'semantic',
         kind: 'lesson',
-        symbol: selectedSymbol,
+        symbol: activeSymbol ?? 'GENEL',
         content: newLesson.trim(),
       }),
     });
@@ -199,7 +225,7 @@ export function ScannerAiView({
             </span>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--text)]">
-                <span className="truncate">{selectedSymbol}</span>
+                <span className="truncate">{activeSymbol ?? 'GENEL PİYASA'}</span>
                 {livePrice != null && (
                   <span className="font-mono text-[var(--green)]">₺{fmtPrice(livePrice)}</span>
                 )}
@@ -210,6 +236,16 @@ export function ScannerAiView({
             </div>
           </div>
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => void startNewChat()}
+              disabled={sending}
+              className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] p-1.5 text-[var(--gold)] hover:text-[var(--text)]"
+              title="Yeni Sohbet"
+              aria-label="Yeni Sohbet"
+            >
+              <MessageSquarePlus className="w-3.5 h-3.5" />
+            </button>
             <button
               type="button"
               onClick={() => void refreshAi()}
@@ -237,7 +273,7 @@ export function ScannerAiView({
             <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-[var(--border)]">
               <div className="flex items-center gap-2 text-xs">
                 <span className="font-bold text-[var(--gold)] tracking-wide">SCANNER AI</span>
-                <span className="text-[11px] font-semibold text-[var(--text)]">{selectedSymbol}</span>
+                <span className="text-[11px] font-semibold text-[var(--text)]">{activeSymbol ?? 'GENEL'}</span>
                 {livePrice != null && (
                   <span className="font-mono text-[11px] text-[var(--green)]">₺{fmtPrice(livePrice)}</span>
                 )}
@@ -277,14 +313,61 @@ export function ScannerAiView({
                 </button>
               ))}
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {!embedded && (
-                <span className="hidden sm:inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] font-semibold text-[var(--text)]">
-                  {selectedSymbol}
-                  {livePrice != null && (
-                    <span className="font-mono text-[var(--green)]">₺{fmtPrice(livePrice)}</span>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const s = symDraft.trim().toUpperCase();
+                    if (!s) {
+                      setScopeSymbol(null);
+                    } else {
+                      setScopeSymbol(s.endsWith('TRY') ? s : `${s}TRY`);
+                      setSymDraft('');
+                    }
+                  }}
+                  className="inline-flex items-center gap-1"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setScopeSymbol(null)}
+                    className={`touch-target rounded border px-2 py-1 text-[11px] font-semibold ${
+                      activeSymbol === null
+                        ? 'border-[#0ECB81] bg-[#0ECB81]/15 text-[var(--green)]'
+                        : 'border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]'
+                    }`}
+                  >
+                    Genel Piyasa
+                  </button>
+                  {activeSymbol && (
+                    <span className="inline-flex items-center gap-1 rounded border border-[#F0B90B]/50 bg-[#F0B90B]/15 px-2 py-1 text-[11px] font-semibold text-[var(--gold)]">
+                      {activeSymbol}
+                      {livePrice != null && (
+                        <span className="font-mono text-[var(--green)]">₺{fmtPrice(livePrice)}</span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setScopeSymbol(null)}
+                        aria-label="Sembol kilidini kaldır"
+                        className="hover:text-[var(--text)]"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
                   )}
-                </span>
+                  <input
+                    list="ai-symbols-list"
+                    value={symDraft}
+                    onChange={(e) => setSymDraft(e.target.value.toUpperCase())}
+                    placeholder="Sembol seç..."
+                    className="w-24 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] text-[var(--text)] outline-none focus:border-[#F0B90B]"
+                  />
+                  <datalist id="ai-symbols-list">
+                    {allSymbols.map((s) => (
+                      <option key={s} value={s} />
+                    ))}
+                  </datalist>
+                </form>
               )}
               {llmModels.length > 1 && (
                 <select
@@ -300,6 +383,15 @@ export function ScannerAiView({
                   ))}
                 </select>
               )}
+              <button
+                type="button"
+                onClick={() => void startNewChat()}
+                disabled={sending}
+                className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-[11px] text-[var(--text)] flex items-center gap-1"
+              >
+                <MessageSquarePlus className="w-3.5 h-3.5 text-[var(--gold)]" />
+                Yeni Sohbet
+              </button>
               <button
                 type="button"
                 onClick={reflectNow}
@@ -342,14 +434,20 @@ export function ScannerAiView({
 
           <div className="mt-2 pt-2 border-t border-[var(--border)] space-y-2">
             <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-              {(
-                [
-                  ['📊 Genel Durum', `${selectedSymbol} için anlık genel durum ve yapı nedir?`, selectedSymbol],
-                  ['🎯 Tahmin Motoru', `${selectedSymbol} için ML 15dk tahmin, olasılıklar ve yön beklentisi nedir?`, selectedSymbol],
-                  ['🧱 Likidite & Duvar', `${selectedSymbol} emir defteri duvarları, spread ve alıcı/satıcı dengesi nasıl?`, selectedSymbol],
-                  ['🛡️ Risk & Çıkış', `${selectedSymbol} için kritik destek, stop seviyesi ve çıkış riski nedir?`, selectedSymbol],
-                  ['🔎 Fırsat Tara', 'Şu an en hızlı yükselme potansiyeli taşıyan top fırsatları kısaca özetle.', undefined],
-                ] as const
+              {(activeSymbol
+                ? ([
+                    ['📊 Genel Durum', `${activeSymbol} için anlık genel durum ve yapı nedir?`, activeSymbol],
+                    ['🎯 Tahmin Motoru', `${activeSymbol} için ML 15dk tahmin, olasılıklar ve yön beklentisi nedir?`, activeSymbol],
+                    ['🧱 Likidite & Duvar', `${activeSymbol} emir defteri duvarları, spread ve alıcı/satıcı dengesi nasıl?`, activeSymbol],
+                    ['🛡️ Risk & Çıkış', `${activeSymbol} için kritik destek, stop seviyesi ve çıkış riski nedir?`, activeSymbol],
+                    ['🔎 Fırsat Tara', 'Şu an en hızlı yükselme potansiyeli taşıyan top fırsatları kısaca özetle.', null],
+                  ] as const)
+                : ([
+                    ['🔎 Fırsat Tara', 'Şu an en hızlı yükselme potansiyeli taşıyan top fırsatları kısaca özetle.', null],
+                    ['📈 Piyasa Özeti', 'Genel TRY piyasası momentumu, likidasyon akışı ve öne çıkan pariteler neler?', null],
+                    ['💥 Short Liq Taraması', 'Short likidasyonu biriken ve kırılıma yakın pariteleri özetle.', null],
+                    ['💼 10K Paper Durumu', '10K otonom paper portföyü ve piyasa risk iştahı şu an nasıl?', null],
+                  ] as const)
               ).map(([label, prompt, sym]) => (
                 <button
                   key={label}
@@ -368,14 +466,18 @@ export function ScannerAiView({
                 e.preventDefault();
                 const q = question;
                 setQuestion('');
-                void sendQuestion(q, selectedSymbol);
+                void sendQuestion(q);
               }}
               className="flex items-center gap-2"
             >
               <input
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
-                placeholder={`${selectedSymbol} hakkında bir soru sor...`}
+                placeholder={
+                  activeSymbol
+                    ? `${activeSymbol} hakkında bir soru sor...`
+                    : 'Piyasa veya bir sembol hakkında sor (ör. BTCTRY nasıl?)...'
+                }
                 enterKeyHint="send"
                 className="flex-1 min-w-0 rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
               />
@@ -431,7 +533,7 @@ export function ScannerAiView({
             <input
               value={newLesson}
               onChange={(e) => setNewLesson(e.target.value)}
-              placeholder={`${selectedSymbol} için kalıcı ders ekle...`}
+              placeholder={`${activeSymbol ?? 'GENEL'} için kalıcı ders ekle...`}
               className="flex-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm text-[var(--text)]"
             />
             <button type="submit" className="rounded bg-[#0ECB81] px-3 text-xs font-semibold text-[#0B0E11]">
