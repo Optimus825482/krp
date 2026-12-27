@@ -1,4 +1,15 @@
 import { create } from 'zustand';
+import {
+  ACCOUNT_UNVERIFIED_TRADE_ERROR,
+  AUTH_UNVERIFIED_TRADE_ERROR,
+  OFFLINE_TRADE_ERROR,
+  RECONCILE_FAILED_TRADE_ERROR,
+  RECONCILING_TRADE_ERROR,
+  setStatusQueryGuardChecker,
+  setTradeGuardChecker,
+  setTradeOnline,
+  setTradeOnlineChecker,
+} from './tradeRequests';
 import { TAB_KEYS, type MarketSnapshotDto, type OpportunityRow, type TabKey } from './types';
 
 export type ThemeMode = 'dark' | 'light';
@@ -46,8 +57,16 @@ export function applyTheme(theme: ThemeMode) {
 
 interface AppStore {
   authenticated: boolean | null;
+  authVerified: boolean;
+  reconciling: boolean;
+  reconciled: boolean;
+  accountVerified: boolean;
+  accountError: string | null;
+  accountData: Record<string, unknown> | null;
+  accountSeq: number;
   wsConnected: boolean;
   offline: boolean;
+  lastDataAt: number | null;
   tab: TabKey;
   theme: ThemeMode;
   fontScale: FontScale;
@@ -55,9 +74,22 @@ interface AppStore {
   snapshot: MarketSnapshotDto | null;
   livePrices: Record<string, number>;
   eliteAlert: OpportunityRow | null;
+  rotationTarget: string | null;
   setAuthenticated: (v: boolean) => void;
+  setAuthVerified: (v: boolean) => void;
+  setReconciling: (v: boolean) => void;
+  setReconciled: (v: boolean) => void;
+  setAccountError: (err: string | null) => void;
+  nextAccountSeq: () => number;
+  applyAccountResult: (
+    seq: number,
+    verified: boolean,
+    error: string | null,
+    data?: Record<string, unknown> | null,
+  ) => boolean;
   setWsConnected: (v: boolean) => void;
   setOffline: (v: boolean) => void;
+  setLastDataAt: (ts: number) => void;
   setTab: (t: TabKey) => void;
   setTheme: (t: ThemeMode) => void;
   setFontScale: (f: FontScale) => void;
@@ -67,12 +99,22 @@ interface AppStore {
   setSnapshot: (s: MarketSnapshotDto) => void;
   applyLivePrices: (prices: Record<string, number>) => void;
   setEliteAlert: (r: OpportunityRow | null) => void;
+  requestRotation: (symbol: string) => void;
+  clearRotationTarget: () => void;
 }
 
 export const useAppStore = create<AppStore>((set) => ({
   authenticated: null,
+  authVerified: false,
+  reconciling: false,
+  reconciled: true,
+  accountVerified: false,
+  accountError: null,
+  accountData: null,
+  accountSeq: 0,
   wsConnected: false,
   offline: typeof navigator !== 'undefined' ? !navigator.onLine : false,
+  lastDataAt: null,
   tab: getInitialTab(),
   theme: getInitialTheme(),
   fontScale: getInitialFontScale(),
@@ -80,9 +122,71 @@ export const useAppStore = create<AppStore>((set) => ({
   snapshot: null,
   livePrices: {},
   eliteAlert: null,
-  setAuthenticated: (authenticated) => set({ authenticated }),
+  rotationTarget: null,
+  setAuthenticated: (authenticated) =>
+    set((state) => ({
+      authenticated,
+      authVerified: authenticated ? state.authVerified : false,
+      accountVerified: authenticated ? state.accountVerified : false,
+      accountError: authenticated ? state.accountError : null,
+      accountData: authenticated ? state.accountData : null,
+      accountSeq: authenticated ? state.accountSeq : state.accountSeq + 1,
+      rotationTarget: authenticated ? state.rotationTarget : null,
+    })),
+  setAuthVerified: (authVerified) => set({ authVerified }),
+  setReconciling: (reconciling) => set({ reconciling }),
+  setReconciled: (reconciled) => set({ reconciled }),
+  setAccountError: (accountError) =>
+    set({
+      accountError,
+      accountVerified: accountError === null,
+    }),
+  nextAccountSeq: () => {
+    let next = 0;
+    set((state) => {
+      next = state.accountSeq + 1;
+      return { accountSeq: next };
+    });
+    return next;
+  },
+  applyAccountResult: (seq, verified, error, data) => {
+    let applied = false;
+    set((state) => {
+      if (state.offline || state.authenticated === false || seq < state.accountSeq) {
+        return state;
+      }
+      applied = true;
+      return {
+        accountVerified: verified && error === null,
+        accountError: error,
+        accountData:
+          verified && error === null && data && typeof data === 'object' && !Array.isArray(data)
+            ? data
+            : state.accountData,
+      };
+    });
+    return applied;
+  },
   setWsConnected: (wsConnected) => set({ wsConnected }),
-  setOffline: (offline) => set({ offline }),
+  setOffline: (offline) => {
+    setTradeOnline(!offline);
+    set((state) =>
+      offline
+        ? {
+            offline,
+            authVerified: false,
+            reconciling: false,
+            reconciled: false,
+            accountVerified: false,
+            accountError: null,
+            accountData: null,
+            accountSeq: state.accountSeq + 1,
+            rotationTarget: null,
+          }
+        : { offline },
+    );
+  },
+  setLastDataAt: (lastDataAt) => set({ lastDataAt }),
   setTab: (tab) => set({ tab }),
   setTheme: (theme) => {
     applyTheme(theme);
@@ -95,11 +199,12 @@ export const useAppStore = create<AppStore>((set) => ({
   openChart: (symbol) => set({ selectedSymbol: symbol, tab: 'chart' }),
   openTechnical: (symbol) => set({ selectedSymbol: symbol, tab: 'technical' }),
   openAi: (symbol) => set({ selectedSymbol: symbol, tab: 'ai' }),
-  setSnapshot: (snapshot) => set({ snapshot }),
+  setSnapshot: (snapshot) => set({ snapshot, lastDataAt: Date.now() }),
   applyLivePrices: (prices) =>
     set((state) => {
       const merged = { ...state.livePrices, ...prices };
-      if (!state.snapshot) return { livePrices: merged };
+      const now = Object.keys(prices).length > 0 ? Date.now() : state.lastDataAt;
+      if (!state.snapshot) return { livePrices: merged, lastDataAt: now };
       const rows = state.snapshot.rows.map((r) => {
         const px = prices[r.symbol];
         return px && px > 0 ? { ...r, last_price: px } : r;
@@ -118,6 +223,7 @@ export const useAppStore = create<AppStore>((set) => ({
         paper.initial_capital_try > 0 ? (totalPnlTry / paper.initial_capital_try) * 100 : 0;
       return {
         livePrices: merged,
+        lastDataAt: now,
         snapshot: {
           ...state.snapshot,
           rows,
@@ -133,4 +239,36 @@ export const useAppStore = create<AppStore>((set) => ({
       };
     }),
   setEliteAlert: (eliteAlert) => set({ eliteAlert }),
+  requestRotation: (symbol) => {
+    const clean = symbol.trim().toUpperCase();
+    if (!clean) return;
+    set({ rotationTarget: clean });
+  },
+  clearRotationTarget: () => set({ rotationTarget: null }),
 }));
+
+setTradeOnlineChecker(() => {
+  const s = useAppStore.getState();
+  return !s.offline && s.authVerified && !s.reconciling && s.reconciled && s.accountVerified && !s.accountError;
+});
+
+setTradeGuardChecker(() => {
+  const s = useAppStore.getState();
+  if (s.offline) return OFFLINE_TRADE_ERROR;
+  if (s.reconciling) return RECONCILING_TRADE_ERROR;
+  if (!s.authVerified) return AUTH_UNVERIFIED_TRADE_ERROR;
+  if (!s.reconciled) return RECONCILE_FAILED_TRADE_ERROR;
+  if (s.accountError) {
+    return `Hesap verisi geçersiz (${s.accountError}). Yeni işlem ve rotasyon kilitli.`;
+  }
+  if (!s.accountVerified) return ACCOUNT_UNVERIFIED_TRADE_ERROR;
+  return null;
+});
+
+setStatusQueryGuardChecker(() => {
+  const s = useAppStore.getState();
+  if (s.offline) return OFFLINE_TRADE_ERROR;
+  if (s.reconciling) return RECONCILING_TRADE_ERROR;
+  if (!s.authVerified) return AUTH_UNVERIFIED_TRADE_ERROR;
+  return null;
+});

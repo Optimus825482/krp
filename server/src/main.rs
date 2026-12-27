@@ -9,6 +9,7 @@ mod market;
 mod ml;
 mod opportunity;
 mod paper;
+mod reports;
 mod scanner;
 mod settings;
 mod smart_stop;
@@ -77,6 +78,7 @@ async fn main() {
 
     let orders = Router::new()
         .route("/api/tr/buy", post(api_tr_buy))
+        .route("/api/tr/sell", post(api_tr_sell))
         .route("/api/tr/limit-buy", post(api_tr_limit_buy))
         .route("/api/tr/limit-sell", post(api_tr_limit_sell))
         .route("/api/tr/stop-limit-sell", post(api_tr_stop_limit_sell))
@@ -102,15 +104,17 @@ async fn main() {
         .route("/api/tr/auto/scan", post(api_tr_auto_scan))
         .route("/api/ml/status", get(api_ml_status))
         .route("/api/reports", get(api_reports))
+        .route("/api/reports/paper", get(reports::api_reports_paper))
+        .route("/api/reports/ml", get(reports::api_reports_ml))
         .route("/api/settings", get(api_settings_get).put(api_settings_put))
         .route("/api/settings/test-llm", post(api_settings_test_llm))
         .route("/api/tr/account", get(api_tr_account))
         .route("/api/tr/trades", get(api_tr_trades))
-        .route("/api/tr/sell", post(api_tr_sell))
         .route("/api/tr/cancel", post(api_tr_cancel))
         .route("/api/tr/smart-stops", get(api_tr_smart_stops))
         .route("/api/tr/smart-stops/arm", post(api_tr_smart_stops_arm))
         .route("/api/tr/smart-stops/cancel", post(api_tr_smart_stops_cancel))
+        .route("/api/tr/requests/{id}", get(trade_requests::get_status))
         .route("/api/ai/messages", get(api_ai_messages).delete(api_ai_clear))
         .route("/api/ai/ask", post(api_ai_ask))
         .route("/api/ai/reflect", post(api_ai_reflect))
@@ -430,7 +434,7 @@ async fn api_tr_auto_toggle(
     {
         let mut auto = st.rt.real_auto.write().await;
         if let Some(en) = req.enabled {
-            auto.enabled = en;
+            auto.set_enabled(en);
         }
         if let Some(pct) = req.alloc_pct {
             auto.set_alloc_pct(pct);
@@ -521,7 +525,16 @@ fn compute_calibration_and_drift(samples: &[(f64, bool)]) -> (Option<f64>, Optio
     (Some(brier), Some(bss), drift_status)
 }
 
-async fn api_ml_status(State(st): State<ServerState>) -> Json<serde_json::Value> {
+#[derive(Deserialize, Default)]
+struct MlStatusQuery {
+    limit: Option<i64>,
+}
+
+async fn api_ml_status(
+    State(st): State<ServerState>,
+    Query(q): Query<MlStatusQuery>,
+) -> Json<serde_json::Value> {
+    let forecast_limit = q.limit.unwrap_or(500).clamp(1, 1000);
     let prices = st.rt.last_all_prices.read().await.clone();
     market::evaluate_due_ml_forecasts(st.rt.pool.as_ref(), &prices).await;
     vector_memory::evaluate_due_predictions(st.rt.pool.as_ref(), &prices).await;
@@ -569,8 +582,9 @@ async fn api_ml_status(State(st): State<ServerState>) -> Json<serde_json::Value>
         .unwrap_or(0);
 
         if let Ok(rows) = sqlx::query_as::<_, (String, f64, Option<f64>, f64, Option<f64>, Option<bool>, chrono::DateTime<chrono::Utc>)>(
-            "SELECT symbol, entry_price, actual_price, pred_15m_pct, actual_pct, hit, created_at FROM ml_forecasts_15m ORDER BY id DESC LIMIT 40",
+            "SELECT symbol, entry_price, actual_price, pred_15m_pct, actual_pct, hit, created_at FROM ml_forecasts_15m ORDER BY id DESC LIMIT $1",
         )
+        .bind(forecast_limit)
         .fetch_all(pool)
         .await
         {
@@ -915,6 +929,8 @@ async fn api_tr_buy(
 
 #[derive(Deserialize)]
 struct TrSellReq {
+    #[serde(default)]
+    request_id: Option<String>,
     symbol: String,
     quantity: f64,
 }
@@ -930,7 +946,7 @@ async fn api_tr_sell(
         )
         .into_response();
     }
-    let _trade = st.rt.trade_lock.lock().await;
+    // trade_requests::guard holds st.rt.trade_lock for the duration of this handler.
     let _stop_state = st.rt.stop_state_lock.lock().await;
     let s = st.rt.settings.read().await.clone();
     let symbol = smart_stop::normalize_symbol(&req.symbol);
@@ -948,7 +964,15 @@ async fn api_tr_sell(
                 return stop_error(StatusCode::BAD_GATEWAY, &e).into_response();
             }
             if stop.qty > 0.0 {
-                return match market::submit_tracked_sale(&st.rt, &s, stop, req.quantity).await {
+                return match market::submit_tracked_sale(
+                    &st.rt,
+                    &s,
+                    stop,
+                    req.quantity,
+                    req.request_id.as_deref(),
+                )
+                .await
+                {
                     Ok(v) => (
                         StatusCode::ACCEPTED,
                         Json(serde_json::json!({
@@ -956,16 +980,25 @@ async fn api_tr_sell(
                         })),
                     )
                         .into_response(),
-                    Err(e) => {
-                        let status = match &e {
-                            market::TrackedSaleError::Persistence(_) => {
-                                StatusCode::SERVICE_UNAVAILABLE
-                            }
-                            market::TrackedSaleError::Rejected(_) => StatusCode::BAD_REQUEST,
-                            market::TrackedSaleError::Unconfirmed(_) => StatusCode::BAD_GATEWAY,
-                        };
-                        stop_error(status, &e.to_string()).into_response()
-                    }
+                    Err(e) => match &e {
+                        market::TrackedSaleError::Persistence(_) => {
+                            stop_error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string())
+                                .into_response()
+                        }
+                        market::TrackedSaleError::Rejected(_) => {
+                            stop_error(StatusCode::BAD_REQUEST, &e.to_string()).into_response()
+                        }
+                        market::TrackedSaleError::Unconfirmed { client_id, .. } => (
+                            StatusCode::BAD_GATEWAY,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "pending": true,
+                                "error": e.to_string(),
+                                "data": { "clientId": client_id }
+                            })),
+                        )
+                            .into_response(),
+                    },
                 };
             }
             if let Err(e) = st.rt.remove_stop(&symbol).await {

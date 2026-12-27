@@ -23,8 +23,12 @@ export function PaperView() {
     );
   }
 
-  async function postAction(path: string, body?: unknown) {
-    if (busy) return;
+  async function postAction(path: string, body?: unknown): Promise<boolean> {
+    if (useAppStore.getState().offline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      setError('Çevrimdışı: İnternet bağlantısı yok. Paper işlem gönderilmedi.');
+      return false;
+    }
+    if (busy) return false;
     setBusy(true);
     setError(null);
     try {
@@ -33,20 +37,30 @@ export function PaperView() {
         headers: { 'Content-Type': 'application/json' },
         body: body ? JSON.stringify(body) : undefined,
       });
-      if (!res.ok) throw new Error();
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        setError(errData?.error || `İşlem başarısız oldu (HTTP ${res.status}).`);
+        return false;
+      }
+      const nextPaper = await res.json();
       const latest = useAppStore.getState().snapshot;
       if (latest) {
-        const nextPaper = await res.json();
         setSnapshot({ ...latest, paper: nextPaper });
       }
+      return true;
     } catch {
       setError('İşlem doğrulanamadı. Tekrar denemeden önce portföyü kontrol edin.');
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
   async function runAutoScan() {
+    if (useAppStore.getState().offline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      setError('Çevrimdışı: İnternet bağlantısı yok. Paper taraması gönderilmedi.');
+      return;
+    }
     if (busy || scanning || !paper?.enabled) return;
     setScanning(true);
     setError(null);
@@ -155,7 +169,15 @@ export function PaperView() {
             </button>
             <button
               type="button"
-              onClick={() => postAction('/api/paper/reset')}
+              onClick={() => {
+                if (
+                  window.confirm(
+                    '10K Paper portföyü sıfırlansın mı? Tüm açık pozisyonlar ve işlem geçmişi silinecek.'
+                  )
+                ) {
+                  void postAction('/api/paper/reset');
+                }
+              }}
               disabled={busy || scanning}
               className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 text-xs text-[var(--text)] flex items-center gap-1"
             >
@@ -185,8 +207,12 @@ export function PaperView() {
           value={paper.entry_cfg}
           saving={busy}
           onSave={async (cfg: EntryGateConfig) => {
-            await postAction('/api/paper/config', cfg);
-            setScanMsg({ ok: true, text: 'Otonom paper giriş eşikleri güncellendi.' });
+            const ok = await postAction('/api/paper/config', cfg);
+            setScanMsg(
+              ok
+                ? { ok: true, text: 'Otonom paper giriş eşikleri güncellendi.' }
+                : { ok: false, text: 'Otonom paper giriş eşikleri kaydedilemedi.' }
+            );
           }}
         />
       )}

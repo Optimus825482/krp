@@ -66,6 +66,7 @@ export function ScannerAiView({
   const [newLesson, setNewLesson] = useState('');
   const [question, setQuestion] = useState('');
   const [sending, setSending] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
   const [llmModels, setLlmModels] = useState<string[]>([]);
   const [activeModel, setActiveModel] = useState('');
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -131,23 +132,47 @@ export function ScannerAiView({
   }, []);
 
   async function switchActiveModel(m: string) {
+    const prevModel = activeModel;
     setActiveModel(m);
-    await fetch('/api/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ llm_model: m }),
-    });
+    setAiError(null);
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ llm_model: m }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        setActiveModel(prevModel);
+        setAiError(errData?.error || `Model değiştirilemedi (HTTP ${res.status}).`);
+      }
+    } catch {
+      setActiveModel(prevModel);
+      setAiError('Model değiştirilirken sunucuya ulaşılamadı.');
+    }
   }
 
   async function startNewChat() {
     if (sending) return;
-    await fetch('/api/ai/messages', { method: 'DELETE' });
-    setMsgs([]);
+    if (!window.confirm('Mevcut sohbet geçmişi silinsin mi?')) return;
+    setAiError(null);
+    try {
+      const res = await fetch('/api/ai/messages', { method: 'DELETE' });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        setAiError(errData?.error || `Sohbet temizlenemedi (HTTP ${res.status}).`);
+        return;
+      }
+      setMsgs([]);
+    } catch {
+      setAiError('Sohbet temizlenirken sunucuya ulaşılamadı.');
+    }
   }
 
   async function sendQuestion(qText: string, sym?: string | null) {
     if (!qText.trim() || sending) return;
     const targetSym = sym === undefined ? activeSymbol : sym;
+    setAiError(null);
     setSending(true);
     setMsgs((prev) => [
       ...prev,
@@ -159,12 +184,18 @@ export function ScannerAiView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ symbol: targetSym ?? null, question: qText }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.ok === false) {
+        setAiError(data?.error || `AI yanıtı alınamadı (HTTP ${res.status}).`);
+        return;
+      }
       setMsgs((prev) => [
         ...prev,
-        { role: 'assistant', symbol: targetSym ?? null, content: data.reply ?? 'Yanıt yok', created_at: 'şimdi' },
+        { role: 'assistant', symbol: targetSym ?? null, content: data?.reply ?? 'Yanıt yok', created_at: 'şimdi' },
       ]);
-      refreshAi();
+      void refreshAi();
+    } catch {
+      setAiError('AI sunucusuna ulaşılamadı. Lütfen tekrar deneyin.');
     } finally {
       setSending(false);
     }
@@ -173,35 +204,62 @@ export function ScannerAiView({
   async function addLesson(e: FormEvent) {
     e.preventDefault();
     if (!newLesson.trim()) return;
-    await fetch('/api/memory', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        layer: 'semantic',
-        kind: 'lesson',
-        symbol: activeSymbol ?? 'GENEL',
-        content: newLesson.trim(),
-      }),
-    });
-    setNewLesson('');
-    refreshAi();
+    setAiError(null);
+    try {
+      const res = await fetch('/api/memory', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          layer: 'semantic',
+          kind: 'lesson',
+          symbol: activeSymbol ?? 'GENEL',
+          content: newLesson.trim(),
+        }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        setAiError(errData?.error || `Ders kaydedilemedi (HTTP ${res.status}).`);
+        return;
+      }
+      setNewLesson('');
+      void refreshAi();
+    } catch {
+      setAiError('Ders eklenirken sunucuya ulaşılamadı.');
+    }
   }
 
   async function deleteMem(id: number) {
-    await fetch(`/api/memory/${id}`, { method: 'DELETE' });
-    refreshAi();
+    setAiError(null);
+    try {
+      const res = await fetch(`/api/memory/${id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        setAiError(errData?.error || `Hafıza kaydı silinemedi (HTTP ${res.status}).`);
+        return;
+      }
+      void refreshAi();
+    } catch {
+      setAiError('Hafıza kaydı silinirken sunucuya ulaşılamadı.');
+    }
   }
 
   async function reflectNow() {
+    setAiError(null);
     setSending(true);
     try {
       const res = await fetch('/api/ai/reflect', { method: 'POST' });
-      const d = await res.json();
+      const d = await res.json().catch(() => null);
+      if (!res.ok || d?.ok === false) {
+        setAiError(d?.error || `Öz-yansıtma başarısız oldu (HTTP ${res.status}).`);
+        return;
+      }
       setMsgs((prev) => [
         ...prev,
-        { role: 'assistant', symbol: null, content: `🧠 Öz-Yansıtma Kuralı: ${d.rule}`, created_at: 'şimdi' },
+        { role: 'assistant', symbol: null, content: `🧠 Öz-Yansıtma Kuralı: ${d?.rule ?? 'Üretilemedi'}`, created_at: 'şimdi' },
       ]);
-      refreshAi();
+      void refreshAi();
+    } catch {
+      setAiError('Öz-yansıtma sırasında sunucuya ulaşılamadı.');
     } finally {
       setSending(false);
     }
@@ -408,6 +466,17 @@ export function ScannerAiView({
 
       {(floating || aiSubTab === 'chat') && (
         <>
+          {aiError && (
+            <div
+              role="alert"
+              className="mb-2 rounded-lg border border-[#F6465D]/40 bg-[#F6465D]/15 px-3 py-2 text-xs text-[var(--red)] flex items-center justify-between gap-2"
+            >
+              <span>{aiError}</span>
+              <button type="button" onClick={() => setAiError(null)} aria-label="Hata mesajını kapat">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
           <div className="flex-1 overflow-y-auto overscroll-contain space-y-2.5 pr-1">
             {msgs.map((m, idx) => (
               <div
@@ -496,6 +565,17 @@ export function ScannerAiView({
 
       {aiSubTab === 'memory' && (
         <div className="flex-1 flex flex-col gap-2 overflow-hidden">
+          {aiError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-[#F6465D]/40 bg-[#F6465D]/15 px-3 py-2 text-xs text-[var(--red)] flex items-center justify-between gap-2"
+            >
+              <span>{aiError}</span>
+              <button type="button" onClick={() => setAiError(null)} aria-label="Hata mesajını kapat">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
           <div className="flex gap-1.5">
             <input
               value={memQuery}

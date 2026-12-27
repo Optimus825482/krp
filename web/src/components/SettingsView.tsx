@@ -1,7 +1,13 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Bell, CheckCircle2, KeyRound, Moon, Pause, Play, Plus, RefreshCw, Sparkles, Sun, Trash2, Type, X } from 'lucide-react';
+import { Bell, CheckCircle2, KeyRound, Moon, Pause, Play, Plus, RefreshCw, Sparkles, Sun, Trash2, Type, X, Zap } from 'lucide-react';
 import type { Control } from '../Desk';
 import { useAppStore, type FontScale } from '../store';
+import {
+  getNotificationAvailability,
+  loadM1BurstSettings,
+  saveM1BurstSettings,
+  type M1BurstSettings,
+} from './alertsCore';
 
 interface SettingsDto {
   db_connected: boolean;
@@ -51,6 +57,16 @@ export function SettingsView({ control }: { control?: Control }) {
   const [notifPerm, setNotifPerm] = useState<string>(
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
   );
+  const [m1Burst, setM1Burst] = useState<M1BurstSettings>(() => loadM1BurstSettings());
+  const notifAvailability = getNotificationAvailability();
+
+  function updateM1Burst(patch: Partial<M1BurstSettings>) {
+    setM1Burst((prev) => {
+      const saved = saveM1BurstSettings({ ...prev, ...patch });
+      window.dispatchEvent(new Event('m1-burst-settings-changed'));
+      return saved;
+    });
+  }
 
   useEffect(() => {
     fetch('/api/settings')
@@ -176,10 +192,10 @@ export function SettingsView({ control }: { control?: Control }) {
   }
 
   return (
-    <form onSubmit={save} className="space-y-3 max-w-4xl mx-auto">
+    <form onSubmit={save} className="min-w-0 w-full space-y-3 max-w-4xl mx-auto">
       {dto && (
         <div
-          className={`rounded-lg border px-3 py-2 text-xs flex items-center justify-between ${
+          className={`rounded-lg border px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 min-w-0 [overflow-wrap:anywhere] ${
             dto.db_connected
               ? 'border-[#0ECB81]/35 bg-[#0ECB81]/10 text-[var(--green)]'
               : 'border-[#F6465D]/40 bg-[#F6465D]/10 text-[var(--red)]'
@@ -208,7 +224,7 @@ export function SettingsView({ control }: { control?: Control }) {
                     : `Sonraki tarama ${control.scan?.left ?? 0}sn`}
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
               {([5, 10, 15, 30] as const).map((sec) => (
                 <button
                   key={sec}
@@ -248,14 +264,14 @@ export function SettingsView({ control }: { control?: Control }) {
       )}
 
       {/* Görünüm / Tema */}
-      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3">
-        <div>
+      <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
           <h2 className="text-xs font-bold text-[var(--text)]">GÖRÜNÜM / TEMA</h2>
           <p className="text-[11px] text-[var(--muted)]">
             Koyu (Dark) veya Açık (Light) arayüz temasını seçin.
           </p>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
           <button
             type="button"
             onClick={() => setTheme('dark')}
@@ -284,17 +300,17 @@ export function SettingsView({ control }: { control?: Control }) {
       </div>
 
       {/* Yazı Font Boyutu */}
-      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <Type className="w-4 h-4 text-[var(--gold)]" />
-          <div>
+      <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <Type className="w-4 h-4 text-[var(--gold)] shrink-0" />
+          <div className="min-w-0">
             <h2 className="text-xs font-bold text-[var(--text)]">YAZI FONT BOYUTU</h2>
             <p className="text-[11px] text-[var(--muted)]">
               Tüm arayüz yazı ölçeğini göz konforunuza göre ayarlayın.
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
           {(
             [
               ['sm', 'Küçük'],
@@ -320,10 +336,10 @@ export function SettingsView({ control }: { control?: Control }) {
       </div>
 
       {/* Binance TR API (.env / Coolify Environment) */}
-      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <KeyRound className="w-4 h-4 text-[var(--gold)]" />
-          <div>
+      <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <KeyRound className="w-4 h-4 text-[var(--gold)] shrink-0" />
+          <div className="min-w-0 [overflow-wrap:anywhere]">
             <h2 className="text-xs font-bold text-[var(--text)]">BİNANCE TR API ANAHTARLARI</h2>
             <p className="text-[11px] text-[var(--muted)]">
               Güvenlik için yalnızca sunucu ortam değişkenlerinden (<code>BINANCE_TR_API_KEY</code> /{' '}
@@ -332,7 +348,7 @@ export function SettingsView({ control }: { control?: Control }) {
           </div>
         </div>
         <span
-          className={`rounded px-2.5 py-1 text-[11px] font-semibold ${
+          className={`max-w-full [overflow-wrap:anywhere] rounded px-2.5 py-1 text-[11px] font-semibold ${
             dto?.binance_tr_configured
               ? 'bg-[#0ECB81]/15 text-[var(--green)]'
               : 'bg-[var(--subbar)] text-[var(--muted)]'
@@ -345,13 +361,13 @@ export function SettingsView({ control }: { control?: Control }) {
       </div>
 
       {/* LLM Provider & Model */}
-      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-bold text-[var(--text)] flex items-center gap-1.5">
-            <Sparkles className="w-4 h-4 text-[var(--gold)]" />
+      <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <h2 className="text-xs font-bold text-[var(--text)] flex items-center gap-1.5 min-w-0">
+            <Sparkles className="w-4 h-4 text-[var(--gold)] shrink-0" />
             LLM SAĞLAYICI, BASE URL & MODEL
           </h2>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
             <span
               className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
                 dto?.llm_api_key_configured
@@ -380,7 +396,7 @@ export function SettingsView({ control }: { control?: Control }) {
               key={k}
               type="button"
               onClick={() => applyPreset(k)}
-              className={`rounded-md px-2.5 py-1 text-xs ${
+              className={`touch-target rounded-md px-2.5 py-1 text-xs ${
                 provider === k
                   ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
                   : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]'
@@ -417,24 +433,24 @@ export function SettingsView({ control }: { control?: Control }) {
           <div className="text-[11px] text-[var(--muted)]">
             Sağlayıcı Modelleri (tıklayarak aktif modeli seçin)
           </div>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">
             {models.map((m) => (
               <div
                 key={m}
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs ${
+                className={`inline-flex items-center gap-1 min-w-0 max-w-full rounded-md px-2.5 py-1 text-xs ${
                   model === m
                     ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
                     : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--text)]'
                 }`}
               >
-                <button type="button" onClick={() => setModel(m)} className="text-left">
+                <button type="button" onClick={() => setModel(m)} className="touch-target min-w-0 [overflow-wrap:anywhere] text-left">
                   {m}
                 </button>
                 {models.length > 1 && (
                   <button
                     type="button"
                     onClick={() => removeModel(m)}
-                    className="opacity-70 hover:opacity-100"
+                    className="touch-target shrink-0 inline-flex items-center justify-center opacity-70 hover:opacity-100"
                     aria-label={`${m} sil`}
                   >
                     <X className="w-3 h-3" />
@@ -443,7 +459,7 @@ export function SettingsView({ control }: { control?: Control }) {
               </div>
             ))}
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2 min-w-0 max-w-full">
             <input
               value={newModel}
               onChange={(e) => setNewModel(e.target.value)}
@@ -454,14 +470,14 @@ export function SettingsView({ control }: { control?: Control }) {
                 }
               }}
               placeholder="Yeni model adı ekle (ör. deepseek-r1, claude-sonnet-4)"
-              className="flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
+              className="flex-1 min-w-[120px] max-w-full w-full sm:w-auto rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-sm text-[var(--text)] outline-none focus:border-[#F0B90B]"
             />
             <button
               type="button"
               onClick={addModelToList}
-              className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)] flex items-center gap-1"
+              className="touch-target shrink-0 max-w-full rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3 py-1.5 text-xs font-medium text-[var(--text)] flex items-center gap-1"
             >
-              <Plus className="w-3.5 h-3.5" />
+              <Plus className="w-3.5 h-3.5 shrink-0" />
               Ekle
             </button>
           </div>
@@ -489,7 +505,7 @@ export function SettingsView({ control }: { control?: Control }) {
           </button>
           {testResult && (
             <span
-              className={`text-xs font-medium ${
+              className={`text-xs font-medium [overflow-wrap:anywhere] ${
                 testResult.ok ? 'text-[var(--green)]' : 'text-[var(--red)]'
               }`}
             >
@@ -499,18 +515,103 @@ export function SettingsView({ control }: { control?: Control }) {
         </div>
       </div>
 
+      {/* M1 Patlama Uyarıları (localStorage) */}
+      <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Zap className="w-4 h-4 text-[var(--gold)] shrink-0" />
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-[var(--text)]">M1 Patlama Uyarıları</div>
+              <div className="text-[11px] text-[var(--muted)]">
+                1 dakikalık sert yükselişte tekil piyasa alım önizlemesi (%50 / %100 serbest TRY, rotasyon yok).
+              </div>
+            </div>
+          </div>
+          <label className="touch-target inline-flex items-center gap-2 text-xs font-semibold text-[var(--text)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={m1Burst.enabled}
+              onChange={(e) => updateM1Burst({ enabled: e.target.checked })}
+            />
+            {m1Burst.enabled ? 'Aktif' : 'Kapalı'}
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+          <label className="flex flex-col gap-1">
+            <span className="text-[11px] text-[var(--muted)]">Uyarı Süresi (saniye, 10–300)</span>
+            <input
+              type="number"
+              min={10}
+              max={300}
+              step={5}
+              value={m1Burst.durationSec}
+              onChange={(e) => updateM1Burst({ durationSec: Number(e.target.value) })}
+              className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-base sm:text-sm font-mono text-[var(--text)] outline-none focus:border-[#F0B90B]"
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-[11px] text-[var(--muted)]">Minimum 1dk Artış (%)</span>
+            <input
+              type="number"
+              min={0.5}
+              max={20}
+              step={0.1}
+              value={m1Burst.minChg1mPct}
+              onChange={(e) => updateM1Burst({ minChg1mPct: Number(e.target.value) })}
+              className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-base sm:text-sm font-mono text-[var(--text)] outline-none focus:border-[#F0B90B]"
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <label className="touch-target inline-flex items-center gap-1.5 text-[var(--text)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={m1Burst.sound}
+              onChange={(e) => updateM1Burst({ sound: e.target.checked })}
+            />
+            Uyarı Sesi
+          </label>
+          <label className="touch-target inline-flex items-center gap-1.5 text-[var(--text)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={m1Burst.browserNotification}
+              disabled={!notifAvailability.supported}
+              onChange={(e) => updateM1Burst({ browserNotification: e.target.checked })}
+            />
+            Tarayıcı Bildirimi
+          </label>
+          {notifAvailability.supported && notifPerm !== 'granted' && (
+            <button
+              type="button"
+              onClick={requestNotif}
+              className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs text-[var(--gold)]"
+            >
+              Bildirim İzni Ver
+            </button>
+          )}
+        </div>
+
+        {notifAvailability.fallbackMessage && (
+          <p role="status" className="rounded-md border border-[#F0B90B]/35 bg-[#F0B90B]/10 px-2.5 py-1.5 text-[11px] text-[var(--gold)]">
+            {notifAvailability.fallbackMessage}
+          </p>
+        )}
+      </div>
+
       {/* PWA Bildirimler */}
-      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <Bell className="w-4 h-4 text-[var(--gold)]" />
-          <div>
+      <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Bell className="w-4 h-4 text-[var(--gold)] shrink-0" />
+          <div className="min-w-0">
             <div className="text-xs font-bold text-[var(--text)]">ELİT Fırsat Bildirimleri</div>
             <div className="text-[11px] text-[var(--muted)]">
               Yeni ELİT fırsat çıktığında uygulama içi şerit ve tarayıcı bildirimi göster.
             </div>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
           <label className="flex items-center gap-1.5 text-xs text-[var(--text)] cursor-pointer">
             <input
               type="checkbox"
@@ -523,7 +624,7 @@ export function SettingsView({ control }: { control?: Control }) {
             <button
               type="button"
               onClick={requestNotif}
-              className="rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs text-[var(--gold)]"
+              className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-xs text-[var(--gold)]"
             >
               Bildirim İzni Ver
             </button>
@@ -531,10 +632,10 @@ export function SettingsView({ control }: { control?: Control }) {
         </div>
       </div>
 
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2 min-w-0 max-w-full">
         {statusMsg ? (
-          <span className="text-xs text-[var(--green)] flex items-center gap-1">
-            <CheckCircle2 className="w-3.5 h-3.5" />
+          <span className="text-xs text-[var(--green)] flex items-center gap-1 min-w-0 [overflow-wrap:anywhere]">
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
             {statusMsg}
           </span>
         ) : (
@@ -543,7 +644,7 @@ export function SettingsView({ control }: { control?: Control }) {
         <button
           type="submit"
           disabled={saving}
-          className="touch-target rounded-lg bg-[#F0B90B] px-5 py-2 text-xs font-bold text-[#0B0E11]"
+          className="touch-target max-w-full rounded-lg bg-[#F0B90B] px-5 py-2 text-xs font-bold text-[#0B0E11]"
         >
           {saving ? 'Kaydediliyor...' : 'Ayarları Kaydet'}
         </button>

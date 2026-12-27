@@ -2,6 +2,7 @@ import {useCallback,useEffect,useRef,useState} from 'react';
 import {Activity, CandlestickChart, Briefcase, Wallet, Menu, X, Eye, EyeOff, LogOut, RefreshCw, Settings, Pause, Play} from 'lucide-react';
 import type {TabKey} from './types';
 import {useAppStore} from './store';
+import {getAccountPayloadError} from './tradeRequests';
 
 type Scan = {seconds:number;paused:boolean;running:boolean;left:number;duration:number;round:number;counts:number[];configured:boolean;symbols:number;failed:boolean;persistent:boolean};
 type Account = {free_try:number;total_try_estimate:number;total_pnl_try:number;balances:{asset:string;try_value:number}[];error?:string};
@@ -37,15 +38,18 @@ export function useDesk(active:boolean) {
 const mobile=[['opp','Fırsatlar',Activity],['chart','Grafik',CandlestickChart],['paper','Paper',Briefcase],['tr','Binance TR',Wallet]] as const;
 export function DeskHeader({control,logout}:{control:Control;logout:()=>Promise<void>}) {
   const {scan:s,update,busy,issue}=control;
-  const {tab,setTab,snapshot,wsConnected,offline}=useAppStore();
-  const [account,setAccount]=useState<Account>();
+  const {tab,setTab,snapshot,wsConnected,offline,lastDataAt,accountData}=useAppStore();
+  const account = (accountData as Account | null) ?? undefined;
   const [hidden,setHidden]=useState(()=>localStorage.getItem('desk-hide')==='1');
   const [menu,setMenu]=useState(false);
+  const [nowMs,setNowMs]=useState(()=>Date.now());
   const dialog=useRef<HTMLDialogElement>(null);
   const [top,setTop]=useState(false);
   const [pinError,setPinError]=useState('');
+  const [mlDrift,setMlDrift]=useState<'OK'|'WARN'|'DRIFT'>('OK');
   const pinWindow=useRef<Window|null>(null);
   const [refresh,setRefresh]=useState(0);
+  const pipSupported=typeof window!=='undefined'&&Boolean((window as Window & {documentPictureInPicture?:{requestWindow:(o:object)=>Promise<Window>}}).documentPictureInPicture);
   const paper=snapshot?.paper;
   const tabs:[TabKey,string,string|number,boolean?][]=[
     ['opp','FIRSAT TARAMASI',snapshot?.elite_count?snapshot.elite_count+' ELİT':snapshot?.rows.filter(r=>r.v6_allow).length??'–'],
@@ -57,27 +61,76 @@ export function DeskHeader({control,logout}:{control:Control;logout:()=>Promise<
   ];
   const choose=(t:TabKey)=>{setTab(t);setMenu(false);window.scrollTo(0,0)};
   useEffect(()=>{
-    if(!s?.configured || offline){setAccount(undefined);return}
+    const t=setInterval(()=>{if(!document.hidden)setNowMs(Date.now())},1000);
+    return()=>clearInterval(t);
+  },[]);
+  useEffect(()=>{
+    if(!s?.configured || offline){return}
     const abort=new AbortController();
     const read=async()=>{
-      try{const res=await fetch('/api/tr/account',{signal:abort.signal,cache:'no-store'});if(!res.ok)throw Error();
-        const a=await res.json();if(!abort.signal.aborted)setAccount(a.configured&&(!a.error||a.balances.length)?a:undefined)
-      }catch{if(!abort.signal.aborted)setAccount(undefined)}
+      const seq = useAppStore.getState().nextAccountSeq();
+      try {
+        const res = await fetch('/api/tr/account', { signal: abort.signal, cache: 'no-store' });
+        if (!res.ok) {
+          if (!abort.signal.aborted) {
+            useAppStore.getState().applyAccountResult(seq, false, `hesap (HTTP ${res.status})`);
+          }
+          throw Error();
+        }
+        const a: unknown = await res.json().catch(() => null);
+        if (!abort.signal.aborted) {
+          const err = getAccountPayloadError(a);
+          useAppStore
+            .getState()
+            .applyAccountResult(
+              seq,
+              err === null,
+              err,
+              a && typeof a === 'object' && !Array.isArray(a) ? (a as Record<string, unknown>) : null,
+            );
+        }
+      } catch {
+        if (!abort.signal.aborted) {
+          if (useAppStore.getState().accountError === null) {
+            useAppStore.getState().applyAccountResult(seq, false, 'hesap (ağ hatası)');
+          }
+        }
+      }
     };
-    void read();const t=setInterval(()=>{if(!document.hidden)void read()},30000);
-    return()=>{abort.abort();clearInterval(t)}
+    const onDeskRefresh=()=>void read();
+    void read();
+    window.addEventListener('desk-refresh',onDeskRefresh);
+    const t=setInterval(()=>{if(!document.hidden)void read()},30000);
+    return()=>{abort.abort();clearInterval(t);window.removeEventListener('desk-refresh',onDeskRefresh)}
   },[s?.configured,offline,refresh]);
+  useEffect(()=>{
+    if(offline)return;
+    const abort=new AbortController();
+    const readMl=async()=>{
+      try{
+        const res=await fetch('/api/ml/status',{signal:abort.signal,cache:'no-store'});
+        if(!res.ok)return;
+        const data=await res.json();
+        const st=data?.drift_status;
+        if(!abort.signal.aborted&&(st==='OK'||st==='WARN'||st==='DRIFT'))setMlDrift(st);
+      }catch{}
+    };
+    void readMl();
+    const t=setInterval(()=>{if(!document.hidden)void readMl()},60000);
+    return()=>{abort.abort();clearInterval(t)};
+  },[offline,refresh]);
   const run=useCallback(()=>{
+    if(offline||(typeof navigator!=='undefined'&&navigator.onLine===false))return;
     if(!busy&&!s?.running){void update({scan:true});setRefresh(n=>n+1);window.dispatchEvent(new Event('desk-refresh'))}
-  },[busy,s?.running,update]);
+  },[busy,s?.running,update,offline]);
   useEffect(()=>{
     const keys=(e:KeyboardEvent)=>{
-      if(e.repeat||e.altKey||e.ctrlKey||e.metaKey||menu||(e.target as HTMLElement)?.closest('input,textarea,select,button,[contenteditable],dialog'))return;
+      if(e.repeat||e.altKey||e.ctrlKey||e.metaKey||menu||(e.target as HTMLElement)?.closest('input,textarea,select,[contenteditable],dialog'))return;
       if(e.key==='F5'||e.key.toLowerCase()==='r'){e.preventDefault();run()}
-      if(e.code==='Space'&&s&&!busy){e.preventDefault();void update({paused:!s.paused})}
+      if(e.code==='Space'&&s&&!busy&&!offline){e.preventDefault();void update({paused:!s.paused})}
     };
     window.addEventListener('keydown',keys);return()=>window.removeEventListener('keydown',keys)
-  },[run,s,busy,update,menu]);
+  },[run,s,busy,update,menu,offline]);
   useEffect(()=>{if(menu){if(!dialog.current?.open)dialog.current?.showModal()}else if(dialog.current?.open){dialog.current.close()}},[menu]);
   useEffect(()=>()=>pinWindow.current?.close(),[]);
   const pin=async()=>{
@@ -95,11 +148,26 @@ export function DeskHeader({control,logout}:{control:Control;logout:()=>Promise<
     }catch{setPinError('Bu tarayıcı üstte tutulan pencereyi desteklemiyor.')}
   };
   const status=offline?'ÇEVRİMDIŞI':s?.failed?'HATA':s?.running?'TARANIYOR':s?.paused?'DURAKLATILDI':wsConnected?'CANLI':'BAĞLANIYOR';
+  const dataAgeSec=lastDataAt==null?null:Math.max(0,Math.floor((nowMs-lastDataAt)/1000));
+  const dataAgeLabel=dataAgeSec==null?'Veri yok':`Veri: ${dataAgeSec}sn önce`;
+  const dataAgeStale=dataAgeSec==null||dataAgeSec>15;
   const money=(v?:number)=>hidden?'•••••':v==null?'—':v.toFixed(2);
   const actions=<>
-    <button type="button" onClick={()=>choose('ml')} aria-pressed={tab==='ml'}>ML Takip</button>
+    <button
+      type="button"
+      onClick={()=>choose('ml')}
+      aria-pressed={tab==='ml'}
+      className={mlDrift==='DRIFT'?'ml-drift':mlDrift==='WARN'?'ml-warn':undefined}
+      title={mlDrift==='DRIFT'?'ML modelinde drift (sapma) tespit edildi':mlDrift==='WARN'?'ML performans uyarısı':undefined}
+    >ML Takip{mlDrift==='DRIFT'?' !':mlDrift==='WARN'?' •':''}</button>
     <button type="button" onClick={()=>choose('settings')} aria-pressed={tab==='settings'}>Ayarlar</button>
-    {window.self===window.top&&<button type="button" aria-pressed={top} onClick={pin}>Üstte Tut</button>}
+    {window.self===window.top&&<button
+      type="button"
+      aria-pressed={top}
+      disabled={!pipSupported}
+      title={!pipSupported?'Bu tarayıcı üstte tutma penceresini (Document Picture-in-Picture) desteklemiyor.':top?'Üstte tutulan pencereyi kapat':'Pencereyi diğer uygulamaların üstünde tut'}
+      onClick={pin}
+    >Üstte Tut</button>}
     <button type="button" disabled={!s||busy} onClick={()=>void update({paused:!s?.paused})}>{s?.paused?'Devam':'Duraklat'}</button>
     <button type="button" className="primary" disabled={busy||s?.running||offline} onClick={run}>Yenile</button>
     <button type="button" onClick={logout} aria-label="Oturumu kapat" title="Oturumu kapat"><LogOut size={14}/></button>
@@ -109,6 +177,7 @@ export function DeskHeader({control,logout}:{control:Control;logout:()=>Promise<
       <div className="desk-title"><i className={status==='CANLI'?'up':'gold'} /> <img src="/scanner-logo.png" width={22} height={22} alt=""/>
         <strong>CRYPTO SCANNER PRO</strong>
         <span className={'status '+(status==='CANLI'?'up':s?.failed||offline?'down':'gold')}>{status}</span>
+        <span className={'status data-age '+(dataAgeStale?'gold':'muted')}>{dataAgeLabel}</span>
         <span className={'api status '+(account?'up':'muted')}>API: {account?'Bağlı':s?.configured?'Kontrol':'Kapalı'}</span>
         <div className="desk-tools">{actions}</div>
         <div className="phone-tools"><button type="button" aria-label={s?.paused?'Devam':'Duraklat'} disabled={!s||busy} onClick={()=>void update({paused:!s?.paused})}>{s?.paused?<Play size={16}/>:<Pause size={16}/>}</button>

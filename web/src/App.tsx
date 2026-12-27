@@ -1,11 +1,12 @@
-import { Suspense, lazy, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { Flame, X } from 'lucide-react';
 import { DeskHeader, useDesk } from './Desk';
 import { useAppStore } from './store';
-import { confirmRotation, sendRotation } from './tradeRequests';
+import { getAccountPayloadError } from './tradeRequests';
 import type { MarketSnapshotDto, OpportunityRow } from './types';
 import { LoginGate } from './components/LoginGate';
 import { PwaInstallBanner } from './components/PwaInstallBanner';
+import { RotationConfirmDialog } from './components/RotationConfirmDialog';
 import { OpportunityView } from './components/OpportunityView';
 import { BinanceTrView } from './components/BinanceTrView';
 import { PaperView } from './components/PaperView';
@@ -20,10 +21,18 @@ const TechnicalView = lazy(() => import('./components/TechnicalView'));
 export function App() {
   const {
     authenticated,
+    authVerified,
+    reconciling,
+    reconciled,
+    accountVerified,
+    accountError,
     offline,
     tab,
     eliteAlert,
     setAuthenticated,
+    setAuthVerified,
+    setReconciling,
+    setReconciled,
     setWsConnected,
     setOffline,
     setTab,
@@ -34,24 +43,133 @@ export function App() {
   } = useAppStore();
 
   const desk = useDesk(Boolean(authenticated));
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [reconcileError, setReconcileError] = useState<string | null>(null);
+
+  const checkAuthStatus = useCallback(async (): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/auth/status', { cache: 'no-store' });
+      if (res.status === 401) {
+        setAuthError(null);
+        setAuthenticated(false);
+        setAuthVerified(false);
+        return false;
+      }
+      if (!res.ok) {
+        setAuthVerified(false);
+        setAuthError(`Oturum durumu doğrulanamadı (HTTP ${res.status}).`);
+        return false;
+      }
+      const d = await res.json();
+      const ok = Boolean(d.authenticated);
+      setAuthError(null);
+      setAuthenticated(ok);
+      setAuthVerified(ok);
+      return ok;
+    } catch {
+      setAuthVerified(false);
+      setAuthError('Sunucuya ulaşılamadı. Bağlantınızı kontrol edip tekrar deneyin.');
+      return false;
+    }
+  }, [setAuthenticated, setAuthVerified]);
+
+  const reconcileAfterOnline = useCallback(async () => {
+    setReconciling(true);
+    setAuthVerified(false);
+    setReconciled(false);
+    setReconcileError(null);
+    try {
+      const authed = await checkAuthStatus();
+      if (!authed) {
+        setReconciled(false);
+        setReconcileError('Oturum doğrulanamadı. İşlemler kilitli; tekrar doğrulayın.');
+        return;
+      }
+      window.dispatchEvent(new Event('desk-refresh'));
+      const acctSeq = useAppStore.getState().nextAccountSeq();
+      const [oppRes, acctRes] = await Promise.allSettled([
+        fetch('/api/opportunities', { cache: 'no-store' }).then(async (r) => {
+          if (!r.ok) return { ok: false as const, error: `fırsatlar (HTTP ${r.status})` };
+          const d: unknown = await r.json().catch(() => null);
+          if (!d || typeof d !== 'object' || Array.isArray(d)) {
+            return { ok: false as const, error: 'fırsatlar (geçersiz JSON)' };
+          }
+          return { ok: true as const, data: d as MarketSnapshotDto };
+        }),
+        fetch('/api/tr/account', { cache: 'no-store' }).then(async (r) => {
+          if (!r.ok) return { ok: false as const, error: `hesap (HTTP ${r.status})` };
+          const d: unknown = await r.json().catch(() => null);
+          const err = getAccountPayloadError(d);
+          if (err) {
+            return { ok: false as const, error: err };
+          }
+          return { ok: true as const, data: d as Record<string, unknown> };
+        }),
+      ]);
+
+      const failures: string[] = [];
+      if (oppRes.status !== 'fulfilled') {
+        failures.push('fırsatlar (ağ hatası)');
+      } else if (!oppRes.value.ok) {
+        failures.push(oppRes.value.error);
+      } else {
+        setSnapshot(oppRes.value.data);
+      }
+
+      const applyAcct = useAppStore.getState().applyAccountResult;
+      let acctApplied = false;
+      if (acctRes.status !== 'fulfilled') {
+        const msg = 'hesap (ağ hatası)';
+        failures.push(msg);
+        acctApplied = applyAcct(acctSeq, false, msg);
+      } else if (!acctRes.value.ok) {
+        failures.push(acctRes.value.error);
+        acctApplied = applyAcct(acctSeq, false, acctRes.value.error);
+      } else {
+        acctApplied = applyAcct(acctSeq, true, null, acctRes.value.data);
+      }
+
+      const latestState = useAppStore.getState();
+      if (!acctApplied && (!latestState.accountVerified || Boolean(latestState.accountError))) {
+        setReconciled(false);
+        setReconcileError(
+          `Hesap doğrulaması güncel hata nedeniyle kilitli (${latestState.accountError || 'doğrulanmadı'}). Tekrar doğrulayın.`,
+        );
+      } else if (failures.length === 0) {
+        setReconciled(true);
+        setReconcileError(null);
+      } else {
+        setReconciled(false);
+        setReconcileError(`Bağlantı sonrası doğrulama başarısız: ${failures.join(', ')}. İşlemler kilitli.`);
+      }
+    } finally {
+      setReconciling(false);
+    }
+  }, [checkAuthStatus, setAuthVerified, setReconciling, setReconciled, setSnapshot]);
 
   useEffect(() => {
-    const onOnline = () => setOffline(false);
-    const onOffline = () => setOffline(true);
+    const onOnline = () => {
+      setOffline(false);
+      void reconcileAfterOnline();
+    };
+    const onOffline = () => {
+      setOffline(true);
+      setAuthVerified(false);
+      setReconciling(false);
+      setReconciled(false);
+      setReconcileError(null);
+    };
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, [setOffline]);
+  }, [setOffline, setAuthVerified, setReconciling, setReconciled, reconcileAfterOnline]);
 
   useEffect(() => {
-    fetch('/api/auth/status')
-      .then((r) => r.json())
-      .then((d) => setAuthenticated(Boolean(d.authenticated)))
-      .catch(() => setAuthenticated(false));
-  }, [setAuthenticated]);
+    void checkAuthStatus();
+  }, [checkAuthStatus]);
 
   useEffect(() => {
     if (!authenticated) return;
@@ -114,39 +232,56 @@ export function App() {
   }, [authenticated, setSnapshot, applyLivePrices, setWsConnected, setEliteAlert]);
 
   const [rotateBanner, setRotateBanner] = useState<{ ok: boolean; text: string } | null>(null);
-  const [rotating, setRotating] = useState(false);
+  const requestRotation = useAppStore((s) => s.requestRotation);
 
   async function logout() {
     await fetch('/api/auth/logout', { method: 'POST' });
     setAuthenticated(false);
   }
 
-  async function quickRotateFromAlert(symbol: string) {
-    if (rotating || !confirmRotation(symbol)) return;
+  function quickRotateFromAlert(symbol: string) {
+    if (offline || !authVerified || reconciling || !reconciled || !accountVerified || Boolean(accountError)) return;
     setEliteAlert(null);
-    setRotating(true);
-    setRotateBanner({
-      ok: true,
-      text: `${symbol} rotasyonu yürütülüyor…`,
-    });
-    try {
-      setRotateBanner(await sendRotation(symbol));
-    } finally {
-      setRotating(false);
-    }
-    setTab('tr');
+    requestRotation(symbol);
   }
 
   if (authenticated === null) {
     return (
-      <div className="app-shell flex items-center justify-center bg-[var(--bg)] text-xs text-[var(--muted)]">
-        Bağlanıyor...
+      <div className="app-shell flex flex-col items-center justify-center gap-3 bg-[var(--bg)] px-4 text-center text-xs text-[var(--muted)]">
+        {authError ? (
+          <>
+            <p role="alert" className="max-w-sm text-[var(--red)]">{authError}</p>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthError(null);
+                void checkAuthStatus();
+              }}
+              className="touch-target rounded-md border border-[var(--border)] bg-[var(--surface)] px-4 py-2 font-semibold text-[var(--text)]"
+            >
+              Tekrar Dene
+            </button>
+          </>
+        ) : (
+          'Bağlanıyor...'
+        )}
       </div>
     );
   }
 
   if (!authenticated) {
-    return <LoginGate onSuccess={() => setAuthenticated(true)} />;
+    return (
+      <LoginGate
+        onSuccess={() => {
+          setAuthError(null);
+          setReconcileError(null);
+          setAuthenticated(true);
+          setAuthVerified(true);
+          setReconciling(false);
+          setReconciled(true);
+        }}
+      />
+    );
   }
 
   return (
@@ -154,8 +289,51 @@ export function App() {
       <DeskHeader control={desk} logout={logout} />
 
       {offline && (
-        <div className="bg-[#F6465D] px-3 py-1.5 text-center text-xs font-semibold text-white">
-          Çevrimdışı mod — internet bağlantısı bekleniyor
+        <div role="status" className="bg-[#F6465D] px-3 py-1.5 text-center text-xs font-semibold text-white">
+          Çevrimdışı mod — internet bağlantısı bekleniyor (işlemler kilitli)
+        </div>
+      )}
+
+      {!offline && (reconciling || !authVerified || !reconciled) && (
+        <div
+          role="status"
+          className={`px-3 py-1.5 text-center text-xs font-semibold border-b flex flex-wrap items-center justify-center gap-2 ${
+            !reconciling && !reconciled
+              ? 'bg-[#F6465D]/15 text-[var(--red)] border-[#F6465D]/40'
+              : 'bg-[#F0B90B]/20 text-[var(--gold)] border-[#F0B90B]/40'
+          }`}
+        >
+          <span>
+            {reconciling
+              ? 'Bağlantı yenilendi — oturum ve hesap verileri doğrulanıyor (işlemler geçici kilitli)'
+              : reconcileError
+                ? reconcileError
+                : !authVerified
+                  ? 'Oturum henüz doğrulanmadı (işlemler kilitli)'
+                  : 'Bağlantı sonrası hesap/fırsat verileri doğrulanamadı (işlemler kilitli)'}
+          </span>
+          {!reconciling && (
+            <button
+              type="button"
+              onClick={() => void reconcileAfterOnline()}
+              className="touch-target shrink-0 rounded border border-current px-2.5 py-0.5 text-xs font-semibold"
+            >
+              Tekrar Doğrula
+            </button>
+          )}
+        </div>
+      )}
+
+      {!offline && authError && (
+        <div role="alert" className="mx-3 mt-2 rounded-lg border border-[#F6465D]/45 bg-[#F6465D]/12 px-3 py-2 text-xs text-[var(--red)] flex flex-wrap items-center justify-between gap-2">
+          <span className="min-w-0 [overflow-wrap:anywhere]">{authError}</span>
+          <button
+            type="button"
+            onClick={() => void checkAuthStatus()}
+            className="touch-target shrink-0 rounded border border-current px-2.5 py-1 text-xs font-semibold"
+          >
+            Tekrar Dene
+          </button>
         </div>
       )}
 
@@ -198,7 +376,7 @@ export function App() {
             <button
               type="button"
               onClick={() => quickRotateFromAlert(eliteAlert.symbol)}
-              disabled={rotating}
+              disabled={offline || !authVerified || reconciling || !reconciled || !accountVerified || Boolean(accountError)}
               className="touch-target rounded bg-[#0ECB81] px-2.5 py-1 text-xs font-semibold text-[#0B0E11] disabled:opacity-50"
             >
               Hızlı Al
@@ -213,7 +391,7 @@ export function App() {
       <PwaInstallBanner />
 
       <main
-        className={`flex-1 w-full mx-auto p-3 pb-24 lg:pb-12 ${
+        className={`flex-1 w-full min-w-0 mx-auto p-3 pb-24 lg:pb-12 ${
           tab === 'tr' ? 'max-w-[1600px]' : 'max-w-7xl'
         }`}
       >
@@ -236,6 +414,12 @@ export function App() {
           {tab === 'settings' && <SettingsView control={desk} />}
         </Suspense>
       </main>
+      <RotationConfirmDialog
+        onResult={(res) => {
+          setRotateBanner(res);
+          setTab('tr');
+        }}
+      />
     </div>
   );
 }

@@ -93,12 +93,31 @@ impl ScanState {
         Ok(())
     }
 }
+fn normalize_rule_symbol(sym: &str) -> String {
+    sym.chars()
+        .filter(|c| *c != '_' && *c != '-' && *c != '/' && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+fn resolve_mode<'a>(sym: &str, rules: &'a BTreeMap<String, String>) -> &'a str {
+    if scanner::is_hard_banned(sym) {
+        return "fixed";
+    }
+    let norm = normalize_rule_symbol(sym);
+    rules
+        .get(sym)
+        .or_else(|| rules.get(&norm))
+        .map(String::as_str)
+        .unwrap_or("normal")
+}
+
 fn sync_rules(rules: &BTreeMap<String, String>) {
     let group = |kind: &str| {
         rules
             .iter()
-            .filter(|(_, v)| v.as_str() == kind)
-            .map(|(k, _)| k.clone())
+            .filter(|(k, v)| v.as_str() == kind && (kind != "exempt" || !scanner::is_hard_banned(k)))
+            .map(|(k, _)| normalize_rule_symbol(k))
             .collect::<Vec<_>>()
     };
     scanner::set_symbol_lists(&group("exempt"), &group("banned"));
@@ -171,7 +190,7 @@ pub async fn update_symbol(
     State(st): State<ServerState>,
     Json(req): Json<SymbolRequest>,
 ) -> Result<Json<Value>, StatusCode> {
-    let sym = req.symbol;
+    let sym = normalize_rule_symbol(&req.symbol);
     if !matches!(req.mode.as_str(), "normal" | "exempt" | "banned")
         || !sym.ends_with("TRY")
         || !st.rt.last_all_prices.read().await.contains_key(&sym)
@@ -218,11 +237,7 @@ pub async fn symbols(State(st): State<ServerState>) -> Json<Value> {
         let s = snaps
             .get(sym)
             .filter(|_| stamps.get(sym).is_some_and(|ts| now - ts <= 180));
-        let mode = if scanner::is_hard_banned(sym) {
-            "fixed"
-        } else {
-            rules.get(sym).map(String::as_str).unwrap_or("normal")
-        };
+        let mode = resolve_mode(sym, &rules);
         rows.push(
             json!({"symbol":sym,"price":px,"changes":changes,"mode":mode,"chop":s.map(|v|v.chop14),
             "adx":s.map(|v|v.adx14),"plus":s.map(|v|v.plus_di14),"minus":s.map(|v|v.minus_di14),
@@ -269,5 +284,19 @@ mod tests {
             .is_err());
         assert_eq!(state.seconds, 5);
         assert!(state.paused);
+    }
+
+    #[test]
+    fn resolve_mode_prioritizes_hard_ban_and_normalizes_symbols() {
+        let mut rules = BTreeMap::new();
+        rules.insert("PEPETRY".to_string(), "exempt".to_string());
+        rules.insert("BARTRY".to_string(), "banned".to_string());
+        rules.insert("TNSRTRY".to_string(), "exempt".to_string());
+
+        assert_eq!(resolve_mode("AVAXTRY", &rules), "normal");
+        assert_eq!(resolve_mode("pepe_try", &rules), "exempt");
+        assert_eq!(resolve_mode("bar-try", &rules), "banned");
+        assert_eq!(resolve_mode("TNSR_TRY", &rules), "fixed");
+        assert_eq!(resolve_mode("fogo_try", &rules), "fixed");
     }
 }

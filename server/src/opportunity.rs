@@ -34,6 +34,7 @@ pub fn evaluate_batch(
 ) -> Vec<OpportunityRow> {
     let w = OppWeights::default();
     let ml_bundle = ml::bundle();
+    let now_sec = chrono::Utc::now().timestamp();
     let mut out = Vec::with_capacity(snaps.len());
 
     for snap in snaps {
@@ -43,6 +44,8 @@ pub fn evaluate_batch(
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
         let (chg_1m, chg_3m, chg_5m) = compute_window_speeds(pts);
+        let sample_ts = pts.last().map(|&(ts, _)| ts).unwrap_or(now_sec);
+        let qh_vol_mult = quarter_hour_vol_mult(sample_ts);
 
         // TechSnapshot içinde h60 alanları olmadığından momentum/ch24 tabanlı güvenli kestirim
         let h60_up = chg_5m.unwrap_or(snap.ch24 * 0.25).clamp(-10.0, 15.0);
@@ -102,10 +105,10 @@ pub fn evaluate_batch(
         let ml_power = (tb_norm * 0.42 + bm_norm * 0.28 + fr_norm * 0.30) * 100.0;
 
         let c3 = chg_3m.unwrap_or(0.0);
-        let vel_score = (c1.max(0.0) * 35.0
+        let vel_score = (c1.max(0.0) * 35.0 * qh_vol_mult
             + c3.max(0.0) * 28.0
             + c5.max(0.0) * 22.0
-            + snap.vol_zscore_20.max(0.0) * 4.0)
+            + snap.vol_zscore_20.max(0.0) * 4.0 * qh_vol_mult)
             .clamp(0.0, 100.0);
 
         let vol_norm = ((snap.quote_vol_24h_try.max(1.0).log10() - 6.5) / 2.0).clamp(0.0, 1.0);
@@ -142,6 +145,12 @@ pub fn evaluate_batch(
         if climax_liq {
             final_score *= 0.80;
         }
+        if snap.market_breadth_up_pct > 0.0 && snap.market_breadth_up_pct < 35.0 {
+            final_score = (final_score - 6.0).max(0.0);
+        }
+        let (adjusted_score, meta_soft_veto) =
+            apply_rank_and_meta_adjustments(final_score, fc15.rank_score, fc15.meta_prob);
+        final_score = adjusted_score;
         if !effective_allow {
             final_score = final_score.min(35.0);
         } else if v6.stop_risk_prob > 0.18 && !is_ignition {
@@ -171,6 +180,7 @@ pub fn evaluate_batch(
             "VETO"
         } else if v6.stop_risk_prob <= max_elite_sr
             && !climax_liq
+            && !meta_soft_veto
             && fc15.pred_ret_pct >= 0.0
             && fc15.p_up > fc15.p_dn
             && (elite_by_score || elite_by_liq)
@@ -230,12 +240,38 @@ pub fn evaluate_batch(
         });
     }
 
-    out.sort_by(|a, b| {
+    sort_opportunities(&mut out);
+    out
+}
+
+fn sort_opportunities(rows: &mut [OpportunityRow]) {
+    rows.sort_by(|a, b| {
         b.v6_allow
             .cmp(&a.v6_allow)
             .then_with(|| cmp_desc(a.final_score, b.final_score))
     });
-    out
+}
+
+fn quarter_hour_vol_mult(sample_ts: i64) -> f64 {
+    let sec_of_hour = sample_ts.rem_euclid(3600);
+    if sec_of_hour % 900 < 60 { 0.85 } else { 1.0 }
+}
+
+fn apply_rank_and_meta_adjustments(
+    base_score: f64,
+    rank_score: Option<f64>,
+    meta_prob: Option<f64>,
+) -> (f64, bool) {
+    let rank_boost = rank_score
+        .filter(|v| v.is_finite())
+        .map(|r| r.clamp(-0.5, 0.5) * 4.0)
+        .unwrap_or(0.0);
+    let mut score = (base_score + rank_boost).clamp(0.0, 100.0);
+    let meta_soft_veto = meta_prob.is_some_and(|p| p.is_finite() && p < 0.12);
+    if meta_soft_veto {
+        score *= 0.85;
+    }
+    (score, meta_soft_veto)
 }
 
 fn compute_ignition_score(s: &TechSnapshot) -> f64 {
@@ -310,4 +346,88 @@ fn base_from_symbol(sym: &str) -> String {
 
 fn cmp_desc(a: f64, b: f64) -> std::cmp::Ordering {
     b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_row(symbol: &str, v6_allow: bool, final_score: f64) -> OpportunityRow {
+        OpportunityRow {
+            symbol: symbol.into(),
+            base: base_from_symbol(symbol),
+            last_price: 1.0,
+            chg_1m: None,
+            chg_5m: None,
+            ch24: 0.0,
+            final_score,
+            tier: String::new(),
+            short_liq_usdt: 0.0,
+            short_liq_count: 0,
+            spread_pct: None,
+            quote_vol_try: 0.0,
+            atr14_pct: 0.0,
+            stop_risk_prob: 0.0,
+            v6_allow,
+            eta_label: String::new(),
+            pred_15m_pct: 0.0,
+            pred_15m_price: 0.0,
+            pred_15m_up: 0.0,
+            pred_15m_dn: 0.0,
+            pred_15m_fast: 0.0,
+            pred_15m_rev: 0.0,
+            dna_hit1_rate: 0.0,
+            dna_samples: 0,
+        }
+    }
+
+    #[test]
+    fn sort_opportunities_orders_by_v6_allow_then_score_desc() {
+        let mut rows = vec![
+            sample_row("AAA_TRY", false, 95.0),
+            sample_row("BBB_TRY", true, 52.0),
+            sample_row("CCC_TRY", false, 40.0),
+            sample_row("DDD_TRY", true, 78.5),
+            sample_row("EEE_TRY", true, 78.5),
+        ];
+        sort_opportunities(&mut rows);
+        let ordered: Vec<(&str, bool, f64)> = rows
+            .iter()
+            .map(|r| (r.symbol.as_str(), r.v6_allow, r.final_score))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                ("DDD_TRY", true, 78.5),
+                ("EEE_TRY", true, 78.5),
+                ("BBB_TRY", true, 52.0),
+                ("AAA_TRY", false, 95.0),
+                ("CCC_TRY", false, 40.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn quarter_hour_vol_mult_dampens_first_minute() {
+        assert_eq!(quarter_hour_vol_mult(0), 0.85);
+        assert_eq!(quarter_hour_vol_mult(59), 0.85);
+        assert_eq!(quarter_hour_vol_mult(60), 1.0);
+        assert_eq!(quarter_hour_vol_mult(900), 0.85);
+        assert_eq!(quarter_hour_vol_mult(960), 1.0);
+    }
+
+    #[test]
+    fn rank_and_meta_adjustments_match_windows() {
+        let (s1, v1) = apply_rank_and_meta_adjustments(50.0, Some(0.5), Some(0.25));
+        assert!((s1 - 52.0).abs() < 1e-9);
+        assert!(!v1);
+
+        let (s2, v2) = apply_rank_and_meta_adjustments(50.0, Some(-1.0), Some(0.08));
+        assert!((s2 - 48.0 * 0.85).abs() < 1e-9);
+        assert!(v2);
+
+        let (s3, v3) = apply_rank_and_meta_adjustments(99.0, Some(f64::NAN), None);
+        assert!((s3 - 99.0).abs() < 1e-9);
+        assert!(!v3);
+    }
 }

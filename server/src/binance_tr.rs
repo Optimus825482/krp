@@ -1128,9 +1128,24 @@ async fn query_order_fill_state(
     Some((status, executed_qty))
 }
 
+fn can_fallback_to_market(
+    cancel_confirmed: bool,
+    order_status: Option<i64>,
+    allow_market_fallback: bool,
+    remaining_try: f64,
+) -> bool {
+    if !allow_market_fallback || !cancel_confirmed || !remaining_try.is_finite() || remaining_try < 15.0 {
+        return false;
+    }
+    match order_status {
+        Some(status) => matches!(status, 3 | 6),
+        None => true,
+    }
+}
+
 /// Join best bid with a Post-Only `LIMIT_MAKER` buy, poll briefly for fill,
 /// cancel if OBI drops below `-0.25` or `max_wait_ms` elapses, and optionally
-/// fall back to a market buy for the unfilled TRY remainder.
+/// fall back to a market buy only after cancellation is confirmed.
 pub async fn execute_hybrid_maker_buy(
     client: &reqwest::Client,
     api_key: &str,
@@ -1170,23 +1185,7 @@ pub async fn execute_hybrid_maker_buy(
     }
 
     let target_qty = try_amount / best_bid;
-    let maker_resp = match limit_maker_buy(client, api_key, api_secret, symbol, target_qty, best_bid).await {
-        Ok(v) => v,
-        Err(err) => {
-            if allow_market_fallback {
-                let fb = market_buy(client, api_key, api_secret, symbol, try_amount).await?;
-                return Ok(HybridBuyResult {
-                    mode: "MARKET_FALLBACK",
-                    order_id: None,
-                    filled_qty: 0.0,
-                    cancelled_for_toxicity: false,
-                    maker_response: None,
-                    fallback_response: Some(fb),
-                });
-            }
-            return Err(err);
-        }
-    };
+    let maker_resp = limit_maker_buy(client, api_key, api_secret, symbol, target_qty, best_bid).await?;
 
     let order_id = maker_resp
         .get("data")
@@ -1210,11 +1209,14 @@ pub async fn execute_hybrid_maker_buy(
     let poll_step_ms = 500u64;
     let mut filled_qty = 0.0_f64;
     let mut cancelled_for_toxicity = false;
+    let mut cancel_confirmed;
+    let mut last_status: Option<i64> = None;
 
     loop {
         if let Some((status, exec_qty)) =
             query_order_fill_state(client, api_key, api_secret, &oid).await
         {
+            last_status = Some(status);
             filled_qty = exec_qty.max(filled_qty);
             if status == 2 || filled_qty >= target_qty * 0.999 {
                 return Ok(HybridBuyResult {
@@ -1227,6 +1229,7 @@ pub async fn execute_hybrid_maker_buy(
                 });
             }
             if matches!(status, 3 | 6) {
+                cancel_confirmed = true;
                 break;
             }
         }
@@ -1239,11 +1242,37 @@ pub async fn execute_hybrid_maker_buy(
 
         if should_cancel_maker_for_toxicity(live_obi, elapsed_ms, max_wait_ms) {
             cancelled_for_toxicity = live_obi.is_finite() && live_obi < -0.25;
-            let _ = cancel_order(client, api_key, api_secret, symbol, &oid).await;
-            if let Some((_, exec_qty)) =
+            match cancel_order(client, api_key, api_secret, symbol, &oid).await {
+                Ok(()) => {
+                    cancel_confirmed = true;
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "Maker emir iptali doğrulanamadı, ikinci piyasa alımı yapılmadı: {err}"
+                    ));
+                }
+            }
+            if let Some((status, exec_qty)) =
                 query_order_fill_state(client, api_key, api_secret, &oid).await
             {
+                last_status = Some(status);
                 filled_qty = exec_qty.max(filled_qty);
+                if status == 2 {
+                    return Ok(HybridBuyResult {
+                        mode: "MAKER_FILLED",
+                        order_id,
+                        filled_qty,
+                        cancelled_for_toxicity,
+                        maker_response: Some(maker_resp),
+                        fallback_response: None,
+                    });
+                }
+                if !matches!(status, 3 | 6) {
+                    return Err(
+                        "Maker emir iptali doğrulanamadı, emir hâlâ açık görünüyor; ikinci piyasa alımı yapılmadı."
+                            .to_string(),
+                    );
+                }
             }
             break;
         }
@@ -1264,7 +1293,7 @@ pub async fn execute_hybrid_maker_buy(
     }
 
     let remaining_try = (try_amount - filled_qty * best_bid).max(0.0);
-    if allow_market_fallback && remaining_try >= 15.0 {
+    if can_fallback_to_market(cancel_confirmed, last_status, allow_market_fallback, remaining_try) {
         let fb = market_buy(client, api_key, api_secret, symbol, remaining_try).await?;
         let mode = if filled_qty > 0.0 {
             "MAKER_PARTIAL_MARKET"
@@ -1517,6 +1546,24 @@ mod tests {
         assert!(build_limit_maker_buy_params("BTC_TRY", 0.0, 100.0, &flt).is_err());
         assert!(build_limit_maker_buy_params("BTC_TRY", 1.0, -5.0, &flt).is_err());
         assert!(build_limit_maker_buy_params("BTC_TRY", 0.05, 100.0, &flt).is_err());
+    }
+
+    #[test]
+    fn market_fallback_requires_confirmed_cancel() {
+        use super::can_fallback_to_market;
+        // Unconfirmed cancel must never fall back to a second market order.
+        assert!(!can_fallback_to_market(false, Some(3), true, 100.0));
+        assert!(!can_fallback_to_market(false, None, true, 100.0));
+        // Confirmed cancel but still open/active status must not fall back.
+        assert!(!can_fallback_to_market(true, Some(1), true, 100.0));
+        assert!(!can_fallback_to_market(true, Some(2), true, 100.0));
+        // Explicitly disabled fallback or sub-minimum remainder must not fall back.
+        assert!(!can_fallback_to_market(true, Some(3), false, 100.0));
+        assert!(!can_fallback_to_market(true, Some(3), true, 10.0));
+        // Confirmed terminal cancel/expire with sufficient remainder may fall back.
+        assert!(can_fallback_to_market(true, Some(3), true, 50.0));
+        assert!(can_fallback_to_market(true, Some(6), true, 50.0));
+        assert!(can_fallback_to_market(true, None, true, 50.0));
     }
 
     #[test]

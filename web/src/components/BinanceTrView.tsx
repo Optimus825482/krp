@@ -1,11 +1,30 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Bot, Plus, Power, RefreshCw, Search, ShieldAlert, SlidersHorizontal, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
-import { confirmRotation, postTrAction, sendRotation, sendTrade } from '../tradeRequests';
+import {
+  ACCOUNT_UNVERIFIED_TRADE_ERROR,
+  AUTH_UNVERIFIED_TRADE_ERROR,
+  OFFLINE_TRADE_ERROR,
+  RECONCILE_FAILED_TRADE_ERROR,
+  RECONCILING_TRADE_ERROR,
+  clearPendingTradeRequest,
+  getAccountPayloadError,
+  getStatusQueryBlockReason,
+  loadPendingTradeRequest,
+  postTrAction,
+  queryTradeRequestStatus,
+  savePendingTradeRequest,
+  sendTrade,
+  type PendingTradeRequest,
+  type TradeResult,
+} from '../tradeRequests';
 import type { EntryGateConfig } from '../types';
-import { ChartView } from './ChartView';
 import { EntryGateSettings } from './EntryGateSettings';
+import { ExitRadarPanel } from './ExitRadarPanel';
+import { M1BurstAlert } from './M1BurstAlert';
 import { ScannerAiView } from './ScannerAiView';
+
+const ChartView = lazy(() => import('./ChartView').then((m) => ({ default: m.ChartView })));
 
 interface TrAssetBalanceDto {
   asset: string;
@@ -88,6 +107,22 @@ interface SmartStopLogDto {
 }
 
 type OrderMode = 'market_buy' | 'limit_buy' | 'limit_sell' | 'stop_limit' | 'oco';
+type PendingOrderConfirm = {
+  id: number;
+  url: Parameters<typeof sendTrade>[0];
+  payload: { symbol: string } & Record<string, string | number>;
+  successMessage: string;
+  progressMessage: string;
+  side: 'ALIM' | 'SATIM';
+  orderTypeLabel: string;
+  symbol: string;
+  qtyDisplay: string;
+  tryDisplay: string;
+  fields: Array<{ label: string; value: string }>;
+  fingerprint: string;
+  sellAsset?: string;
+  sellQty?: number;
+};
 type TradeHistory =
   | { symbol: string; status: 'loading' | 'error' }
   | { symbol: string; status: 'ready'; trades: TrTradeRecord[] };
@@ -124,8 +159,31 @@ export function BinanceTrView() {
   const livePrices = useAppStore((s) => s.livePrices);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const openChart = useAppStore((s) => s.openChart);
-
-  const [tr, setTr] = useState<TrAccountDto | null>(null);
+  const offline = useAppStore((s) => s.offline);
+  const authVerified = useAppStore((s) => s.authVerified);
+  const reconciling = useAppStore((s) => s.reconciling);
+  const reconciled = useAppStore((s) => s.reconciled);
+  const accountVerified = useAppStore((s) => s.accountVerified);
+  const storeAccountError = useAppStore((s) => s.accountError);
+  const storeAccountData = useAppStore((s) => s.accountData);
+  const tr = storeAccountData as TrAccountDto | null;
+  const accountError = (tr ? getAccountPayloadError(tr) : null) || storeAccountError;
+  const isOffline = offline || (typeof navigator !== 'undefined' && navigator.onLine === false);
+  const statusQueryBlocked = isOffline || !authVerified || reconciling;
+  const tradeBlocked = isOffline || !authVerified || reconciling || !reconciled || !accountVerified || Boolean(accountError);
+  const tradeBlockMsg = isOffline
+    ? OFFLINE_TRADE_ERROR
+    : reconciling
+      ? RECONCILING_TRADE_ERROR
+      : !authVerified
+        ? AUTH_UNVERIFIED_TRADE_ERROR
+        : !reconciled
+          ? RECONCILE_FAILED_TRADE_ERROR
+          : accountError
+            ? `Hesap verisi geçersiz (${accountError}). Yeni işlem ve rotasyon kilitli.`
+            : !accountVerified
+              ? ACCOUNT_UNVERIFIED_TRADE_ERROR
+              : null;
   const [autoState, setAutoState] = useState<TrAutoState | null>(null);
   const [autoBusy, setAutoBusy] = useState(false);
   const [autoScanning, setAutoScanning] = useState(false);
@@ -135,6 +193,9 @@ export function BinanceTrView() {
   const [hideSmall, setHideSmall] = useState(true);
   const [showOrderPanel, setShowOrderPanel] = useState(false);
   const [splitSymbol, setSplitSymbol] = useState<string | null>(null);
+  const [splitMode, setSplitMode] = useState<'ai' | 'dual'>('ai');
+  const [dualSecondarySymbol, setDualSecondarySymbol] = useState<string | null>(null);
+  const [mobileDualPane, setMobileDualPane] = useState<'primary' | 'secondary'>('primary');
   const [assistantOpen, setAssistantOpen] = useState(false);
 
   const [orderMode, setOrderMode] = useState<OrderMode>('market_buy');
@@ -165,15 +226,26 @@ export function BinanceTrView() {
   const stopListRequest = useRef(0);
   const [stopPending, setStopPending] = useState(false);
   const stopPendingRef = useRef(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingOrderConfirm | null>(null);
+  const [pendingRequest, setPendingRequest] = useState<PendingTradeRequest | null>(() => loadPendingTradeRequest());
+  const [queryingStatus, setQueryingStatus] = useState(false);
+  const confirmDialogRef = useRef<HTMLDialogElement | null>(null);
+  const confirmSeqRef = useRef(0);
+  const confirmingRef = useRef(false);
 
   const rowMap = useMemo(() => {
-    const m = new Map<string, { price: number; chg5m: number; ml15: number; rev: number }>();
+    const m = new Map<string, { symbol: string; price: number; last_price: number; chg5m: number; chg_5m: number; ml15: number; pred_15m_pct: number; rev: number; pred_15m_rev: number }>();
     for (const r of snapshot?.rows ?? []) {
       m.set(r.symbol.toUpperCase(), {
+        symbol: r.symbol.toUpperCase(),
         price: r.last_price,
+        last_price: r.last_price,
         chg5m: r.chg_5m ?? 0,
+        chg_5m: r.chg_5m ?? 0,
         ml15: r.pred_15m_pct,
+        pred_15m_pct: r.pred_15m_pct,
         rev: r.pred_15m_rev,
+        pred_15m_rev: r.pred_15m_rev,
       });
     }
     return m;
@@ -211,11 +283,31 @@ export function BinanceTrView() {
 
   async function refreshAccount(manual = false) {
     if (manual) setBusy(true);
+    const seq = useAppStore.getState().nextAccountSeq();
     try {
       await Promise.allSettled([
-        fetch('/api/tr/account').then(async (response) => {
-          if (response.ok) setTr(await response.json());
-        }),
+        fetch('/api/tr/account', { cache: 'no-store' })
+          .then(async (response) => {
+            if (!response.ok) {
+              useAppStore.getState().applyAccountResult(seq, false, `hesap (HTTP ${response.status})`);
+              return;
+            }
+            const acct: unknown = await response.json().catch(() => null);
+            const err = getAccountPayloadError(acct);
+            useAppStore
+              .getState()
+              .applyAccountResult(
+                seq,
+                err === null,
+                err,
+                acct && typeof acct === 'object' && !Array.isArray(acct)
+                  ? (acct as Record<string, unknown>)
+                  : null,
+              );
+          })
+          .catch(() => {
+            useAppStore.getState().applyAccountResult(seq, false, 'hesap (ağ hatası)');
+          }),
         refreshSmartStops(),
       ]);
     } finally {
@@ -255,8 +347,17 @@ export function BinanceTrView() {
         }
       })
       .catch(() => {});
+    const onDeskRefresh = () => {
+      if (!(typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        void refreshAccount(false);
+      }
+    };
+    window.addEventListener('desk-refresh', onDeskRefresh);
     const t = window.setInterval(() => refreshAccount(false), 5000);
-    return () => window.clearInterval(t);
+    return () => {
+      window.clearInterval(t);
+      window.removeEventListener('desk-refresh', onDeskRefresh);
+    };
   }, []);
 
   useEffect(() => {
@@ -327,7 +428,56 @@ export function BinanceTrView() {
     setTpInput(live > 0 ? (live * 1.03).toFixed(digits) : '');
   }
 
-  async function runFormAction(action: () => Promise<{ text: string }>, progress: string) {
+  const orderFingerprint = `${tr?.configured ? '1' : '0'}|${orderMode}|${orderSymbol ?? ''}|${symQuery}|${buyTry}|${qtyInput}|${priceInput}|${stopInput}|${tpInput}`;
+
+  useEffect(() => {
+    if (tradeBlocked) {
+      setPendingConfirm(null);
+      setSymFocused(false);
+    }
+  }, [tradeBlocked]);
+
+  useEffect(() => {
+    setPendingConfirm((current) => {
+      if (!current) return null;
+      if (current.sellAsset && current.sellQty !== undefined) {
+        if (!current.fingerprint.startsWith(`${tr?.configured ? '1' : '0'}|`)) {
+          setMsg('Hesap durumu değiştiği için satış onayı iptal edildi.');
+          return null;
+        }
+        const bal = tr?.balances.find((b) => b.asset.toUpperCase() === current.sellAsset?.toUpperCase());
+        if (!bal || Math.abs(bal.free - current.sellQty) > 1e-12) {
+          setMsg(`${current.sellAsset} serbest miktarı değiştiği için satış onayı iptal edildi.`);
+          return null;
+        }
+        return current;
+      }
+      return current.fingerprint === orderFingerprint ? current : null;
+    });
+  }, [orderFingerprint, tr]);
+
+  useEffect(() => {
+    const dlg = confirmDialogRef.current;
+    if (!dlg) return;
+    if (pendingConfirm) {
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [pendingConfirm]);
+
+  function getEstimatedLivePrice(sym: string): number {
+    const up = sym.toUpperCase();
+    const base = up.replace(/TRY$/i, '');
+    const bal = tr?.balances.find((b) => b.asset.toUpperCase() === base);
+    return livePrices[up] ?? (bal?.live_price && bal.live_price > 0 ? bal.live_price : (rowMap.get(up)?.price ?? 0));
+  }
+
+  async function runFormAction(action: () => Promise<TradeResult>, progress: string, symbolForPending?: string) {
+    if (tradeBlockMsg) {
+      setMsg(tradeBlockMsg);
+      return;
+    }
     if (submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
@@ -336,6 +486,20 @@ export function BinanceTrView() {
     try {
       const result = await action();
       setMsg(result.text);
+      if (result.pending && result.requestId) {
+        const nextPending: PendingTradeRequest = {
+          requestId: result.requestId,
+          symbol: symbolForPending || orderSymbol || 'EMİR',
+          orderId: result.orderId,
+          message: result.text,
+          text: result.text,
+        };
+        savePendingTradeRequest(nextPending);
+        setPendingRequest(nextPending);
+      } else if (result.terminal === true || (!result.pending && !result.errorRetryable)) {
+        clearPendingTradeRequest();
+        setPendingRequest(null);
+      }
       void refreshAccount(true);
     } finally {
       submittingRef.current = false;
@@ -343,8 +507,45 @@ export function BinanceTrView() {
     }
   }
 
-  async function submitOrder(e: FormEvent) {
+  async function handleQueryPendingStatus() {
+    if (!pendingRequest || queryingStatus) return;
+    const statusBlock = getStatusQueryBlockReason();
+    if (statusBlock) {
+      setMsg(statusBlock);
+      return;
+    }
+    setQueryingStatus(true);
+    try {
+      const result = await queryTradeRequestStatus(pendingRequest.requestId);
+      setMsg(result.text);
+      if (result.terminal === true || (!result.pending && !result.errorRetryable)) {
+        clearPendingTradeRequest();
+        setPendingRequest(null);
+        void refreshAccount(true);
+      } else {
+        setPendingRequest((prev) => {
+          if (!prev) return null;
+          const next: PendingTradeRequest = {
+            ...prev,
+            orderId: result.orderId ?? prev.orderId,
+            message: result.text,
+            text: result.text,
+          };
+          savePendingTradeRequest(next);
+          return next;
+        });
+      }
+    } finally {
+      setQueryingStatus(false);
+    }
+  }
+
+  function submitOrder(e: FormEvent) {
     e.preventDefault();
+    if (tradeBlockMsg) {
+      setMsg(tradeBlockMsg);
+      return;
+    }
     if (!orderSymbol || submittingRef.current) return;
     let url: Parameters<typeof sendTrade>[0];
     let values: Record<string, number>;
@@ -352,66 +553,164 @@ export function BinanceTrView() {
     const price = Number(priceInput) || 0;
     const stopPx = Number(stopInput) || 0;
     const tpPx = Number(tpInput) || 0;
+    const livePx = getEstimatedLivePrice(orderSymbol);
+
+    let side: 'ALIM' | 'SATIM';
+    let orderTypeLabel: string;
+    let qtyDisplay: string;
+    let tryDisplay: string;
+    const fields: Array<{ label: string; value: string }> = [];
 
     switch (orderMode) {
-      case 'market_buy':
+      case 'market_buy': {
         url = '/api/tr/buy';
-        values = { try_amount: Number(buyTry) };
+        const amount = Number(buyTry);
+        values = { try_amount: amount };
+        side = 'ALIM';
+        orderTypeLabel = 'Piyasa Al';
+        tryDisplay = `${amount.toFixed(2)} TRY`;
+        qtyDisplay = livePx > 0 ? `≈ ${fmtQty(amount / livePx)} (Tahmini)` : 'Piyasa fiyatına göre (Tahmini)';
+        fields.push({
+          label: 'Piyasa Fiyatı (Tahmini)',
+          value: livePx > 0 ? `${fmtPx(livePx)} TRY` : 'Anlık fiyat alınamadı',
+        });
         break;
+      }
       case 'limit_buy':
       case 'limit_sell':
         url = orderMode === 'limit_buy' ? '/api/tr/limit-buy' : '/api/tr/limit-sell';
         values = { quantity: qty, price };
+        side = orderMode === 'limit_buy' ? 'ALIM' : 'SATIM';
+        orderTypeLabel = orderMode === 'limit_buy' ? 'Limit Al' : 'Limit Sat';
+        qtyDisplay = fmtQty(qty);
+        tryDisplay = `${(qty * price).toFixed(2)} TRY`;
+        fields.push({ label: 'Limit Fiyat', value: `${fmtPx(price)} TRY` });
         break;
       case 'stop_limit':
         url = '/api/tr/stop-limit-sell';
         values = { quantity: qty, stop_price: stopPx, limit_price: price };
+        side = 'SATIM';
+        orderTypeLabel = 'Stop-Limit Sat';
+        qtyDisplay = fmtQty(qty);
+        tryDisplay = `≈ ${(qty * price).toFixed(2)} TRY (Tahmini)`;
+        fields.push({ label: 'Stop Tetik Fiyat', value: `${fmtPx(stopPx)} TRY` });
+        fields.push({ label: 'Limit Fiyat', value: `${fmtPx(price)} TRY` });
         break;
-      case 'oco':
+      case 'oco': {
+        const slLimit = priceInput === '' ? stopPx * 0.995 : price;
         url = '/api/tr/oco-sell';
         values = {
           quantity: qty,
           tp_price: tpPx,
           sl_stop_price: stopPx,
-          sl_limit_price: priceInput === '' ? stopPx * 0.995 : price,
+          sl_limit_price: slLimit,
         };
+        side = 'SATIM';
+        orderTypeLabel = 'OCO (TP+SL)';
+        qtyDisplay = fmtQty(qty);
+        tryDisplay = `≈ ${(qty * tpPx).toFixed(2)} TRY (TP Tahmini)`;
+        fields.push({ label: 'TP Fiyatı', value: `${fmtPx(tpPx)} TRY` });
+        fields.push({ label: 'SL Stop Tetik Fiyat', value: `${fmtPx(stopPx)} TRY` });
+        fields.push({ label: 'SL Limit Fiyat', value: `${fmtPx(slLimit)} TRY` });
         break;
+      }
     }
 
     if (!Object.values(values).every((value) => Number.isFinite(value) && value > 0)) {
       setMsg('Emir için gerekli tutar, miktar ve fiyatları sıfırdan büyük girin.');
       return;
     }
-    await runFormAction(
-      () => sendTrade(url, { symbol: orderSymbol, ...values }, `${orderSymbol} emri borsaya iletildi.`),
-      `${orderSymbol} emri gönderiliyor…`,
-    );
+
+    setPendingConfirm({
+      id: ++confirmSeqRef.current,
+      url,
+      payload: { symbol: orderSymbol, ...values },
+      successMessage: `${orderSymbol} emri borsaya iletildi.`,
+      progressMessage: `${orderSymbol} emri gönderiliyor…`,
+      side,
+      orderTypeLabel,
+      symbol: orderSymbol,
+      qtyDisplay,
+      tryDisplay,
+      fields,
+      fingerprint: orderFingerprint,
+    });
   }
 
-  async function rotateBuy() {
-    if (!orderSymbol || submittingRef.current || !confirmRotation(orderSymbol)) return;
-    await runFormAction(() => sendRotation(orderSymbol), `${orderSymbol} rotasyonu yürütülüyor…`);
+  function rotateBuy() {
+    if (tradeBlockMsg) {
+      setMsg(tradeBlockMsg);
+      return;
+    }
+    if (!orderSymbol || submittingRef.current) return;
+    useAppStore.getState().requestRotation(orderSymbol);
   }
 
-  async function marketSell(asset: string, qty: number) {
-    await runFormAction(async () => {
-      try {
-        const { response, result } = await postTrAction('/api/tr/sell', { symbol: asset, quantity: qty });
-        if (!response.ok || result?.ok !== true) {
-          return { text: result?.error ?? `${asset} piyasa satışı doğrulanamadı.` };
-        }
-        return {
-          text: result.pending
-            ? `${asset} piyasa satışının sonucu doğrulanıyor.`
-            : `${asset} piyasa satışı gönderildi.`,
-        };
-      } catch {
-        return { text: `${asset} piyasa satışı doğrulanamadı.` };
+  function requestMarketSell(asset: string, qty: number, livePx: number) {
+    if (tradeBlockMsg) {
+      setMsg(tradeBlockMsg);
+      return;
+    }
+    if (submittingRef.current || !(qty > 0)) return;
+    const sym = `${asset.toUpperCase()}TRY`;
+    const estTry = livePx > 0 ? qty * livePx : 0;
+    setPendingConfirm({
+      id: ++confirmSeqRef.current,
+      url: '/api/tr/sell',
+      payload: { symbol: asset, quantity: qty },
+      successMessage: `${asset} piyasa satışı gönderildi.`,
+      progressMessage: `${asset} piyasa satışı gönderiliyor…`,
+      side: 'SATIM',
+      orderTypeLabel: 'Piyasa Sat (Kapat)',
+      symbol: sym,
+      qtyDisplay: fmtQty(qty),
+      tryDisplay: estTry > 0 ? `≈ ${estTry.toFixed(2)} TRY (Tahmini)` : 'Piyasa fiyatına göre (Tahmini)',
+      fields: [
+        {
+          label: 'Piyasa Fiyatı (Tahmini)',
+          value: livePx > 0 ? `${fmtPx(livePx)} TRY` : 'Anlık fiyat alınamadı',
+        },
+      ],
+      fingerprint: `${tr?.configured ? '1' : '0'}|sell|${asset}|${qty}`,
+      sellAsset: asset,
+      sellQty: qty,
+    });
+  }
+
+  async function executePendingConfirm() {
+    const order = pendingConfirm;
+    if (!order || confirmingRef.current || submittingRef.current) return;
+    if (tradeBlockMsg) {
+      setPendingConfirm(null);
+      setMsg(tradeBlockMsg);
+      return;
+    }
+    if (order.sellAsset && order.sellQty !== undefined) {
+      const latestBal = tr?.balances.find((b) => b.asset.toUpperCase() === order.sellAsset?.toUpperCase());
+      if (!tr?.configured || !latestBal || Math.abs(latestBal.free - order.sellQty) > 1e-12) {
+        setPendingConfirm(null);
+        setMsg(`${order.sellAsset} serbest miktarı değiştiği için satış onayı iptal edildi.`);
+        return;
       }
-    }, `${asset} piyasa satışı gönderiliyor…`);
+    }
+    confirmingRef.current = true;
+    setPendingConfirm(null);
+    try {
+      await runFormAction(
+        () => sendTrade(order.url, order.payload, order.successMessage),
+        order.progressMessage,
+        order.symbol,
+      );
+    } finally {
+      confirmingRef.current = false;
+    }
   }
 
   async function toggleSmartStop(asset: string, qty: number, entryPrice: number, mode: 'be' | 'trail' | 'all', isSet: boolean) {
+    if (isOffline) {
+      setMsg(OFFLINE_TRADE_ERROR);
+      return;
+    }
     if (stopPendingRef.current) return;
     stopPendingRef.current = true;
     setStopPending(true);
@@ -454,12 +753,21 @@ export function BinanceTrView() {
   }
 
   async function cancelOrder(symbol: string, order_id: string) {
-    await fetch('/api/tr/cancel', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbol, order_id }),
-    });
-    refreshAccount(true);
+    if (isOffline) {
+      setMsg(OFFLINE_TRADE_ERROR);
+      return;
+    }
+    try {
+      const { response, result } = await postTrAction('/api/tr/cancel', { symbol, order_id });
+      if (!response.ok || result?.ok === false) {
+        setMsg(result?.error || `${symbol} emir iptali başarısız (HTTP ${response.status}).`);
+        return;
+      }
+      setMsg(result?.message || `${symbol} emri iptal edildi.`);
+      void refreshAccount(true);
+    } catch {
+      setMsg(`${symbol} emir iptali sunucuya iletilemedi.`);
+    }
   }
 
   const visiblePositions = useMemo(() => {
@@ -500,18 +808,45 @@ export function BinanceTrView() {
 
   const totalPnlTry = liveTotals.totalPnlTry;
   const totalPnlPct = liveTotals.totalPnlPct;
+  const allowedSymbolsSet = useMemo(() => {
+    return mergedSymbols.length > 0 ? new Set(mergedSymbols.map((s) => s.toUpperCase())) : null;
+  }, [mergedSymbols]);
+
   const activeAiSymbol =
     splitSymbol ?? (visiblePositions[0] ? `${visiblePositions[0].asset}TRY` : selectedSymbol);
 
+  const effectiveSecondarySymbol = useMemo(() => {
+    if (dualSecondarySymbol) return dualSecondarySymbol;
+    const alt = visiblePositions.find((p) => `${p.asset.toUpperCase()}TRY` !== splitSymbol?.toUpperCase());
+    return alt ? `${alt.asset.toUpperCase()}TRY` : (splitSymbol ?? selectedSymbol ?? 'BTCTRY');
+  }, [dualSecondarySymbol, visiblePositions, splitSymbol, selectedSymbol]);
+
+  function openDualChartFor(sym?: string) {
+    const primary = sym ?? splitSymbol ?? (visiblePositions[0] ? `${visiblePositions[0].asset.toUpperCase()}TRY` : selectedSymbol || 'BTCTRY');
+    setSplitSymbol(primary);
+    setSplitMode('dual');
+    setMobileDualPane('primary');
+  }
+
   return (
     <div className="space-y-3">
+      {tradeBlocked && (
+        <div role="status" className="rounded-lg border border-[#F6465D]/60 bg-[#F6465D]/15 px-3 py-2 text-xs font-semibold text-[var(--red)]">
+          {isOffline
+            ? 'Çevrimdışı: İnternet bağlantısı yok. Gerçek hesap emir ve işlem butonları kilitlendi.'
+            : reconciling
+              ? 'Bağlantı yenilendi: Oturum ve hesap verileri doğrulanana kadar emir ve işlem butonları kilitli.'
+              : 'Oturum henüz doğrulanmadı. Gerçek hesap emir ve işlem butonları kilitli.'}
+        </div>
+      )}
+
       {/* Masaüstü ile Birebir Üst Araç Çubuğu & Canlı Hesap Özeti */}
-      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-1.5">
+      <div className="min-w-0 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="min-w-0 flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={() => setSubTab('positions')}
-            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-[background-color,border-color,color] duration-150 ${
               subTab === 'positions'
                 ? 'bg-[#0ECB81]/20 border border-[#0ECB81] text-[var(--green)]'
                 : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)] hover:text-[var(--text)]'
@@ -522,7 +857,7 @@ export function BinanceTrView() {
           <button
             type="button"
             onClick={() => setSubTab('orders')}
-            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-[background-color,border-color,color] duration-150 ${
               subTab === 'orders'
                 ? 'bg-[#F0B90B]/20 border border-[#F0B90B] text-[var(--gold)]'
                 : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)] hover:text-[var(--text)]'
@@ -533,7 +868,7 @@ export function BinanceTrView() {
           <button
             type="button"
             onClick={() => setSubTab('history')}
-            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-[background-color,border-color,color] duration-150 ${
               subTab === 'history'
                 ? 'bg-[#F0B90B]/20 border border-[#F0B90B] text-[var(--gold)]'
                 : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)] hover:text-[var(--text)]'
@@ -554,7 +889,7 @@ export function BinanceTrView() {
           <button
             type="button"
             onClick={() => setSubTab('smart_stop')}
-            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-[background-color,border-color,color] duration-150 ${
               subTab === 'smart_stop'
                 ? 'bg-[#F0B90B]/20 border border-[#F0B90B] text-[var(--gold)]'
                 : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)] hover:text-[var(--text)]'
@@ -564,9 +899,26 @@ export function BinanceTrView() {
           </button>
           <button
             type="button"
+            onClick={() => {
+              if (splitSymbol && splitMode === 'dual') {
+                setSplitSymbol(null);
+              } else {
+                openDualChartFor();
+              }
+            }}
+            className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold transition-[background-color,border-color,color] duration-150 ${
+              splitSymbol && splitMode === 'dual'
+                ? 'bg-[#F0B90B]/20 border border-[#F0B90B] text-[var(--gold)]'
+                : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)] hover:text-[var(--text)]'
+            }`}
+          >
+            Çift Grafik
+          </button>
+          <button
+            type="button"
             onClick={() => refreshAccount(true)}
-            disabled={busy}
-            className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 text-xs font-medium text-[var(--text)] flex items-center gap-1"
+            disabled={busy || isOffline}
+            className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 text-xs font-medium text-[var(--text)] flex items-center gap-1 disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
             Hesabı Yenile
@@ -612,15 +964,77 @@ export function BinanceTrView() {
         </div>
       </div>
 
+      {msg && (
+        <div className="rounded-lg border border-[#F0B90B]/40 bg-[#F0B90B]/10 px-3 py-2 text-xs text-[var(--gold)] flex flex-wrap items-center justify-between gap-2">
+          <span role="status" className="min-w-0 [overflow-wrap:anywhere]">{msg}</span>
+          <button type="button" onClick={() => setMsg(null)} aria-label="İşlem mesajını kapat" className="touch-target shrink-0 text-[var(--muted)] hover:text-[var(--text)] inline-flex items-center justify-center">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {pendingRequest && (
+        <div className="rounded-lg border border-[#F0B90B]/60 bg-[#F0B90B]/15 px-3 py-2 text-xs text-[var(--gold)] flex flex-wrap items-center justify-between gap-2">
+          <span role="status" className="min-w-0 [overflow-wrap:anywhere]">
+            Bekleyen istek: <strong>{pendingRequest.symbol}</strong>
+            {pendingRequest.orderId != null ? ` · Emir #${pendingRequest.orderId}` : ''} — {pendingRequest.text}
+          </span>
+          <button
+            type="button"
+            disabled={queryingStatus || statusQueryBlocked}
+            onClick={() => void handleQueryPendingStatus()}
+            className="touch-target shrink-0 rounded-md border border-[#F0B90B] bg-[#F0B90B] px-3 py-1.5 text-xs font-bold text-[#0B0E11] disabled:opacity-50"
+          >
+            {queryingStatus ? 'Sorgulanıyor…' : 'Durumu Sorgula'}
+          </button>
+        </div>
+      )}
+
       {!tr?.configured ? (
         <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <span className="text-[var(--muted)]">
-            Gerçek Binance TR hesabınızı görmek ve işlem açmak için Coolify / <code>.env</code> içine{' '}
-            <code>BINANCE_TR_API_KEY</code> ve <code>BINANCE_TR_API_SECRET</code> ekleyin.
-          </span>
+          {storeAccountError ? (
+            <span role="alert" className="text-[var(--red)] min-w-0 [overflow-wrap:anywhere]">
+              Hesap verisi alınamadı ({storeAccountError}). Yeni işlem ve rotasyon kilitli.
+            </span>
+          ) : (
+            <span className="text-[var(--muted)]">
+              Gerçek Binance TR hesabınızı görmek ve işlem açmak için Coolify / <code>.env</code> içine{' '}
+              <code>BINANCE_TR_API_KEY</code> ve <code>BINANCE_TR_API_SECRET</code> ekleyin.
+            </span>
+          )}
         </div>
       ) : (
         <>
+          <M1BurstAlert
+            rows={snapshot?.rows ?? []}
+            freeTry={tr?.free_try ?? 0}
+            allowedSymbols={allowedSymbolsSet}
+            isOffline={isOffline}
+            authVerified={authVerified}
+            reconciling={reconciling}
+            reconciled={reconciled}
+            accountVerified={accountVerified}
+            accountError={accountError}
+            submitting={submitting}
+            onInspectSymbol={(sym) => {
+              setSubTab('positions');
+              setSplitSymbol(sym);
+              setSplitMode('dual');
+            }}
+            onConfirmBuy={async ({ symbol, tryAmount }) => {
+              await runFormAction(
+                () =>
+                  sendTrade(
+                    '/api/tr/buy',
+                    { symbol, try_amount: tryAmount },
+                    `${symbol} M1 Patlama piyasa alımı borsaya iletildi.`,
+                  ),
+                `${symbol} M1 Patlama alımı gönderiliyor…`,
+                symbol,
+              );
+            }}
+          />
+
           {/* Gerçek Hesap Otonom Sistemi */}
           <div
             className={`rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
@@ -632,8 +1046,12 @@ export function BinanceTrView() {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={autoBusy || autoScanning}
+                disabled={autoBusy || autoScanning || isOffline}
                 onClick={async () => {
+                  if (isOffline) {
+                    setMsg(OFFLINE_TRADE_ERROR);
+                    return;
+                  }
                   const nextEnabled = !(autoState?.enabled ?? false);
                   if (
                     nextEnabled &&
@@ -645,28 +1063,28 @@ export function BinanceTrView() {
                   }
                   setAutoBusy(true);
                   try {
-                    const res = await fetch('/api/tr/auto/toggle', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ enabled: nextEnabled }),
+                    const { response: res, result: data } = await postTrAction('/api/tr/auto/toggle', {
+                      enabled: nextEnabled,
                     });
-                    const data = await res.json().catch(() => ({}));
                     if (!res.ok) {
-                      setMsg(data.error || 'Otonom durum değiştirilemedi.');
-                    } else {
-                      setAutoState(data);
-                      setAllocInput(String(Math.round(data.alloc_pct ?? 25)));
+                      setMsg(data?.error || 'Otonom durum değiştirilemedi.');
+                    } else if (data) {
+                      setAutoState(data as unknown as TrAutoState);
+                      const next = data as unknown as TrAutoState;
+                      setAllocInput(String(Math.round(next.alloc_pct ?? 25)));
                       setMsg(
-                        data.enabled
+                        next.enabled
                           ? 'Gerçek hesap otonom sistemi DEVREYE ALINDI. "Tarama Yap" ile hemen fırsat arayabilirsiniz.'
                           : 'Gerçek hesap otonom sistemi kapatıldı.'
                       );
                     }
+                  } catch (err) {
+                    setMsg(err instanceof Error ? err.message : 'Otonom durum değiştirilemedi.');
                   } finally {
                     setAutoBusy(false);
                   }
                 }}
-                className={`touch-target rounded-md px-3 py-1.5 font-semibold flex items-center gap-1.5 ${
+                className={`touch-target rounded-md px-3 py-1.5 font-semibold flex items-center gap-1.5 disabled:opacity-50 ${
                   autoState?.enabled
                     ? 'bg-[#0ECB81] text-[#0B0E11]'
                     : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--text)]'
@@ -683,23 +1101,38 @@ export function BinanceTrView() {
                   min={5}
                   max={90}
                   step={5}
+                  disabled={isOffline}
                   value={allocInput}
                   onChange={(e) => setAllocInput(e.target.value)}
                   onBlur={async () => {
+                    if (isOffline) {
+                      setMsg(OFFLINE_TRADE_ERROR);
+                      return;
+                    }
                     const num = Number(allocInput);
                     if (!Number.isFinite(num)) return;
-                    const res = await fetch('/api/tr/auto/toggle', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ alloc_pct: num }),
-                    });
-                    if (res.ok) {
-                      const data = await res.json();
-                      setAutoState(data);
-                      setAllocInput(String(Math.round(data.alloc_pct ?? 25)));
+                    try {
+                      const { response: res, result: data } = await postTrAction('/api/tr/auto/toggle', {
+                        alloc_pct: num,
+                      });
+                      if (!res.ok || data?.ok === false) {
+                        setMsg(data?.error || `Tahsis oranı güncellenemedi (HTTP ${res.status}).`);
+                        return;
+                      }
+                      if (data) {
+                        const next = data as unknown as TrAutoState;
+                        setAutoState(next);
+                        setAllocInput(String(Math.round(next.alloc_pct ?? 25)));
+                      }
+                    } catch (err) {
+                      setMsg(
+                        err instanceof Error
+                          ? err.message
+                          : 'Tahsis oranı güncellenirken sunucuya ulaşılamadı.',
+                      );
                     }
                   }}
-                  className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-right font-mono text-[var(--text)]"
+                  className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-right font-mono text-[var(--text)] disabled:opacity-50"
                 />
                 <span>%</span>
                 <span className="font-mono text-[11px] text-[var(--text)]">
@@ -710,22 +1143,32 @@ export function BinanceTrView() {
               {autoState?.enabled && (
                 <button
                   type="button"
-                  disabled={autoScanning || submitting}
+                  disabled={autoScanning || submitting || isOffline}
                   onClick={async () => {
+                    if (isOffline) {
+                      setMsg(OFFLINE_TRADE_ERROR);
+                      return;
+                    }
                     if (autoScanning) return;
                     setAutoScanning(true);
                     try {
-                      const res = await fetch('/api/tr/auto/scan', { method: 'POST' });
-                      const data = await res.json().catch(() => ({}));
-                      if (!res.ok || data.ok === false) {
-                        setMsg(data.error || 'Gerçek otonom tarama başarısız oldu.');
+                      const { response: res, result: data } = await postTrAction('/api/tr/auto/scan', {});
+                      if (!res.ok || data?.ok === false) {
+                        setMsg(data?.error || 'Gerçek otonom tarama başarısız oldu.');
                       } else {
-                        if (data.state) setAutoState(data.state);
-                        setMsg(data.message || 'Gerçek otonom tarama tamamlandı.');
-                        if (Array.isArray(data.opened) && data.opened.length > 0) {
+                        const payload = data as unknown as {
+                          state?: TrAutoState;
+                          message?: string;
+                          opened?: string[];
+                        } | null;
+                        if (payload?.state) setAutoState(payload.state);
+                        setMsg(payload?.message || 'Gerçek otonom tarama tamamlandı.');
+                        if (Array.isArray(payload?.opened) && payload.opened.length > 0) {
                           void refreshAccount(true);
                         }
                       }
+                    } catch (err) {
+                      setMsg(err instanceof Error ? err.message : 'Gerçek otonom tarama başarısız oldu.');
                     } finally {
                       setAutoScanning(false);
                     }
@@ -763,20 +1206,23 @@ export function BinanceTrView() {
               value={autoState?.entry_cfg}
               saving={autoBusy}
               onSave={async (cfg: EntryGateConfig) => {
+                if (isOffline) {
+                  setMsg(OFFLINE_TRADE_ERROR);
+                  return;
+                }
                 setAutoBusy(true);
                 try {
-                  const res = await fetch('/api/tr/auto/toggle', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ entry_cfg: cfg }),
+                  const { response: res, result: data } = await postTrAction('/api/tr/auto/toggle', {
+                    entry_cfg: cfg,
                   });
-                  const data = await res.json().catch(() => ({}));
-                  if (res.ok) {
-                    setAutoState(data);
+                  if (res.ok && data) {
+                    setAutoState(data as unknown as TrAutoState);
                     setMsg('Gerçek hesap otonom giriş eşikleri güncellendi.');
                   } else {
-                    setMsg(data.error || 'Eşikler kaydedilemedi.');
+                    setMsg(data?.error || 'Eşikler kaydedilemedi.');
                   }
+                } catch (err) {
+                  setMsg(err instanceof Error ? err.message : 'Eşikler kaydedilemedi.');
                 } finally {
                   setAutoBusy(false);
                 }
@@ -789,22 +1235,13 @@ export function BinanceTrView() {
             </div>
           )}
 
-          {msg && (
-            <div className="rounded-lg border border-[#F0B90B]/40 bg-[#F0B90B]/10 px-3 py-2 text-xs text-[var(--gold)] flex items-center justify-between gap-2">
-              <span role="status" className="min-w-0 [overflow-wrap:anywhere]">{msg}</span>
-              <button type="button" onClick={() => setMsg(null)} aria-label="İşlem mesajını kapat" className="shrink-0 text-[var(--muted)] hover:text-[var(--text)]">
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
           {/* Açılır Emir Gönderme Paneli (+ Alım Yap) */}
           {showOrderPanel && (
             <form
               onSubmit={submitOrder}
               aria-label="Binance TR emir formu"
               aria-busy={submitting}
-              className="rounded-lg border border-[#F0B90B]/50 bg-[var(--surface)] p-3"
+              className="rounded-lg border border-[#F0B90B]/50 bg-[var(--surface)] p-3 pb-20 md:pb-3"
             >
               <fieldset disabled={submitting} className="min-w-0 space-y-2.5 disabled:opacity-75">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -822,7 +1259,7 @@ export function BinanceTrView() {
                         key={m}
                         type="button"
                         onClick={() => setOrderMode(m)}
-                        className={`rounded px-2.5 py-1 text-xs font-medium ${
+                        className={`touch-target rounded px-2.5 py-1 text-xs font-medium ${
                           orderMode === m
                             ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
                             : 'bg-[var(--subbar)] text-[var(--muted)]'
@@ -832,11 +1269,11 @@ export function BinanceTrView() {
                       </button>
                     ))}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={rotateBuy}
-                      disabled={!orderSymbol}
+                      disabled={!orderSymbol || tradeBlocked}
                       className="touch-target rounded-md bg-[#F0B90B] px-3 py-1 text-xs font-semibold text-[#0B0E11] flex items-center gap-1 disabled:opacity-50"
                     >
                       <Zap className="w-3.5 h-3.5 shrink-0" />
@@ -846,7 +1283,7 @@ export function BinanceTrView() {
                       type="button"
                       onClick={() => setShowOrderPanel(false)}
                       aria-label="Emir formunu kapat"
-                      className="text-[var(--muted)] hover:text-[var(--text)]"
+                      className="touch-target text-[var(--muted)] hover:text-[var(--text)] inline-flex items-center justify-center"
                     >
                       <X className="w-4 h-4" />
                     </button>
@@ -975,7 +1412,7 @@ export function BinanceTrView() {
 
                   <button
                     type="submit"
-                    disabled={!orderSymbol}
+                    disabled={!orderSymbol || tradeBlocked}
                     className={`touch-target rounded-md px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50 ${
                       orderMode === 'market_buy' || orderMode === 'limit_buy'
                         ? 'bg-[#0ECB81] text-[#0B0E11]'
@@ -988,7 +1425,7 @@ export function BinanceTrView() {
                     type="button"
                     onClick={() => orderSymbol && fillFromLive(orderSymbol)}
                     disabled={!orderSymbol}
-                    className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 text-[11px] text-[var(--muted)] disabled:opacity-50"
+                    className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 text-[11px] text-[var(--muted)] disabled:opacity-50"
                   >
                     Anlıktan Doldur
                   </button>
@@ -1111,13 +1548,15 @@ export function BinanceTrView() {
                                 onClick={() => {
                                   if (typeof window !== 'undefined' && window.innerWidth < 768) {
                                     setSplitSymbol(sym);
+                                    setSplitMode('ai');
                                     setAssistantOpen(true);
                                   } else {
-                                    setSplitSymbol((prev) => (prev === sym ? null : sym));
+                                    setSplitMode('ai');
+                                    setSplitSymbol((prev) => (prev === sym && splitMode === 'ai' ? null : sym));
                                   }
                                 }}
-                                className={`rounded border px-2 py-1 text-[10px] font-semibold ${
-                                  splitSymbol === sym
+                                className={`touch-target rounded border px-2 py-1 text-[10px] font-semibold ${
+                                  splitSymbol === sym && splitMode === 'ai'
                                     ? 'border-[#F0B90B] bg-[#F0B90B] text-[#0B0E11]'
                                     : 'border-[#F0B90B]/40 bg-[#F0B90B]/15 text-[var(--gold)]'
                                 }`}
@@ -1127,7 +1566,7 @@ export function BinanceTrView() {
                               <button
                                 type="button"
                                 onClick={() => openChart(sym)}
-                                className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[10px] font-semibold text-[var(--text)]"
+                                className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[10px] font-semibold text-[var(--text)]"
                               >
                                 GRAF
                               </button>
@@ -1143,8 +1582,8 @@ export function BinanceTrView() {
                                   )
                                 }
                                 title="Başabaş (BE) Akıllı Stop"
-                                disabled={stopPending || exitPending}
-                                className={`rounded px-2 py-1 text-[10px] font-semibold disabled:opacity-50 ${
+                                disabled={stopPending || exitPending || isOffline}
+                                className={`touch-target rounded px-2 py-1 text-[10px] font-semibold disabled:opacity-50 ${
                                   beSet && ss?.be_active
                                     ? 'bg-[#0ECB81] text-[#0B0E11]'
                                     : beSet
@@ -1166,8 +1605,8 @@ export function BinanceTrView() {
                                   )
                                 }
                                 title="Trailing Akıllı Stop"
-                                disabled={stopPending || exitPending}
-                                className={`rounded px-2 py-1 text-[10px] font-semibold disabled:opacity-50 ${
+                                disabled={stopPending || exitPending || isOffline}
+                                className={`touch-target rounded px-2 py-1 text-[10px] font-semibold disabled:opacity-50 ${
                                   trlSet && ss?.trail_active
                                     ? 'bg-[#0ECB81] text-[#0B0E11]'
                                     : trlSet
@@ -1184,7 +1623,7 @@ export function BinanceTrView() {
                                   setShowOrderPanel(true);
                                 }}
                                 disabled={submitting}
-                                className="rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[10px] text-[var(--text)]"
+                                className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2 py-1 text-[10px] text-[var(--text)]"
                               >
                                 EMİR
                               </button>
@@ -1199,10 +1638,10 @@ export function BinanceTrView() {
                             {b.free > 0 && (
                               <button
                                 type="button"
-                                onClick={() => marketSell(b.asset, b.free)}
-                                disabled={submitting || exitPending}
+                                onClick={() => requestMarketSell(b.asset, b.free, livePx)}
+                                disabled={submitting || exitPending || tradeBlocked}
                                 title="Tümünü Piyasa Sat"
-                                className="rounded bg-[#F6465D] px-2.5 py-1 text-[10px] font-bold text-white hover:opacity-90 disabled:opacity-50"
+                                className="touch-target rounded bg-[#F6465D] px-2.5 py-1 text-[10px] font-bold text-white hover:opacity-90 disabled:opacity-50"
                               >
                                 KAPAT
                               </button>
@@ -1217,38 +1656,172 @@ export function BinanceTrView() {
             </div>
           )}
 
-          {/* Masaüstü: 50/50 Yan Yana Canlı Grafik & Scanner AI */}
-          {subTab === 'positions' && splitSymbol && (
-            <div className="hidden md:grid md:grid-cols-2 gap-3 items-stretch">
-              <div className="min-w-0">
-                <ChartView embedded symbolOverride={splitSymbol} />
-              </div>
-              <div className="min-w-0">
-                <ScannerAiView
-                  embedded
-                  symbolOverride={splitSymbol}
-                  onClose={() => setSplitSymbol(null)}
-                />
-              </div>
-            </div>
+          {/* Gerçek Hesap Çıkış Radarı (paper pozisyonları içermez) */}
+          {subTab === 'positions' && (
+            <ExitRadarPanel
+              positions={visiblePositions}
+              livePrices={livePrices}
+              marketRows={rowMap}
+              stops={stopMap}
+              updatedAtWall={tr.updated_at_wall}
+              onInspectSymbol={(sym) => {
+                setSplitSymbol(sym);
+                setSplitMode('ai');
+              }}
+            />
           )}
 
-          {/* Mobil / PWA: Seçili Grafik */}
+          {/* Split Panel Mod Seçici: Grafik + Scanner AI | Çift Grafik */}
           {subTab === 'positions' && splitSymbol && (
-            <div className="md:hidden">
-              <ChartView embedded symbolOverride={splitSymbol} />
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--subbar)] px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSplitMode('ai')}
+                    className={`touch-target rounded-md px-2.5 py-1 font-semibold transition-[background-color,color] duration-150 ${
+                      splitMode === 'ai'
+                        ? 'bg-[#F0B90B] text-[#0B0E11]'
+                        : 'border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)]'
+                    }`}
+                  >
+                    Grafik + Scanner AI
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSplitMode('dual')}
+                    className={`touch-target rounded-md px-2.5 py-1 font-semibold transition-[background-color,color] duration-150 ${
+                      splitMode === 'dual'
+                        ? 'bg-[#F0B90B] text-[#0B0E11]'
+                        : 'border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)]'
+                    }`}
+                  >
+                    Çift Grafik
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {splitMode === 'dual' && (
+                    <label className="flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
+                      <span>2. Grafik:</span>
+                      <select
+                        value={effectiveSecondarySymbol}
+                        onChange={(e) => setDualSecondarySymbol(e.target.value)}
+                        aria-label="İkinci grafik sembolü"
+                        className="rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-base sm:text-xs font-mono text-[var(--text)] outline-none focus:border-[#F0B90B]"
+                      >
+                        <option value={splitSymbol}>{splitSymbol} (Aynı Sembol)</option>
+                        {mergedSymbols
+                          .filter((s) => s !== splitSymbol)
+                          .slice(0, 60)
+                          .map((s) => (
+                            <option key={s} value={s}>
+                              {s}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSplitSymbol(null)}
+                    aria-label="Bölünmüş paneli kapat"
+                    className="touch-target rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[var(--muted)] hover:text-[var(--text)] inline-flex items-center gap-1"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Kapat</span>
+                  </button>
+                </div>
+              </div>
+
+              {splitMode === 'ai' ? (
+                <>
+                  {/* Masaüstü: 50/50 Yan Yana Canlı Grafik & Scanner AI */}
+                  <div className="hidden md:grid md:grid-cols-2 gap-3 items-stretch">
+                    <div className="min-w-0">
+                      <Suspense fallback={<div className="p-4 text-xs text-[var(--muted)]">Grafik yükleniyor…</div>}>
+                        <ChartView embedded symbolOverride={splitSymbol} />
+                      </Suspense>
+                    </div>
+                    <div className="min-w-0">
+                      <ScannerAiView
+                        embedded
+                        symbolOverride={splitSymbol}
+                        onClose={() => setSplitSymbol(null)}
+                      />
+                    </div>
+                  </div>
+                  {/* Mobil / PWA: Seçili Grafik */}
+                  <div className="md:hidden">
+                    <Suspense fallback={<div className="p-4 text-xs text-[var(--muted)]">Grafik yükleniyor…</div>}>
+                      <ChartView embedded symbolOverride={splitSymbol} />
+                    </Suspense>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {/* Masaüstü: 50/50 Çift Grafik (iki pozisyon veya iki zaman dilimi) */}
+                  <div className="hidden md:grid md:grid-cols-2 gap-3 items-stretch">
+                    <div className="min-w-0">
+                      <Suspense fallback={<div className="p-4 text-xs text-[var(--muted)]">Grafik 1 yükleniyor…</div>}>
+                        <ChartView embedded symbolOverride={splitSymbol} />
+                      </Suspense>
+                    </div>
+                    <div className="min-w-0">
+                      <Suspense fallback={<div className="p-4 text-xs text-[var(--muted)]">Grafik 2 yükleniyor…</div>}>
+                        <ChartView embedded symbolOverride={effectiveSecondarySymbol} />
+                      </Suspense>
+                    </div>
+                  </div>
+                  {/* Mobil / PWA: Sekmeli Çift Grafik */}
+                  <div className="md:hidden space-y-2">
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setMobileDualPane('primary')}
+                        className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold ${
+                          mobileDualPane === 'primary'
+                            ? 'bg-[#F0B90B] text-[#0B0E11]'
+                            : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]'
+                        }`}
+                      >
+                        1: {splitSymbol}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMobileDualPane('secondary')}
+                        className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-semibold ${
+                          mobileDualPane === 'secondary'
+                            ? 'bg-[#F0B90B] text-[#0B0E11]'
+                            : 'border border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]'
+                        }`}
+                      >
+                        2: {effectiveSecondarySymbol}
+                      </button>
+                    </div>
+                    <Suspense fallback={<div className="p-4 text-xs text-[var(--muted)]">Grafik yükleniyor…</div>}>
+                      <ChartView
+                        embedded
+                        symbolOverride={mobileDualPane === 'primary' ? splitSymbol : effectiveSecondarySymbol}
+                      />
+                    </Suspense>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
           {/* Mobil / PWA: Yüzen Sohbet Asistanı Butonu (FAB) */}
-          <button
-            type="button"
-            onClick={() => setAssistantOpen(true)}
-            className="md:hidden fixed bottom-20 right-4 z-40 rounded-full bg-[#F0B90B] text-[#0B0E11] px-4 py-2.5 shadow-xl font-bold text-xs flex items-center gap-1.5"
-          >
-            <Bot className="w-4 h-4" />
-            Scanner AI
-          </button>
+          {!showOrderPanel && (
+            <button
+              type="button"
+              onClick={() => setAssistantOpen(true)}
+              className="touch-target md:hidden fixed bottom-20 right-4 z-40 min-h-[44px] min-w-[44px] rounded-full bg-[#F0B90B] text-[#0B0E11] px-4 py-2.5 shadow-xl font-bold text-xs flex items-center gap-1.5"
+            >
+              <Bot className="w-4 h-4" />
+              Scanner AI
+            </button>
+          )}
 
           {/* Mobil / PWA: Açılır Sohbet Asistanı Penceresi */}
           {assistantOpen && (
@@ -1262,7 +1835,7 @@ export function BinanceTrView() {
                   <button
                     type="button"
                     onClick={() => setAssistantOpen(false)}
-                    className="rounded border border-[var(--border)] bg-[var(--surface)] p-1 text-[var(--muted)]"
+                    className="touch-target rounded border border-[var(--border)] bg-[var(--surface)] p-1 text-[var(--muted)] inline-flex items-center justify-center"
                     aria-label="Kapat"
                   >
                     <X className="w-4 h-4" />
@@ -1301,8 +1874,9 @@ export function BinanceTrView() {
                     </span>
                     <button
                       type="button"
+                      disabled={isOffline}
                       onClick={() => cancelOrder(o.symbol, o.order_id)}
-                      className="rounded bg-[#F6465D] px-2.5 py-1 text-[11px] font-semibold text-white"
+                      className="touch-target rounded bg-[#F6465D] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
                     >
                       İptal Et
                     </button>
@@ -1422,7 +1996,7 @@ export function BinanceTrView() {
                         <span>{warnings.join(' ') || 'Takipte'}</span>
                         <button
                           type="button"
-                          disabled={stopPending || Boolean(stop.sale_client_id)}
+                          disabled={stopPending || Boolean(stop.sale_client_id) || isOffline}
                           aria-label={stop.symbol + ' tüm akıllı stopları iptal et'}
                           className="touch-target ml-auto rounded border border-current px-2 py-1 disabled:opacity-50"
                           onClick={() => {
@@ -1459,6 +2033,114 @@ export function BinanceTrView() {
           )}
         </>
       )}
+
+      <dialog
+        ref={confirmDialogRef}
+        className="tr-confirm-dialog"
+        aria-labelledby="tr-confirm-title"
+        onCancel={(e) => {
+          e.preventDefault();
+          setPendingConfirm(null);
+        }}
+        onClick={(e) => {
+          if (e.target === confirmDialogRef.current) setPendingConfirm(null);
+        }}
+      >
+        {pendingConfirm && (
+          <div className="p-4 space-y-3">
+            <div className="flex items-start justify-between gap-2 border-b border-[var(--border)] pb-2.5">
+              <div>
+                <h2 id="tr-confirm-title" className="text-sm font-bold text-[var(--text)]">
+                  Emir Önizleme ve Onay
+                </h2>
+                <p className="text-[11px] text-[var(--gold)] font-semibold">
+                  Binance TR Gerçek Hesap · {pendingConfirm.orderTypeLabel}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Onay penceresini kapat"
+                onClick={() => setPendingConfirm(null)}
+                className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] p-1.5 text-[var(--muted)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <dl className="space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2 rounded bg-[var(--bg)] px-2.5 py-1.5">
+                <dt className="text-[var(--muted)]">Hesap</dt>
+                <dd className="font-semibold text-[var(--text)]">Binance TR Gerçek Hesap</dd>
+              </div>
+              <div className="flex items-center justify-between gap-2 rounded bg-[var(--bg)] px-2.5 py-1.5">
+                <dt className="text-[var(--muted)]">Sembol</dt>
+                <dd className="font-mono font-bold text-[var(--text)]">{pendingConfirm.symbol}</dd>
+              </div>
+              <div className="flex items-center justify-between gap-2 rounded bg-[var(--bg)] px-2.5 py-1.5">
+                <dt className="text-[var(--muted)]">Yön</dt>
+                <dd
+                  className={`font-bold ${
+                    pendingConfirm.side === 'ALIM' ? 'text-[var(--green)]' : 'text-[var(--red)]'
+                  }`}
+                >
+                  {pendingConfirm.side}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2 rounded bg-[var(--bg)] px-2.5 py-1.5">
+                <dt className="text-[var(--muted)]">Miktar</dt>
+                <dd className="font-mono font-semibold text-[var(--text)] text-right">
+                  {pendingConfirm.qtyDisplay}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2 rounded bg-[var(--bg)] px-2.5 py-1.5">
+                <dt className="text-[var(--muted)]">Tutar (TRY)</dt>
+                <dd className="font-mono font-semibold text-[var(--text)] text-right">
+                  {pendingConfirm.tryDisplay}
+                </dd>
+              </div>
+              {pendingConfirm.fields.map((field) => (
+                <div
+                  key={field.label}
+                  className="flex items-center justify-between gap-2 rounded bg-[var(--bg)] px-2.5 py-1.5"
+                >
+                  <dt className="text-[var(--muted)]">{field.label}</dt>
+                  <dd className="font-mono font-semibold text-[var(--text)] text-right">
+                    {field.value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+
+            {tradeBlockMsg && (
+              <p role="alert" className="rounded border border-[#F6465D]/50 bg-[#F6465D]/15 px-2.5 py-1.5 text-xs font-semibold text-[var(--red)]">
+                {tradeBlockMsg}
+              </p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border)]">
+              <button
+                type="button"
+                onClick={() => setPendingConfirm(null)}
+                className="touch-target rounded-md border border-[var(--border)] bg-[var(--subbar)] px-3.5 py-2 text-xs font-semibold text-[var(--text)]"
+              >
+                Vazgeç
+              </button>
+              <button
+                type="button"
+                disabled={submitting || tradeBlocked}
+                onClick={() => void executePendingConfirm()}
+                className={`touch-target rounded-md px-4 py-2 text-xs font-bold disabled:opacity-50 ${
+                  pendingConfirm.side === 'ALIM'
+                    ? 'bg-[#0ECB81] text-[#0B0E11]'
+                    : 'bg-[#F6465D] text-white'
+                }`}
+              >
+                Onayla ve Gönder
+              </button>
+            </div>
+          </div>
+        )}
+      </dialog>
     </div>
   );
 }

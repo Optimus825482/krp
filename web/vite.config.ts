@@ -57,11 +57,7 @@ export default defineConfig({
         runtimeCaching: [
           {
             urlPattern: /^\/api\//,
-            handler: 'NetworkFirst',
-            options: {
-              cacheName: 'api-cache',
-              networkTimeoutSeconds: 4,
-            },
+            handler: 'NetworkOnly',
           },
         ],
       },

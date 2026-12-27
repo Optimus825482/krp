@@ -79,6 +79,7 @@ struct BookTicker {
 #[derive(Debug, Clone, Serialize)]
 pub struct RealAutoState {
     pub enabled: bool,
+    pub generation: u64,
     pub alloc_pct: f64,
     pub prefer_maker: bool,
     pub last_scan_msg: Option<String>,
@@ -90,6 +91,7 @@ impl Default for RealAutoState {
     fn default() -> Self {
         Self {
             enabled: false,
+            generation: 0,
             alloc_pct: 25.0,
             prefer_maker: false,
             last_scan_msg: None,
@@ -100,6 +102,13 @@ impl Default for RealAutoState {
 }
 
 impl RealAutoState {
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled || !enabled {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.enabled = enabled;
+    }
+
     pub fn set_alloc_pct(&mut self, pct: f64) {
         if pct.is_finite() {
             self.alloc_pct = pct.clamp(5.0, 90.0);
@@ -555,11 +564,22 @@ pub async fn submit_tracked_sale(
     settings: &RuntimeSettings,
     mut stop: SmartStop,
     quantity: f64,
+    request_id: Option<&str>,
 ) -> Result<serde_json::Value, TrackedSaleError> {
     let client_id = stop.start_sale();
+    if let Some(request_id) = request_id {
+        crate::trade_requests::register_pending_sale_with_qty(
+            &client_id,
+            request_id,
+            Some(quantity),
+        );
+    }
     rt.save_stop(stop.clone())
         .await
-        .map_err(TrackedSaleError::Persistence)?;
+        .map_err(|e| {
+            crate::trade_requests::forget_pending_sale(&client_id);
+            TrackedSaleError::Persistence(e)
+        })?;
     let result = binance_tr::market_sell_with_client_id(
         &rt.client,
         &settings.binance_tr_api_key,
@@ -570,12 +590,19 @@ pub async fn submit_tracked_sale(
     )
     .await;
     match result {
-        Ok(response) => {
+        Ok(mut response) => {
+            if let Some(obj) = response.as_object_mut() {
+                obj.entry("clientId".to_owned())
+                    .or_insert_with(|| serde_json::json!(client_id));
+                obj.entry("requestedQty".to_owned())
+                    .or_insert_with(|| serde_json::json!(quantity));
+            }
             rt.stop_exit_ready.notify_one();
             Ok(response)
         }
         Err(error) => {
             if error.rejected {
+                crate::trade_requests::forget_pending_sale(&client_id);
                 stop.account_sale(0.0, true);
                 rt.save_stop(stop)
                     .await
@@ -583,7 +610,10 @@ pub async fn submit_tracked_sale(
                 Err(TrackedSaleError::Rejected(error.message))
             } else {
                 rt.stop_exit_ready.notify_one();
-                Err(TrackedSaleError::Unconfirmed(error.message))
+                Err(TrackedSaleError::Unconfirmed {
+                    message: error.message,
+                    client_id,
+                })
             }
         }
     }
@@ -592,7 +622,7 @@ pub async fn submit_tracked_sale(
 pub enum TrackedSaleError {
     Persistence(sqlx::Error),
     Rejected(String),
-    Unconfirmed(String),
+    Unconfirmed { message: String, client_id: String },
 }
 
 impl std::fmt::Display for TrackedSaleError {
@@ -600,14 +630,14 @@ impl std::fmt::Display for TrackedSaleError {
         match self {
             Self::Persistence(e) => write!(f, "Satış durumu kaydedilemedi: {e}"),
             Self::Rejected(e) => write!(f, "Satış reddedildi: {e}"),
-            Self::Unconfirmed(e) => write!(f, "Satış sonucu doğrulanıyor: {e}"),
+            Self::Unconfirmed { message, .. } => write!(f, "Satış sonucu doğrulanıyor: {message}"),
         }
     }
 }
 
 async fn apply_sale_execution(
     rt: &AppRuntime,
-    mut stop: SmartStop,
+    stop: SmartStop,
     execution: binance_tr::TrSaleExecution,
 ) -> Result<(), String> {
     if execution.executed_qty < stop.sale_accounted_qty {
@@ -616,14 +646,46 @@ async fn apply_sale_execution(
     if !execution.terminal && execution.executed_qty == stop.sale_accounted_qty {
         return Ok(());
     }
-    stop.account_sale(execution.executed_qty, execution.terminal);
-    let remaining = stop.qty;
+    let client_id = stop.sale_client_id.clone();
     let symbol = stop.symbol.clone();
+    let mut next_stop = stop.clone();
+    next_stop.account_sale(execution.executed_qty, execution.terminal);
+    let remaining = next_stop.qty;
+
+    // Persist trade_requests final response BEFORE removing/clearing the stop's sale_client_id.
+    // On error, keep the stop record intact so the next reconciliation tick retries.
+    if let Some(client_id) = client_id.as_deref() {
+        let expect_request_record =
+            crate::trade_requests::is_manual_pending_sale(client_id)
+                || stop.exit_reason.is_none();
+        crate::trade_requests::resolve_pending_sale_checked(
+            rt.pool.as_ref(),
+            client_id,
+            execution.executed_qty,
+            remaining,
+            execution.terminal,
+            None,
+            expect_request_record,
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                %symbol,
+                %client_id,
+                %error,
+                expect_request_record,
+                "trade_requests yanıtı güncellenemedi; stop kaydı korunuyor"
+            );
+            format!("trade_requests yanıtı kaydedilemedi: {error}")
+        })?;
+    }
+
     if execution.terminal && remaining <= 0.0 {
         rt.remove_stop(&symbol).await.map_err(|e| e.to_string())?;
     } else {
-        rt.save_stop(stop).await.map_err(|e| e.to_string())?;
+        rt.save_stop(next_stop).await.map_err(|e| e.to_string())?;
     }
+
     smart_stop::log_event(
         rt.pool.as_ref(),
         &symbol,
@@ -685,7 +747,7 @@ async fn process_stop_exit(rt: &AppRuntime, mut stop: SmartStop) -> Result<(), S
     if quantity <= 0.0 {
         return Err("Satış için serbest bakiye bulunamadı.".to_owned());
     }
-    submit_tracked_sale(rt, &settings, stop, quantity)
+    submit_tracked_sale(rt, &settings, stop, quantity, None)
         .await
         .map_err(|e| e.to_string())?;
     smart_stop::log_event(
@@ -1251,31 +1313,77 @@ pub async fn buy_spot_prefer_maker(
 pub async fn execute_real_auto_entries(
     rt: &Arc<AppRuntime>,
 ) -> Result<(Vec<String>, String), String> {
-    let (enabled, alloc_pct, prefer_maker, entry_cfg) = {
-        let st = rt.real_auto.read().await;
-        (st.enabled, st.alloc_pct, st.prefer_maker, st.entry_cfg.clone())
-    };
-    if !enabled {
-        return Err("Gerçek hesap otonom sistemi kapalı.".to_string());
-    }
     let settings = rt.settings.read().await.clone();
     if settings.binance_tr_api_key.trim().is_empty()
         || settings.binance_tr_api_secret.trim().is_empty()
     {
         return Err("Binance TR API anahtarı tanımlı değil.".to_string());
     }
+    let client = rt.client.clone();
+    let api_key = settings.binance_tr_api_key.clone();
+    let api_secret = settings.binance_tr_api_secret.clone();
+    let rt_prices = rt.clone();
+    let buy_client = rt.client.clone();
+    let buy_key = settings.binance_tr_api_key.clone();
+    let buy_secret = settings.binance_tr_api_secret.clone();
+
+    run_real_auto_entries_with(
+        rt,
+        move || async move {
+            let prices = rt_prices.last_all_prices.read().await.clone();
+            crate::binance_tr::fetch_account_summary(&client, &api_key, &api_secret, &prices).await
+        },
+        move |norm, alloc, prefer_maker| {
+            let c = buy_client.clone();
+            let k = buy_key.clone();
+            let s = buy_secret.clone();
+            async move { buy_spot_prefer_maker(&c, &k, &s, &norm, alloc, prefer_maker).await }
+        },
+    )
+    .await
+}
+
+async fn is_real_auto_active(rt: &AppRuntime, start_gen: u64) -> bool {
+    let st = rt.real_auto.read().await;
+    st.enabled && st.generation == start_gen
+}
+
+async fn run_real_auto_entries_with<FA, FAFut, FB, FBFut>(
+    rt: &Arc<AppRuntime>,
+    fetch_account: FA,
+    mut place_buy: FB,
+) -> Result<(Vec<String>, String), String>
+where
+    FA: FnOnce() -> FAFut,
+    FAFut: std::future::Future<Output = crate::binance_tr::TrAccountSummary>,
+    FB: FnMut(String, f64, bool) -> FBFut,
+    FBFut: std::future::Future<Output = Result<String, String>>,
+{
+    let (enabled, start_gen, alloc_pct, prefer_maker, entry_cfg) = {
+        let st = rt.real_auto.read().await;
+        (
+            st.enabled,
+            st.generation,
+            st.alloc_pct,
+            st.prefer_maker,
+            st.entry_cfg.clone(),
+        )
+    };
+    if !enabled {
+        return Err("Gerçek hesap otonom sistemi kapalı.".to_string());
+    }
 
     let _trade = rt.trade_lock.lock().await;
-    let prices = rt.last_all_prices.read().await.clone();
-    let acct = crate::binance_tr::fetch_account_summary(
-        &rt.client,
-        &settings.binance_tr_api_key,
-        &settings.binance_tr_api_secret,
-        &prices,
-    )
-    .await;
+    if !is_real_auto_active(rt, start_gen).await {
+        return Err("Gerçek hesap otonom sistemi kapatıldı.".to_string());
+    }
+
+    let acct = fetch_account().await;
     if let Some(err) = acct.error {
         return Err(format!("Hesap okunamadı: {err}"));
+    }
+    if !is_real_auto_active(rt, start_gen).await {
+        return Err("Gerçek hesap otonom sistemi kapatıldı.".to_string());
     }
 
     let mut held_symbols: HashSet<String> = acct
@@ -1302,6 +1410,9 @@ pub async fn execute_real_auto_entries(
     let mut errors = Vec::new();
 
     for row in &rows {
+        if !is_real_auto_active(rt, start_gen).await {
+            break;
+        }
         if held_symbols.len() >= REAL_AUTO_MAX_POS {
             break;
         }
@@ -1318,16 +1429,10 @@ pub async fn execute_real_auto_entries(
         if alloc < REAL_AUTO_MIN_TRY {
             break;
         }
-        match buy_spot_prefer_maker(
-            &rt.client,
-            &settings.binance_tr_api_key,
-            &settings.binance_tr_api_secret,
-            &norm,
-            alloc,
-            prefer_maker,
-        )
-        .await
-        {
+        if !is_real_auto_active(rt, start_gen).await {
+            break;
+        }
+        match place_buy(norm.clone(), alloc, prefer_maker).await {
             Ok(_mode) => {
                 held_symbols.insert(norm.clone());
                 free_try = (free_try - alloc).max(0.0);
@@ -1532,17 +1637,81 @@ pub async fn fetch_all_try_symbols(client: &reqwest::Client) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::RealAutoState;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
     #[test]
     fn real_auto_defaults_disabled_and_clamps_alloc() {
         let mut st = RealAutoState::default();
         assert!(!st.enabled);
+        assert_eq!(st.generation, 0);
         assert!(!st.prefer_maker);
         assert_eq!(st.alloc_pct, 25.0);
+        st.set_enabled(true);
+        let gen_on = st.generation;
+        st.set_enabled(false);
+        assert!(st.generation > gen_on);
         st.set_alloc_pct(1.0);
         assert_eq!(st.alloc_pct, 5.0);
         st.set_alloc_pct(150.0);
         assert_eq!(st.alloc_pct, 90.0);
+    }
+
+    #[tokio::test]
+    async fn real_auto_disable_during_account_call_starts_zero_buys() {
+        let cfg = crate::config::AppConfig {
+            port: 0,
+            web_dist_dir: String::new(),
+            database_url: None,
+            app_pin: String::new(),
+            session_secret: "unit-test".into(),
+            binance_tr_api_key: None,
+            binance_tr_api_secret: None,
+            llm_api_key: None,
+            llm_api_url: None,
+            llm_model: String::new(),
+        };
+        let rt = super::AppRuntime::new(None, None, Default::default(), &cfg).await;
+        {
+            let mut st = rt.real_auto.write().await;
+            st.set_enabled(true);
+            st.entry_cfg = crate::paper::EntryGateConfig::default();
+        }
+        let buy_calls = Arc::new(AtomicUsize::new(0));
+        let rt_toggle = rt.clone();
+        let buy_calls_ref = buy_calls.clone();
+
+        let res = super::run_real_auto_entries_with(
+            &rt,
+            move || async move {
+                // Simulate user disabling auto-trade while account summary is in flight.
+                rt_toggle.real_auto.write().await.set_enabled(false);
+                crate::binance_tr::TrAccountSummary {
+                    configured: true,
+                    free_try: 1000.0,
+                    total_try_estimate: 1000.0,
+                    total_pnl_try: 0.0,
+                    total_pnl_pct: None,
+                    updated_at_wall: String::new(),
+                    balances: Vec::new(),
+                    open_orders: Vec::new(),
+                    error: None,
+                }
+            },
+            move |_sym, _alloc, _maker| {
+                let c = buy_calls_ref.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok("MARKET".to_string())
+                }
+            },
+        )
+        .await;
+
+        assert!(res.is_err());
+        assert_eq!(buy_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

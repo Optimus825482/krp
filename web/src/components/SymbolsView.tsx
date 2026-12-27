@@ -36,6 +36,94 @@ const MODE_ORDER: Record<SymbolMode, number> = {
   fixed: 3,
 };
 
+// Windows varsayılan HIZ / FLAG / H1 filtre eşikleri (yalnızca görünüm filtresi).
+const DEFAULT_HIZ_5M_PCT = 2.0;
+const DEFAULT_HIZ_15M_PCT = 2.0;
+const DEFAULT_H1_3M_PCT = 0.3;
+const DEFAULT_H1_5M_PCT = 6.0;
+const DEFAULT_H1_15M_PCT = 0.8;
+const DEFAULT_FLAG_PUMP_MIN_PCT = 7.0;
+const DEFAULT_FLAG_R5_MIN_PCT = -0.5;
+const DEFAULT_FLAG_R5_MAX_PCT = 2.0;
+const DEFAULT_FLAG_ADX_MIN = 25.0;
+const DEFAULT_FLAG_TAKER_MIN = 50.0;
+const DEFAULT_SPREAD_MAX_PCT = 0.45;
+const PUMP_WATCHLIST_LIMIT = 8;
+
+function clampMargin(v: number): number {
+  if (!Number.isFinite(v)) return 15;
+  return Math.max(0, Math.min(80, v));
+}
+
+function relaxPumpThreshold(threshold: number, marginPct: number): number {
+  return Math.max(0, threshold * (1 - clampMargin(marginPct) / 100));
+}
+
+function matchesHiz(r: SymbolRow): boolean {
+  const c5 = r.changes[2];
+  const c15 = r.changes[3];
+  return c5 != null && c15 != null && c5 >= DEFAULT_HIZ_5M_PCT && c15 >= DEFAULT_HIZ_15M_PCT;
+}
+
+function matchesH1(r: SymbolRow): boolean {
+  const c3 = r.changes[1];
+  const c5 = r.changes[2];
+  const c15 = r.changes[3];
+  if (c3 == null || c5 == null || c15 == null) return false;
+  if (c3 < DEFAULT_H1_3M_PCT || c5 < DEFAULT_H1_5M_PCT || c15 < DEFAULT_H1_15M_PCT) return false;
+  if (r.plus == null || r.minus == null || r.plus <= r.minus) return false;
+  if (r.spread != null && r.spread > DEFAULT_SPREAD_MAX_PCT) return false;
+  return true;
+}
+
+function matchesFlag(r: SymbolRow): boolean {
+  // /api/desk/symbols dd30/EMA15m/5m-yeşil verisini taşımaz; mevcut 1s/5d + ADX/taker/spread proxy'si kullanılır.
+  const c60 = r.changes[4];
+  const c5 = r.changes[2];
+  if (c60 == null || c5 == null) return false;
+  if (c60 < DEFAULT_FLAG_PUMP_MIN_PCT) return false;
+  if (c5 < DEFAULT_FLAG_R5_MIN_PCT || c5 > DEFAULT_FLAG_R5_MAX_PCT) return false;
+  if (r.adx == null || r.adx < DEFAULT_FLAG_ADX_MIN) return false;
+  if (r.taker == null || r.taker < DEFAULT_FLAG_TAKER_MIN) return false;
+  if (r.spread != null && r.spread > DEFAULT_SPREAD_MAX_PCT) return false;
+  return true;
+}
+
+function matchesSignalFilter(r: SymbolRow): boolean {
+  return matchesHiz(r) || matchesFlag(r) || matchesH1(r);
+}
+
+function pumpPreFilterScore(r: SymbolRow, marginPct: number): { hit: boolean; score: number } {
+  const tHiz5 = relaxPumpThreshold(DEFAULT_HIZ_5M_PCT, marginPct);
+  const tHiz15 = relaxPumpThreshold(DEFAULT_HIZ_15M_PCT, marginPct);
+  const tH1_3 = relaxPumpThreshold(DEFAULT_H1_3M_PCT, marginPct);
+  const tH1_5 = relaxPumpThreshold(DEFAULT_H1_5M_PCT, marginPct);
+  const tH1_15 = relaxPumpThreshold(DEFAULT_H1_15M_PCT, marginPct);
+
+  const c3 = r.changes[1];
+  const c5 = r.changes[2];
+  const c15 = r.changes[3];
+
+  const hizHit = c5 != null && c15 != null && c5 >= tHiz5 && c15 >= tHiz15;
+  const h1Hit =
+    c3 != null &&
+    c5 != null &&
+    c15 != null &&
+    c3 >= tH1_3 &&
+    c5 >= tH1_5 &&
+    c15 >= tH1_15;
+
+  const ratios: number[] = [];
+  if (c5 != null && tHiz5 > 0) ratios.push(c5 / tHiz5);
+  if (c15 != null && tHiz15 > 0) ratios.push(c15 / tHiz15);
+  if (c3 != null && tH1_3 > 0) ratios.push(c3 / tH1_3);
+  if (c5 != null && tH1_5 > 0) ratios.push(c5 / tH1_5);
+  if (c15 != null && tH1_15 > 0) ratios.push(c15 / tH1_15);
+
+  const score = ratios.length > 0 ? Math.max(...ratios) : -Infinity;
+  return { hit: hizHit || h1Hit, score };
+}
+
 interface SymbolRow {
   symbol: string;
   price: number;
@@ -97,6 +185,9 @@ export function SymbolsView() {
   const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<FilterMode>('all');
+  const [signalFilterEnabled, setSignalFilterEnabled] = useState(false);
+  const [pumpOnlyEnabled, setPumpOnlyEnabled] = useState(false);
+  const [pumpMarginPct, setPumpMarginPct] = useState(15);
   const [sortKey, setSortKey] = useState<SortKey>('c5');
   const [sortAsc, setSortAsc] = useState(false);
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
@@ -200,11 +291,41 @@ export function SymbolsView() {
     return { total: rows.length, normal, exempt, banned, fixed };
   }, [rows]);
 
+  const pumpInfo = useMemo(() => {
+    if (!pumpOnlyEnabled) {
+      return { keys: null as Set<string> | null, count: 0, isWatchlist: false };
+    }
+    const candidates: string[] = [];
+    const scored: Array<{ symbol: string; score: number }> = [];
+    for (const r of rows) {
+      if (r.mode === 'banned' || r.mode === 'fixed' || r.mode === 'exempt') continue;
+      const res = pumpPreFilterScore(r, pumpMarginPct);
+      if (res.hit) {
+        candidates.push(r.symbol);
+      } else if (Number.isFinite(res.score)) {
+        scored.push({ symbol: r.symbol, score: res.score });
+      }
+    }
+    if (candidates.length > 0) {
+      return { keys: new Set(candidates), count: candidates.length, isWatchlist: false };
+    }
+    scored.sort((a, b) => b.score - a.score);
+    const watch = scored.slice(0, PUMP_WATCHLIST_LIMIT).map((s) => s.symbol);
+    return { keys: new Set(watch), count: watch.length, isWatchlist: watch.length > 0 };
+  }, [rows, pumpOnlyEnabled, pumpMarginPct]);
+
+  const signalMatchCount = useMemo(() => {
+    if (!signalFilterEnabled) return 0;
+    return rows.filter(matchesSignalFilter).length;
+  }, [rows, signalFilterEnabled]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toUpperCase();
     const list = rows.filter((r) => {
       if (q && !r.symbol.includes(q)) return false;
       if (filter !== 'all' && r.mode !== filter) return false;
+      if (signalFilterEnabled && !matchesSignalFilter(r)) return false;
+      if (pumpInfo.keys && !pumpInfo.keys.has(r.symbol)) return false;
       return true;
     });
     const numVal = (r: SymbolRow): number | null => {
@@ -250,7 +371,7 @@ export function SymbolsView() {
       return diff !== 0 ? diff : a.symbol.localeCompare(b.symbol);
     });
     return list;
-  }, [rows, query, filter, sortKey, sortAsc]);
+  }, [rows, query, filter, signalFilterEnabled, pumpInfo, sortKey, sortAsc]);
 
   function toggleSort(key: SortKey) {
     if (sortKey === key) setSortAsc((v) => !v);
@@ -354,6 +475,63 @@ export function SymbolsView() {
             <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
             <span className="hidden sm:inline">Yenile</span>
           </button>
+        </div>
+
+        <div className="w-full flex flex-wrap items-center gap-2 border-t border-[var(--border)]/60 pt-2 text-xs">
+          <label
+            title="Açıkken HIZ, FLAG ve H1 koşullarından en az birini geçen semboller listelenir. Yalnızca görünümü süzer; paper giriş kurallarını değiştirmez."
+            className="touch-target inline-flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 cursor-pointer select-none text-[var(--text)]"
+          >
+            <input
+              type="checkbox"
+              checked={signalFilterEnabled}
+              onChange={(e) => setSignalFilterEnabled(e.target.checked)}
+              className="accent-[#F0B90B] w-4 h-4"
+            />
+            <span className="font-medium">Filtrele</span>
+            <span className="text-[11px] text-[var(--muted)]">HIZ/FLAG/H1</span>
+          </label>
+          {signalFilterEnabled && (
+            <span className="text-[11px] text-[var(--muted)]">
+              {signalMatchCount}/{counts.total} eşleşti
+            </span>
+          )}
+
+          <label
+            title="Açıkken snapshot gerektirmeyen HIZ/H1 pump ön filtresini (Marj % altı) geçen adaylar listelenir; aday yoksa eşiklere en yakın 8 sembol izleme olarak gösterilir. Yalnızca görünümü süzer."
+            className="touch-target inline-flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 cursor-pointer select-none text-[var(--text)]"
+          >
+            <input
+              type="checkbox"
+              checked={pumpOnlyEnabled}
+              onChange={(e) => setPumpOnlyEnabled(e.target.checked)}
+              className="accent-[#F0B90B] w-4 h-4"
+            />
+            <span className="font-medium">Pump adayları</span>
+          </label>
+
+          {pumpOnlyEnabled && (
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px] text-[var(--muted)]">
+                <span>Marj %</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={80}
+                  step={1}
+                  value={pumpMarginPct}
+                  onChange={(e) => setPumpMarginPct(clampMargin(Number(e.target.value)))}
+                  aria-label="Pump adayları marj yüzdesi"
+                  className="touch-target w-16 bg-transparent text-right font-mono text-sm text-[var(--text)] outline-none"
+                />
+              </label>
+              <span className="text-[11px] text-[var(--muted)]">
+                {pumpInfo.isWatchlist
+                  ? `aday yok · en yakın ${pumpInfo.count} izleme`
+                  : `canlı ön filtre: ${pumpInfo.count} aday`}
+              </span>
+            </div>
+          )}
         </div>
       </div>
 

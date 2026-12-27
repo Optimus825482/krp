@@ -13,6 +13,20 @@ export const DEFAULT_ENTRY_GATE: EntryGateConfig = {
   require_up_gt_dn: true,
 };
 
+const FIELD_BOUNDS = {
+  min_score: [15, 85],
+  max_stop_risk: [0.05, 0.5],
+  max_stop_risk_fast: [0.05, 0.45],
+  max_climax_liq_usdt: [1000, 50000],
+  min_ml15_pct: [-0.5, 1],
+  max_spread_pct: [0.05, 1.5],
+  min_edge_cost_mult: [0, 3],
+} as const;
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, val));
+}
+
 export function EntryGateSettings({
   title,
   value,
@@ -25,10 +39,52 @@ export function EntryGateSettings({
   onSave: (cfg: EntryGateConfig) => Promise<void> | void;
 }) {
   const [draft, setDraft] = useState<EntryGateConfig>(value ?? DEFAULT_ENTRY_GATE);
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (value) setDraft(value);
+    if (value) {
+      setDraft(value);
+      setValidationError(null);
+    }
   }, [value]);
+
+  function handleSave() {
+    const rawFields: Array<[keyof typeof FIELD_BOUNDS, string, number]> = [
+      ['min_score', 'Min Skor', draft.min_score],
+      ['max_stop_risk', 'Max StopRisk', draft.max_stop_risk],
+      ['max_stop_risk_fast', 'Hızlı StopRisk', draft.max_stop_risk_fast],
+      ['max_climax_liq_usdt', 'Max Liq ($)', draft.max_climax_liq_usdt],
+      ['min_ml15_pct', 'Min ML15 (%)', draft.min_ml15_pct],
+      ['max_spread_pct', 'Max Spread (%)', draft.max_spread_pct],
+      ['min_edge_cost_mult', 'Min Edge/Maliyet', draft.min_edge_cost_mult ?? 0.85],
+    ];
+    for (const [, label, val] of rawFields) {
+      if (!Number.isFinite(val)) {
+        setValidationError(`${label} geçerli bir sayı olmalıdır.`);
+        return;
+      }
+    }
+    const sanitized: EntryGateConfig = {
+      ...draft,
+      min_score: Math.round(clamp(draft.min_score, ...FIELD_BOUNDS.min_score)),
+      max_stop_risk: clamp(draft.max_stop_risk, ...FIELD_BOUNDS.max_stop_risk),
+      max_stop_risk_fast: clamp(draft.max_stop_risk_fast, ...FIELD_BOUNDS.max_stop_risk_fast),
+      max_climax_liq_usdt: clamp(draft.max_climax_liq_usdt, ...FIELD_BOUNDS.max_climax_liq_usdt),
+      min_ml15_pct: clamp(draft.min_ml15_pct, ...FIELD_BOUNDS.min_ml15_pct),
+      max_spread_pct: clamp(draft.max_spread_pct, ...FIELD_BOUNDS.max_spread_pct),
+      min_edge_cost_mult: clamp(draft.min_edge_cost_mult ?? 0.85, ...FIELD_BOUNDS.min_edge_cost_mult),
+    };
+    if (sanitized.max_stop_risk_fast > sanitized.max_stop_risk) {
+      setDraft(sanitized);
+      setValidationError(
+        `Hızlı StopRisk (${sanitized.max_stop_risk_fast}), Max StopRisk (${sanitized.max_stop_risk}) değerinden büyük olamaz.`
+      );
+      return;
+    }
+    setValidationError(null);
+    setDraft(sanitized);
+    void onSave(sanitized);
+  }
 
   return (
     <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 space-y-2.5 text-xs">
@@ -40,7 +96,7 @@ export function EntryGateSettings({
             disabled={saving}
             onClick={() => {
               setDraft(DEFAULT_ENTRY_GATE);
-              void onSave(DEFAULT_ENTRY_GATE);
+              setValidationError(null);
             }}
             className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1 text-[11px] text-[var(--text)] inline-flex items-center gap-1"
           >
@@ -50,7 +106,7 @@ export function EntryGateSettings({
           <button
             type="button"
             disabled={saving}
-            onClick={() => void onSave(draft)}
+            onClick={handleSave}
             className="touch-target rounded bg-[#F0B90B] px-3 py-1 text-[11px] font-bold text-[#0B0E11] inline-flex items-center gap-1 disabled:opacity-50"
           >
             <Save className="w-3 h-3" />
@@ -58,6 +114,15 @@ export function EntryGateSettings({
           </button>
         </div>
       </div>
+
+      {validationError && (
+        <div
+          role="alert"
+          className="rounded border border-[#F6465D]/40 bg-[#F6465D]/15 px-2.5 py-1.5 text-[11px] text-[var(--red)]"
+        >
+          {validationError}
+        </div>
+      )}
 
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
         <label className="space-y-1">

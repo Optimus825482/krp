@@ -397,6 +397,8 @@ impl EntryGateConfig {
     }
 }
 
+pub const MAX_CLOSED_TRADES_MEMORY: usize = 2_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaperSummaryDto {
     pub enabled: bool,
@@ -413,6 +415,8 @@ pub struct PaperSummaryDto {
     pub profit_factor: f64,
     pub open_positions: Vec<OpenOppPosition>,
     pub closed_trades: Vec<ClosedOppTrade>,
+    #[serde(default)]
+    pub closed_total: usize,
     pub entry_cfg: EntryGateConfig,
 }
 
@@ -427,6 +431,7 @@ pub struct PaperPortfolio {
     pub next_id: i64,
     pub open_positions: Vec<OpenOppPosition>,
     pub closed_trades: Vec<ClosedOppTrade>,
+    pub closed_total: usize,
     pub cooldowns: HashMap<String, i64>,
     pub entry_cfg: EntryGateConfig,
 }
@@ -443,6 +448,7 @@ impl Default for PaperPortfolio {
             next_id: 1,
             open_positions: Vec::new(),
             closed_trades: Vec::new(),
+            closed_total: 0,
             cooldowns: HashMap::new(),
             entry_cfg: EntryGateConfig::default(),
         }
@@ -485,11 +491,16 @@ impl PaperPortfolio {
         )
         .fetch_all(&mut *tx).await?;
 
+        let closed_count_db: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM paper_closed_trades")
+            .fetch_one(&mut *tx)
+            .await?;
+
         let rows = sqlx::query_as::<_, (
             i64, String, String, String, i64, f64, f64, f64, f64, f64, i64, bool, String, String, String, f64
         )>(
-            "SELECT pos_id, symbol, entry_wall, exit_wall, exit_ts, entry_price, exit_price, qty_try, net_pnl_try, net_pnl_pct, hold_sec, is_partial, entry_reason, size_reason, exit_reason, exit_score FROM paper_closed_trades ORDER BY seq DESC LIMIT 120",
+            "SELECT pos_id, symbol, entry_wall, exit_wall, exit_ts, entry_price, exit_price, qty_try, net_pnl_try, net_pnl_pct, hold_sec, is_partial, entry_reason, size_reason, exit_reason, exit_score FROM paper_closed_trades ORDER BY seq DESC LIMIT $1",
         )
+        .bind(MAX_CLOSED_TRADES_MEMORY as i64)
         .fetch_all(&mut *tx).await?;
         pf.closed_trades = rows
                 .into_iter()
@@ -512,6 +523,7 @@ impl PaperPortfolio {
                     exit_score: r.15,
                 })
                 .collect();
+        pf.closed_total = (closed_count_db.max(0) as usize).max(pf.closed_trades.len());
         tx.commit().await?;
         Ok(pf)
     }
@@ -693,6 +705,7 @@ impl PaperPortfolio {
             profit_factor,
             open_positions: self.open_positions.clone(),
             closed_trades: self.closed_trades.clone(),
+            closed_total: self.closed_total.max(self.closed_trades.len()),
             entry_cfg: self.entry_cfg.clone(),
         }
     }
@@ -884,10 +897,14 @@ impl PaperPortfolio {
             return false;
         }
         let norm = row.symbol.to_uppercase();
+        if crate::scanner::is_symbol_banned(&norm) {
+            return false;
+        }
+        let is_exempt = crate::scanner::is_symbol_exempt(&norm);
         if self.open_positions.iter().any(|p| p.symbol.to_uppercase() == norm) {
             return false;
         }
-        if self.cooldowns.contains_key(&norm) {
+        if !is_exempt && self.cooldowns.contains_key(&norm) {
             return false;
         }
         let equity = self.total_equity();
@@ -903,7 +920,8 @@ impl PaperPortfolio {
         if qty <= 0.0 || !qty.is_finite() {
             return false;
         }
-        let hard_stop_pct = (1.6 * row.atr14_pct.max(0.4)).clamp(1.4, 1.9);
+        let hard_stop_pct =
+            crate::scanner::exempt_sl_pct((1.6 * row.atr14_pct.max(0.4)).clamp(1.4, 1.9), is_exempt);
         let entry_reason = format!(
             "{} · Skor {:.0} · ML15 {:+.2}% · Liq ${:.0}",
             row.tier, row.final_score, row.pred_15m_pct, row.short_liq_usdt
@@ -1005,7 +1023,8 @@ impl PaperPortfolio {
             exit_score,
         };
         self.closed_trades.insert(0, t.clone());
-        self.closed_trades.truncate(120);
+        self.closed_trades.truncate(MAX_CLOSED_TRADES_MEMORY);
+        self.closed_total = self.closed_total.saturating_add(1).max(self.closed_trades.len());
         Some(t)
     }
 
@@ -1059,7 +1078,8 @@ impl PaperPortfolio {
             exit_score,
         };
         self.closed_trades.insert(0, t.clone());
-        self.closed_trades.truncate(120);
+        self.closed_trades.truncate(MAX_CLOSED_TRADES_MEMORY);
+        self.closed_total = self.closed_total.saturating_add(1).max(self.closed_trades.len());
         Some(t)
     }
 
@@ -1572,5 +1592,51 @@ mod tests {
         assert!(sz_trend >= MIN_ORDER_TRY && sz_trend <= cap);
         assert!(sz_calm <= sz_trend);
         assert!(sz_panic <= sz_calm);
+    }
+
+    #[test]
+    fn closed_trades_preserve_beyond_120_and_track_total() {
+        let mut pf = PaperPortfolio::default();
+        let make_pos = |id: i64| OpenOppPosition {
+            id,
+            symbol: format!("COIN{id}TRY"),
+            entry_ts: 10_000 + id,
+            entry_wall: "10:00:00".into(),
+            entry_price: 10.0,
+            live_price: 10.5,
+            peak_price: 10.5,
+            peak_ts: 10_000 + id,
+            qty: 100.0,
+            invested_try: 1_000.0,
+            entry_fee_try: 1.0,
+            initial_equity_pct: 10.0,
+            entry_score: 60.0,
+            entry_tier: "ELİT".into(),
+            short_liq_usdt: 0.0,
+            hard_stop_pct: 2.0,
+            partial_tp_done: false,
+            be_floor_price: 0.0,
+            entry_reason: "test".into(),
+            size_reason: "test".into(),
+            last_exit_score: 0.0,
+            last_exit_label: String::new(),
+        };
+
+        for id in 1..=121 {
+            pf.open_positions.push(make_pos(id));
+            assert!(pf.close_position_idx(0, 10_500 + id, "10:05:00", "TP", 70.0, 0.05).is_some());
+        }
+        let s121 = pf.summary();
+        assert_eq!(s121.closed_trades.len(), 121);
+        assert_eq!(s121.closed_total, 121);
+
+        // Exceed MAX_CLOSED_TRADES_MEMORY by 2 and confirm memory cap vs total count.
+        for id in 122..=(MAX_CLOSED_TRADES_MEMORY as i64 + 2) {
+            pf.open_positions.push(make_pos(id));
+            assert!(pf.close_position_idx(0, 10_500 + id, "10:05:00", "TP", 70.0, 0.05).is_some());
+        }
+        let s_full = pf.summary();
+        assert_eq!(s_full.closed_trades.len(), MAX_CLOSED_TRADES_MEMORY);
+        assert_eq!(s_full.closed_total, MAX_CLOSED_TRADES_MEMORY + 2);
     }
 }

@@ -159,13 +159,38 @@ impl AdaptiveConcurrencyLimiter {
 }
 
 /// Muaf/yasaklı sembol listelerini ayarlar (prefs'ten veya UI'dan çağrılır).
+/// Sabit yasaklar ve kullanıcı yasakları her zaman muafiyetten önceliklidir.
 pub fn set_symbol_lists(exempt: &[String], banned: &[String]) {
     let norm = |v: &[String]| -> HashSet<String> {
-        v.iter().map(|s| norm_symbol(s)).collect()
+        v.iter()
+            .map(|s| norm_symbol(s))
+            .filter(|s| !s.is_empty())
+            .collect()
     };
+    let banned_set = norm(banned);
+    let exempt_set: HashSet<String> = norm(exempt)
+        .into_iter()
+        .filter(|s| !is_hard_banned(s) && !banned_set.contains(s))
+        .collect();
     if let Ok(mut g) = symbol_lists().write() {
-        *g = (norm(exempt), norm(banned));
+        *g = (exempt_set, banned_set);
     }
+}
+
+pub(crate) fn is_symbol_banned_in(sym: &str, banned: &HashSet<String>) -> bool {
+    is_hard_banned(sym) || banned.contains(&norm_symbol(sym))
+}
+
+pub(crate) fn is_symbol_exempt_in(
+    sym: &str,
+    exempt: &HashSet<String>,
+    banned: &HashSet<String>,
+) -> bool {
+    if is_hard_banned(sym) {
+        return false;
+    }
+    let n = norm_symbol(sym);
+    !banned.contains(&n) && exempt.contains(&n)
 }
 
 pub fn is_banned_symbol(sym: &str) -> bool {
@@ -177,6 +202,36 @@ pub fn is_banned_symbol(sym: &str) -> bool {
         .read()
         .map(|g| g.1.contains(&n))
         .unwrap_or(false)
+}
+
+/// `is_banned_symbol` için tutarlı adlandırılmış yardımcı.
+pub fn is_symbol_banned(sym: &str) -> bool {
+    is_banned_symbol(sym)
+}
+
+/// Sembolün kullanıcı `muaf` listesinde olup olmadığını döndürür.
+/// Sabit yasaklar ve kullanıcı yasakları her zaman önceliklidir.
+/// NOT: Muafiyet tüm kontrolleri topluca atlatmaz; yalnızca Windows ile
+/// birebir eşleşen belirli kapılarda (soğuma atlama, +1 puan SL, ANLIK bekleme,
+/// ML/yeşil mum istisnası) çağıran tarafından açıkça kullanılmalıdır.
+pub fn is_symbol_exempt(sym: &str) -> bool {
+    if is_hard_banned(sym) {
+        return false;
+    }
+    let n = norm_symbol(sym);
+    symbol_lists()
+        .read()
+        .map(|g| !g.1.contains(&n) && g.0.contains(&n))
+        .unwrap_or(false)
+}
+
+/// Windows eşleşmesi: muaf sembollerde stop-loss +1.0 yüzde puan genişler.
+pub fn exempt_sl_pct(base_sl_pct: f64, is_exempt: bool) -> f64 {
+    if is_exempt {
+        base_sl_pct + 1.0
+    } else {
+        base_sl_pct
+    }
 }
 
 static HTTP_CACHE: OnceLock<RwLock<HashMap<String, (Instant, serde_json::Value)>>> =
@@ -4701,5 +4756,59 @@ mod tests {
         );
         assert_eq!(exit_decision(None, 1, 0).0, ExitLevel::TakeProfit);
         assert_eq!(exit_decision(None, 0, 0).0, ExitLevel::Hold);
+    }
+
+    // ---------------- exempt / banned rules ----------------
+
+    #[test]
+    fn symbol_exempt_and_ban_precedence_with_normalization() {
+        // Global static yarışlarını önlemek için saf yardımcılar ve global senkron tek testte doğrulanır.
+        let exempt: HashSet<String> = ["PEPETRY", "FOO_TRY", "TNSRTRY", "DUALTRY"]
+            .into_iter()
+            .map(norm_symbol)
+            .collect();
+        let banned: HashSet<String> = ["BAR-TRY", "DUALTRY"]
+            .into_iter()
+            .map(norm_symbol)
+            .collect();
+
+        // Normal sembol
+        assert!(!is_symbol_exempt_in("AVAXTRY", &exempt, &banned));
+        assert!(!is_symbol_banned_in("AVAXTRY", &banned));
+
+        // Muaf sembol (alt çizgi / küçük harf normalizasyonu)
+        assert!(is_symbol_exempt_in("pepe_try", &exempt, &banned));
+        assert!(is_symbol_exempt_in("FOOTRY", &exempt, &banned));
+        assert!(!is_symbol_banned_in("pepe_try", &banned));
+
+        // Kullanıcı yasaklı sembol
+        assert!(is_symbol_banned_in("bartry", &banned));
+        assert!(!is_symbol_exempt_in("BAR_TRY", &exempt, &banned));
+
+        // Hem yasaklı hem muaf -> yasak öncelikli
+        assert!(is_symbol_banned_in("DUAL_TRY", &banned));
+        assert!(!is_symbol_exempt_in("DUALTRY", &exempt, &banned));
+
+        // Sabit yasak -> muaf listesinde olsa bile yasak öncelikli
+        assert!(is_hard_banned("tnsr_try"));
+        assert!(is_symbol_banned_in("TNSRTRY", &banned));
+        assert!(!is_symbol_exempt_in("TNSR_TRY", &exempt, &banned));
+
+        // Muaf SL genişletme (+1.0 puan)
+        assert!(approx(exempt_sl_pct(3.0, false), 3.0, 1e-12));
+        assert!(approx(exempt_sl_pct(3.0, true), 4.0, 1e-12));
+
+        // Global set_symbol_lists yolu
+        set_symbol_lists(
+            &["pepe_try".into(), "TNSRTRY".into(), "DUALTRY".into()],
+            &["bar-try".into(), "DUAL_TRY".into()],
+        );
+        assert!(is_symbol_exempt("PEPETRY"));
+        assert!(!is_symbol_banned("PEPETRY"));
+        assert!(is_symbol_banned("BARTRY"));
+        assert!(is_symbol_banned("DUALTRY"));
+        assert!(!is_symbol_exempt("DUALTRY"));
+        assert!(is_symbol_banned("TNSR_TRY"));
+        assert!(!is_symbol_exempt("TNSR_TRY"));
     }
 }
