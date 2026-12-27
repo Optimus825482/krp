@@ -691,12 +691,27 @@ pub async fn market_buy(
     symbol: &str,
     try_amount: f64,
 ) -> Result<Value, String> {
+    market_buy_with_outcome(client, api_key, api_secret, symbol, try_amount)
+        .await
+        .map_err(|error| request_message(error, true))
+}
+
+pub async fn market_buy_with_outcome(
+    client: &reqwest::Client,
+    api_key: &str,
+    api_secret: &str,
+    symbol: &str,
+    try_amount: f64,
+) -> Result<Value, TrRequestError> {
     if try_amount < 15.0 {
-        return Err("Minimum alım tutarı 15 TL olmalıdır.".to_string());
+        return Err(TrRequestError {
+            message: "Minimum alım tutarı 15 TL olmalıdır.".to_string(),
+            rejected: true,
+        });
     }
     let tr_sym = to_tr_symbol(symbol);
     let q_str = format!("{:.2}", (try_amount * 100.0).floor() / 100.0);
-    signed_request(
+    signed_request_with_outcome(
         client,
         api_key,
         api_secret,
@@ -1438,7 +1453,11 @@ pub async fn cancel_order(
 }
 
 mod rotation;
-pub use rotation::quick_rotate_buy;
+pub(crate) use rotation::{
+    execute_rotation, prepare_rotation, rotation_symbol, RotationExecutionError, RotationPlan,
+};
+#[cfg(test)]
+pub(crate) use rotation::tests::sample_plan as sample_rotation_plan;
 
 #[cfg(test)]
 mod tests {

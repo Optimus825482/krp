@@ -1,3 +1,5 @@
+import { parseRotationPreview, type RotationPreview } from './lib/rotationPlan.ts';
+
 export function getAccountPayloadError(d: unknown): string | null {
   if (!d || typeof d !== 'object' || Array.isArray(d)) {
     return 'hesap (geçersiz JSON)';
@@ -35,6 +37,7 @@ interface ApiResult {
   ok?: boolean;
   pending?: boolean;
   terminal?: boolean;
+  plan_changed?: boolean;
   message?: string;
   error?: string;
   order_status?: string;
@@ -76,6 +79,8 @@ export interface TradeResult {
   ok: boolean;
   pending?: boolean;
   terminal?: boolean;
+  planChanged?: boolean;
+  httpStatus?: number;
   errorRetryable?: boolean;
   text: string;
   orderStatus?: string;
@@ -140,10 +145,6 @@ export function getTradeBlockReason(): string | null {
   }
   if (onlineChecker && !onlineChecker()) return OFFLINE_TRADE_ERROR;
   return null;
-}
-
-export function isTradeOffline(): boolean {
-  return getTradeBlockReason() !== null;
 }
 
 function toFiniteNumber(value: unknown): number | undefined {
@@ -234,8 +235,10 @@ const NON_TERMINAL_ORDER_STATUSES = new Set([
 ]);
 const pendingIds = new Map<string, string>();
 let sending = false;
+let pendingRequestFallback: PendingTradeRequest | null = null;
 
 export function savePendingTradeRequest(req: PendingTradeRequest | null) {
+  pendingRequestFallback = req;
   try {
     if (!req) {
       sessionStorage.removeItem(PENDING_REQUEST_STORAGE_KEY);
@@ -265,7 +268,7 @@ export function loadPendingTradeRequest(): PendingTradeRequest | null {
           : 'İşlem bekliyor / işleniyor. Durumu sorgulayarak sonucu kontrol edin.',
     };
   } catch {
-    return null;
+    return pendingRequestFallback;
   }
 }
 
@@ -342,6 +345,13 @@ function publicTradeDetails(details: ReturnType<typeof extractTradeDetails>) {
   return rest;
 }
 
+function unverifiedRequest(path: TradePath, symbol: string, requestId: string): TradeResult {
+  const label = path === '/api/tr/rotate' ? 'Rotasyon' : 'M1 Patlama alımı';
+  const text = `${label} sonucu doğrulanamadı. Binance TR ekranından işlem durumunu sorgulayın.`;
+  savePendingTradeRequest({ requestId, symbol, action: path, text });
+  return { ok: false, pending: true, terminal: false, errorRetryable: true, requestId, text };
+}
+
 export async function sendTrade(
   path: TradePath,
   body: TradePayload,
@@ -351,12 +361,24 @@ export async function sendTrade(
   if (blockReason) {
     return { ok: false, text: blockReason };
   }
+  if (path === '/api/tr/rotate') {
+    if (typeof body.expected_plan_fingerprint !== 'string' || !body.expected_plan_fingerprint.trim()) {
+      return { ok: false, text: 'Rotasyon için güncel önizlemeyi açıp planı onaylayın.' };
+    }
+    if (loadPendingTradeRequest()?.action === path) {
+      return { ok: false, text: 'Önce Binance TR ekranından bekleyen rotasyonun durumunu sorgulayın.' };
+    }
+  }
   if (sending) return { ok: false, text: 'Bir işlem gönderiliyor. Sonucu bekleyin.' };
+  const reconcileByStatus = path === '/api/tr/rotate' ||
+    (path === '/api/tr/buy' && typeof body.event_id === 'string');
   sending = true;
   const key = `${REQUEST_KEY_PREFIX}${path}:${JSON.stringify(body)}`;
   const unknownText = 'İşlem sonucu doğrulanamadı. Aynı emirle tekrar deneyerek sonucu kontrol edin.';
+  let requestId: string | undefined;
   try {
     const request_id = rememberRequest(key);
+    requestId = request_id;
     const { response, result } = await postTrAction(path, { ...body, request_id });
     const details = extractTradeDetails(result, request_id);
     const detailSummary = formatTradeStatusDetail(details);
@@ -386,7 +408,8 @@ export async function sendTrade(
         ...pubDetails,
       };
     }
-    if (response.status >= 500 || typeof result?.ok !== 'boolean') {
+    if (response.status >= 500 || typeof result?.ok !== 'boolean' || (reconcileByStatus && response.status === 408)) {
+      if (reconcileByStatus) return unverifiedRequest(path, body.symbol, request_id);
       return {
         ok: false,
         terminal: false,
@@ -404,14 +427,22 @@ export async function sendTrade(
           : baseText;
       return { ok: true, terminal: true, errorRetryable: false, text, ...pubDetails };
     }
+    const planChanged = result?.plan_changed === true;
     return {
       ok: false,
       terminal: true,
       errorRetryable: false,
-      text: result.error || 'İşlem başarısız.',
+      ...(planChanged ? { planChanged: true } : {}),
+      httpStatus: response.status,
+      text:
+        result.error ||
+        (planChanged
+          ? 'Rotasyon planı değişti. Güncel planı inceleyip yeniden onaylayın.'
+          : 'İşlem başarısız.'),
       ...pubDetails,
     };
   } catch (err) {
+    if (reconcileByStatus && requestId) return unverifiedRequest(path, body.symbol, requestId);
     const reason = getTradeBlockReason();
     if (reason) return { ok: false, text: reason };
     if (
@@ -578,13 +609,43 @@ export async function queryTradeRequestStatus(requestId: string): Promise<TradeR
   }
 }
 
-export function confirmRotation(symbol: string): boolean {
-  if (sending || isTradeOffline()) return false;
-  return window.confirm(
-    `${symbol} için rotasyon yapılsın mı? Açık emirler iptal edilecek, mevcut pozisyonlar satılacak ve kullanılabilir TRY ile ${symbol} alınacak.`,
-  );
+export async function fetchRotationPreview(
+  symbol: string,
+  signal?: AbortSignal,
+): Promise<{ ok: true; preview: RotationPreview } | { ok: false; text: string }> {
+  const blockReason = getTradeBlockReason();
+  if (blockReason) return { ok: false, text: blockReason };
+
+  try {
+    const response = await fetch(`/api/tr/rotate/preview?symbol=${encodeURIComponent(symbol)}`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal,
+    });
+    const result: unknown = await response.json().catch(() => null);
+    const currentBlockReason = getTradeBlockReason();
+    if (currentBlockReason) return { ok: false, text: currentBlockReason };
+
+    if (!response.ok) {
+      const error = (result as { error?: unknown } | null)?.error;
+      const text = typeof error === 'string' && error.trim()
+        ? error
+        : `Rotasyon önizlemesi alınamadı (HTTP ${response.status}).`;
+      return { ok: false, text };
+    }
+    const preview = parseRotationPreview(result, symbol);
+    return preview
+      ? { ok: true, preview }
+      : { ok: false, text: 'Rotasyon önizlemesi doğrulanamadı.' };
+  } catch {
+    return { ok: false, text: getTradeBlockReason() ?? 'Rotasyon önizlemesi alınamadı. Bağlantınızı kontrol edin.' };
+  }
 }
 
-export function sendRotation(symbol: string) {
-  return sendTrade('/api/tr/rotate', { symbol }, `${symbol} rotasyonu tamamlandı.`);
+export function sendRotation(symbol: string, expectedPlanFingerprint: string) {
+  return sendTrade(
+    '/api/tr/rotate',
+    { symbol, expected_plan_fingerprint: expectedPlanFingerprint },
+    `${symbol} rotasyonu tamamlandı.`,
+  );
 }

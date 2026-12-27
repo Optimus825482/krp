@@ -42,13 +42,101 @@ const DEFAULT_HIZ_15M_PCT = 2.0;
 const DEFAULT_H1_3M_PCT = 0.3;
 const DEFAULT_H1_5M_PCT = 6.0;
 const DEFAULT_H1_15M_PCT = 0.8;
-const DEFAULT_FLAG_PUMP_MIN_PCT = 7.0;
-const DEFAULT_FLAG_R5_MIN_PCT = -0.5;
-const DEFAULT_FLAG_R5_MAX_PCT = 2.0;
-const DEFAULT_FLAG_ADX_MIN = 25.0;
-const DEFAULT_FLAG_TAKER_MIN = 50.0;
 const DEFAULT_SPREAD_MAX_PCT = 0.45;
 const PUMP_WATCHLIST_LIMIT = 8;
+const FLAG_SETTINGS_KEY = 'desk:flag-settings:v1';
+
+interface FlagSettings {
+  pumpMinPct: number;
+  pullbackMinPct: number;
+  pullbackMaxPct: number;
+  r5MinPct: number;
+  r5MaxPct: number;
+  adxMin: number;
+  takerMin: number;
+  requireEmaStack15: boolean;
+  requireGreen5m: boolean;
+  spreadMaxEnabled: boolean;
+  spreadMaxPct: number;
+}
+
+const DEFAULT_FLAG_SETTINGS: FlagSettings = {
+  pumpMinPct: 7.0,
+  pullbackMinPct: 1.0,
+  pullbackMaxPct: 3.0,
+  r5MinPct: -0.5,
+  r5MaxPct: 2.0,
+  adxMin: 25.0,
+  takerMin: 50.0,
+  requireEmaStack15: true,
+  requireGreen5m: false,
+  spreadMaxEnabled: true,
+  spreadMaxPct: 0.45,
+};
+
+function clampNum(v: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Math.max(min, Math.min(max, Number.isFinite(n) ? n : fallback));
+}
+
+function flagUpperMin(lower: number) {
+  return Number((lower + 0.1).toFixed(10));
+}
+
+function normalizeFlagSettings(p: Partial<FlagSettings>): FlagSettings {
+  const pullbackMinPct = clampNum(p.pullbackMinPct, 0.1, 10, DEFAULT_FLAG_SETTINGS.pullbackMinPct);
+  const r5MinPct = clampNum(p.r5MinPct, -20, 5, DEFAULT_FLAG_SETTINGS.r5MinPct);
+  return {
+    pumpMinPct: clampNum(p.pumpMinPct, 0.5, 50, DEFAULT_FLAG_SETTINGS.pumpMinPct),
+    pullbackMinPct,
+    pullbackMaxPct: clampNum(p.pullbackMaxPct, flagUpperMin(pullbackMinPct), 20, DEFAULT_FLAG_SETTINGS.pullbackMaxPct),
+    r5MinPct,
+    r5MaxPct: clampNum(p.r5MaxPct, flagUpperMin(r5MinPct), 20, DEFAULT_FLAG_SETTINGS.r5MaxPct),
+    adxMin: clampNum(p.adxMin, 0, 100, DEFAULT_FLAG_SETTINGS.adxMin),
+    takerMin: clampNum(p.takerMin, 0, 100, DEFAULT_FLAG_SETTINGS.takerMin),
+    requireEmaStack15:
+      typeof p.requireEmaStack15 === 'boolean'
+        ? p.requireEmaStack15
+        : DEFAULT_FLAG_SETTINGS.requireEmaStack15,
+    requireGreen5m:
+      typeof p.requireGreen5m === 'boolean'
+        ? p.requireGreen5m
+        : DEFAULT_FLAG_SETTINGS.requireGreen5m,
+    spreadMaxEnabled:
+      typeof p.spreadMaxEnabled === 'boolean'
+        ? p.spreadMaxEnabled
+        : DEFAULT_FLAG_SETTINGS.spreadMaxEnabled,
+    spreadMaxPct: clampNum(p.spreadMaxPct, 0.01, 5.0, DEFAULT_FLAG_SETTINGS.spreadMaxPct),
+  };
+}
+
+function loadFlagSettings(): FlagSettings {
+  try {
+    const raw = window.localStorage.getItem(FLAG_SETTINGS_KEY);
+    if (!raw) return DEFAULT_FLAG_SETTINGS;
+    const p = JSON.parse(raw) as Partial<FlagSettings>;
+    if (!p || typeof p !== 'object') return DEFAULT_FLAG_SETTINGS;
+    return normalizeFlagSettings(p);
+  } catch {
+    return DEFAULT_FLAG_SETTINGS;
+  }
+}
+
+function saveFlagSettings(settings: FlagSettings) {
+  try {
+    window.localStorage.setItem(FLAG_SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Depolama kullanılamıyorsa yalnızca oturum içi durumu koru.
+  }
+}
+
+type FlagFields = {
+  pump_recent?: number | null;
+  dd30?: number | null;
+  r5?: number | null;
+  ema20_gt_50_15m?: boolean | null;
+  last5m_green?: boolean | null;
+};
 
 function clampMargin(v: number): number {
   if (!Number.isFinite(v)) return 15;
@@ -76,21 +164,40 @@ function matchesH1(r: SymbolRow): boolean {
   return true;
 }
 
-function matchesFlag(r: SymbolRow): boolean {
-  // /api/desk/symbols dd30/EMA15m/5m-yeşil verisini taşımaz; mevcut 1s/5d + ADX/taker/spread proxy'si kullanılır.
-  const c60 = r.changes[4];
-  const c5 = r.changes[2];
-  if (c60 == null || c5 == null) return false;
-  if (c60 < DEFAULT_FLAG_PUMP_MIN_PCT) return false;
-  if (c5 < DEFAULT_FLAG_R5_MIN_PCT || c5 > DEFAULT_FLAG_R5_MAX_PCT) return false;
-  if (r.adx == null || r.adx < DEFAULT_FLAG_ADX_MIN) return false;
-  if (r.taker == null || r.taker < DEFAULT_FLAG_TAKER_MIN) return false;
-  if (r.spread != null && r.spread > DEFAULT_SPREAD_MAX_PCT) return false;
+function matchesFlag(r: SymbolRow, cfg: FlagSettings): boolean {
+  const f = r as SymbolRow & FlagFields;
+  if (
+    f.pump_recent == null ||
+    f.dd30 == null ||
+    f.r5 == null ||
+    !Number.isFinite(f.pump_recent) ||
+    !Number.isFinite(f.dd30) ||
+    !Number.isFinite(f.r5)
+  ) {
+    return false;
+  }
+  if (f.pump_recent < cfg.pumpMinPct) return false;
+  if (f.dd30 > -cfg.pullbackMinPct || f.dd30 < -cfg.pullbackMaxPct) {
+    return false;
+  }
+  if (f.r5 < cfg.r5MinPct || f.r5 > cfg.r5MaxPct) return false;
+  const adxMin = Math.max(0, Math.min(100, cfg.adxMin));
+  if (r.adx == null || !Number.isFinite(r.adx) || r.adx < adxMin) return false;
+  const takerMin = Math.max(0, Math.min(100, cfg.takerMin));
+  if (r.taker == null || !Number.isFinite(r.taker) || r.taker < takerMin) return false;
+  if (cfg.requireEmaStack15 && f.ema20_gt_50_15m !== true) return false;
+  if (cfg.requireGreen5m && f.last5m_green !== true) return false;
+  if (cfg.spreadMaxEnabled) {
+    const max = Math.max(0.01, Math.min(5.0, cfg.spreadMaxPct));
+    if (r.spread == null || !Number.isFinite(r.spread) || r.spread < 0 || r.spread > max) {
+      return false;
+    }
+  }
   return true;
 }
 
-function matchesSignalFilter(r: SymbolRow): boolean {
-  return matchesHiz(r) || matchesFlag(r) || matchesH1(r);
+function matchesSignalFilter(r: SymbolRow, flagCfg: FlagSettings): boolean {
+  return matchesHiz(r) || matchesFlag(r, flagCfg) || matchesH1(r);
 }
 
 function pumpPreFilterScore(r: SymbolRow, marginPct: number): { hit: boolean; score: number } {
@@ -186,8 +293,18 @@ export function SymbolsView() {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<FilterMode>('all');
   const [signalFilterEnabled, setSignalFilterEnabled] = useState(false);
+  const [flagSettingsOpen, setFlagSettingsOpen] = useState(false);
+  const [flagSettings, setFlagSettings] = useState<FlagSettings>(() => loadFlagSettings());
   const [pumpOnlyEnabled, setPumpOnlyEnabled] = useState(false);
   const [pumpMarginPct, setPumpMarginPct] = useState(15);
+
+  const updateFlagSettings = useCallback((patch: Partial<FlagSettings>) => {
+    setFlagSettings((prev) => {
+      const next = normalizeFlagSettings({ ...prev, ...patch });
+      saveFlagSettings(next);
+      return next;
+    });
+  }, []);
   const [sortKey, setSortKey] = useState<SortKey>('c5');
   const [sortAsc, setSortAsc] = useState(false);
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
@@ -316,15 +433,15 @@ export function SymbolsView() {
 
   const signalMatchCount = useMemo(() => {
     if (!signalFilterEnabled) return 0;
-    return rows.filter(matchesSignalFilter).length;
-  }, [rows, signalFilterEnabled]);
+    return rows.filter((r) => matchesSignalFilter(r, flagSettings)).length;
+  }, [rows, signalFilterEnabled, flagSettings]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toUpperCase();
     const list = rows.filter((r) => {
       if (q && !r.symbol.includes(q)) return false;
       if (filter !== 'all' && r.mode !== filter) return false;
-      if (signalFilterEnabled && !matchesSignalFilter(r)) return false;
+      if (signalFilterEnabled && !matchesSignalFilter(r, flagSettings)) return false;
       if (pumpInfo.keys && !pumpInfo.keys.has(r.symbol)) return false;
       return true;
     });
@@ -371,7 +488,7 @@ export function SymbolsView() {
       return diff !== 0 ? diff : a.symbol.localeCompare(b.symbol);
     });
     return list;
-  }, [rows, query, filter, signalFilterEnabled, pumpInfo, sortKey, sortAsc]);
+  }, [rows, query, filter, signalFilterEnabled, flagSettings, pumpInfo, sortKey, sortAsc]);
 
   function toggleSort(key: SortKey) {
     if (sortKey === key) setSortAsc((v) => !v);
@@ -497,6 +614,19 @@ export function SymbolsView() {
             </span>
           )}
 
+          <button
+            type="button"
+            aria-expanded={flagSettingsOpen}
+            onClick={() => setFlagSettingsOpen((v) => !v)}
+            className={`touch-target rounded-md border px-2.5 py-1.5 text-xs font-medium ${
+              flagSettingsOpen
+                ? 'border-[#F0B90B]/60 bg-[#F0B90B]/15 text-[var(--gold)]'
+                : 'border-[var(--border)] bg-[var(--subbar)] text-[var(--text)]'
+            }`}
+          >
+            FLAG ayarları
+          </button>
+
           <label
             title="Açıkken snapshot gerektirmeyen HIZ/H1 pump ön filtresini (Marj % altı) geçen adaylar listelenir; aday yoksa eşiklere en yakın 8 sembol izleme olarak gösterilir. Yalnızca görünümü süzer."
             className="touch-target inline-flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 cursor-pointer select-none text-[var(--text)]"
@@ -530,6 +660,111 @@ export function SymbolsView() {
                   ? `aday yok · en yakın ${pumpInfo.count} izleme`
                   : `canlı ön filtre: ${pumpInfo.count} aday`}
               </span>
+            </div>
+          )}
+
+          {flagSettingsOpen && (
+            <div className="w-full rounded-md border border-[var(--border)] bg-[var(--bg)] p-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="touch-target inline-flex items-center gap-2 rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={flagSettings.requireEmaStack15}
+                      onChange={(e) => updateFlagSettings({ requireEmaStack15: e.target.checked })}
+                      className="accent-[#F0B90B] w-4 h-4"
+                    />
+                    <span>EMA20&gt;50 (15m)</span>
+                  </label>
+                  <label className="touch-target inline-flex items-center gap-2 rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={flagSettings.requireGreen5m}
+                      onChange={(e) => updateFlagSettings({ requireGreen5m: e.target.checked })}
+                      className="accent-[#F0B90B] w-4 h-4"
+                    />
+                    <span>5dk yeşil</span>
+                  </label>
+                  <label className="touch-target inline-flex items-center gap-2 rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={flagSettings.spreadMaxEnabled}
+                      onChange={(e) => updateFlagSettings({ spreadMaxEnabled: e.target.checked })}
+                      className="accent-[#F0B90B] w-4 h-4"
+                    />
+                    <span>Max Spread</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--muted)]">
+                    <span>%</span>
+                    <input
+                      type="number"
+                      min={0.01}
+                      max={5}
+                      step={0.05}
+                      disabled={!flagSettings.spreadMaxEnabled}
+                      value={flagSettings.spreadMaxPct}
+                      onChange={(e) =>
+                        updateFlagSettings({
+                          spreadMaxPct: clampNum(
+                            e.target.value,
+                            0.01,
+                            5,
+                            DEFAULT_FLAG_SETTINGS.spreadMaxPct,
+                          ),
+                        })
+                      }
+                      aria-label="FLAG maksimum spread yüzdesi"
+                      className="touch-target w-16 bg-transparent text-right font-mono text-base sm:text-sm text-[var(--text)] outline-none disabled:opacity-40"
+                    />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    saveFlagSettings(DEFAULT_FLAG_SETTINGS);
+                    setFlagSettings(DEFAULT_FLAG_SETTINGS);
+                  }}
+                  className="touch-target rounded border border-[var(--border)] bg-[var(--subbar)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--muted)] hover:text-[var(--text)]"
+                >
+                  Varsayılanlar
+                </button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+                {(
+                  [
+                    ['pumpMinPct', 'Pump min %', 0.5, 50, 0.1],
+                    ['pullbackMinPct', 'Geri çek. min %', 0.1, 10, 0.1],
+                    ['pullbackMaxPct', 'Geri çek. max %', flagUpperMin(flagSettings.pullbackMinPct), 20, 0.1],
+                    ['r5MinPct', 'R5 min %', -20, 5, 0.1],
+                    ['r5MaxPct', 'R5 max %', flagUpperMin(flagSettings.r5MinPct), 20, 0.1],
+                    ['adxMin', 'ADX min', 0, 100, 1],
+                    ['takerMin', 'Taker min %', 0, 100, 1],
+                  ] as const
+                ).map(([key, label, min, max, step]) => (
+                  <label
+                    key={key}
+                    className="flex flex-col gap-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--muted)]"
+                  >
+                    <span className="truncate">{label}</span>
+                    <input
+                      type="number"
+                      min={min}
+                      max={max}
+                      step={step}
+                      value={flagSettings[key]}
+                      onChange={(e) =>
+                        updateFlagSettings({
+                          [key]: clampNum(e.target.value, min, max, DEFAULT_FLAG_SETTINGS[key]),
+                        } as Partial<FlagSettings>)
+                      }
+                      className="touch-target w-full bg-transparent font-mono text-base sm:text-sm text-[var(--text)] outline-none"
+                    />
+                  </label>
+                ))}
+              </div>
+              <p className="text-[11px] text-[var(--muted)]">
+                Max Spread açıkken spread verisi eksik veya geçersiz olan semboller elenir (Windows FLAG kuralı).
+              </p>
             </div>
           )}
         </div>

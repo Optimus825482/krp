@@ -21,7 +21,6 @@ import {
 import type { EntryGateConfig } from '../types';
 import { EntryGateSettings } from './EntryGateSettings';
 import { ExitRadarPanel } from './ExitRadarPanel';
-import { M1BurstAlert } from './M1BurstAlert';
 import { ScannerAiView } from './ScannerAiView';
 
 const ChartView = lazy(() => import('./ChartView').then((m) => ({ default: m.ChartView })));
@@ -348,6 +347,7 @@ export function BinanceTrView() {
       })
       .catch(() => {});
     const onDeskRefresh = () => {
+      setPendingRequest(loadPendingTradeRequest());
       if (!(typeof navigator !== 'undefined' && navigator.onLine === false)) {
         void refreshAccount(false);
       }
@@ -808,10 +808,6 @@ export function BinanceTrView() {
 
   const totalPnlTry = liveTotals.totalPnlTry;
   const totalPnlPct = liveTotals.totalPnlPct;
-  const allowedSymbolsSet = useMemo(() => {
-    return mergedSymbols.length > 0 ? new Set(mergedSymbols.map((s) => s.toUpperCase())) : null;
-  }, [mergedSymbols]);
-
   const activeAiSymbol =
     splitSymbol ?? (visiblePositions[0] ? `${visiblePositions[0].asset}TRY` : selectedSymbol);
 
@@ -1005,36 +1001,6 @@ export function BinanceTrView() {
         </div>
       ) : (
         <>
-          <M1BurstAlert
-            rows={snapshot?.rows ?? []}
-            freeTry={tr?.free_try ?? 0}
-            allowedSymbols={allowedSymbolsSet}
-            isOffline={isOffline}
-            authVerified={authVerified}
-            reconciling={reconciling}
-            reconciled={reconciled}
-            accountVerified={accountVerified}
-            accountError={accountError}
-            submitting={submitting}
-            onInspectSymbol={(sym) => {
-              setSubTab('positions');
-              setSplitSymbol(sym);
-              setSplitMode('dual');
-            }}
-            onConfirmBuy={async ({ symbol, tryAmount }) => {
-              await runFormAction(
-                () =>
-                  sendTrade(
-                    '/api/tr/buy',
-                    { symbol, try_amount: tryAmount },
-                    `${symbol} M1 Patlama piyasa alımı borsaya iletildi.`,
-                  ),
-                `${symbol} M1 Patlama alımı gönderiliyor…`,
-                symbol,
-              );
-            }}
-          />
-
           {/* Gerçek Hesap Otonom Sistemi */}
           <div
             className={`rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${

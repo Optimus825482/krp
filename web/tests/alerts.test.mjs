@@ -81,11 +81,20 @@ test('M1 burst detection is deterministic across time and survives remount via s
     { symbol: 'SOLUSDT', last_price: 180, chg_1m: 9.0 }, // non-TRY ignored
   ];
 
-  // Without timestamp, ID is stable fingerprint of (symbol, chg_1m, price), NOT Date.now()
-  assert.equal(makeBurstEventId('AVAXTRY', rows[1]), 'AVAXTRY:fp:3.40:1200');
+  // Without timestamp, ID is stable by (symbol, chg_1m rounded 0.1), NEVER last_price or Date.now()
+  const aliases = ['avax_try', 'AVAXTRY', 'AVAX__TRY'].map(symbol => ({
+    ...rows[1], symbol, candle_ts: 1699999980000,
+  }));
+  const same = detectM1BurstEvents(aliases, settings, new Set(), now);
+  assert.deepEqual(same.map(e => [e.symbol, e.eventId]), [['AVAXTRY', 'AVAXTRY:ts:1699999980000']]);
+  assert.equal(makeBurstEventId('AVAXTRY', rows[1]), 'AVAXTRY:no-ts:3.4');
+  assert.equal(
+    makeBurstEventId('AVAXTRY', { ...rows[1], last_price: 1200.01 }),
+    'AVAXTRY:no-ts:3.4',
+  );
   assert.equal(
     makeBurstEventId('AVAXTRY', { ...rows[1], candle_ts: 1_700_000_120_000 }),
-    'AVAXTRY:ts:1700000120000',
+    'AVAXTRY:ts:1700000100000',
   );
 
   const records1 = loadM1BurstRecords(sessionStorage, now);
@@ -162,6 +171,59 @@ test('M1 burst fires a new alert for a genuinely new candle timestamp and blocks
   assert.equal(tryConsumeM1BurstEvent(next[0], sessionStorage, now + 91_000), false);
 });
 
+test('M1 burst ignores live price tick (100 -> 100.01) with no new candle and fires for new candle_ts at same price', () => {
+  const sessionStorage = makeMemoryStorage();
+  clearM1BurstMemoryCache();
+  const now = 1_700_000_000_000;
+  const settings = {
+    enabled: true,
+    sound: false,
+    browserNotification: false,
+    durationSec: 45,
+    minChg1mPct: 2.5,
+  };
+
+  const initialRows = [{ symbol: 'ETHTRY', last_price: 100.0, chg_1m: 5.0 }];
+  const tickedRows = [{ symbol: 'ETHTRY', last_price: 100.01, chg_1m: 5.0 }];
+
+  const id1 = makeBurstEventId('ETHTRY', initialRows[0]);
+  const id2 = makeBurstEventId('ETHTRY', tickedRows[0]);
+  assert.equal(id1, id2);
+  assert.equal(id1, 'ETHTRY:no-ts:5.0');
+
+  const records1 = loadM1BurstRecords(sessionStorage, now);
+  const first = detectM1BurstEvents(initialRows, settings, new Set(records1.keys()), now, {
+    eventRecords: records1,
+    storage: sessionStorage,
+  });
+  assert.equal(first.length, 1);
+  assert.equal(tryConsumeM1BurstEvent(first[0], sessionStorage, now + 2_000), true);
+
+  // Switch tab / remount after live price tick 100 -> 100.01 with NO new candle
+  clearM1BurstMemoryCache();
+  const records2 = loadM1BurstRecords(sessionStorage, now + 15_000);
+  const afterTick = detectM1BurstEvents(tickedRows, settings, new Set(records2.keys()), now + 15_000, {
+    eventRecords: records2,
+    storage: sessionStorage,
+  });
+  assert.equal(afterTick.length, 0);
+
+  // Genuinely new candle_ts with the EXACT same price (100.00) DOES emit a new alert
+  const candleA = [{ symbol: 'ETHTRY', last_price: 100.0, chg_1m: 5.0, candle_ts: 1_700_000_000_000 }];
+  const candleB = [{ symbol: 'ETHTRY', last_price: 100.0, chg_1m: 5.0, candle_ts: 1_700_000_060_000 }];
+  const firstCandle = detectM1BurstEvents(candleA, settings, new Set(records2.keys()), now + 20_000, {
+    eventRecords: records2,
+    storage: sessionStorage,
+  });
+  assert.equal(firstCandle.length, 1);
+  const secondCandle = detectM1BurstEvents(candleB, settings, new Set(records2.keys()), now + 80_000, {
+    eventRecords: records2,
+    storage: sessionStorage,
+  });
+  assert.equal(secondCandle.length, 1);
+  assert.notEqual(secondCandle[0].eventId, firstCandle[0].eventId);
+});
+
 test('M1 burst buy amount and safety block rules', () => {
   assert.equal(calculateBurstBuyAmount(1001.559, 0.5), 500.77);
   assert.equal(calculateBurstBuyAmount(1001.559, 1), 1001.55);
@@ -169,7 +231,8 @@ test('M1 burst buy amount and safety block rules', () => {
 
   const now = 1_700_000_000_000;
   const event = {
-    eventId: 'ETHTRY:123',
+    eventId: 'ETHTRY:ts:1699999980000',
+    candleTs: 1699999980000,
     symbol: 'ETHTRY',
     chg1mPct: 3.2,
     price: 110_000,
@@ -194,6 +257,14 @@ test('M1 burst buy amount and safety block rules', () => {
   };
 
   assert.equal(getBurstBuyBlockReason(base), null);
+  assert.match(getBurstBuyBlockReason({ ...base, amountTry: 14.99 }), /15 TRY/);
+  assert.equal(getBurstBuyBlockReason({ ...base, amountTry: 15 }), null);
+  for (const candleTs of [null, now, 1699999620000, 1700000040000]) {
+    assert.match(getBurstBuyBlockReason({ ...base, event: {
+      ...event, candleTs, eventId: `ETHTRY:ts:${candleTs}`,
+    } }), /M1 mumu/);
+  }
+  assert.match(getBurstBuyBlockReason({ ...base, event: { ...event, eventId: 'ETHTRY:no-ts:3.2' } }), /M1 mumu/);
   assert.match(getBurstBuyBlockReason({ ...base, isOffline: true }), /Çevrimdışı/);
   assert.match(getBurstBuyBlockReason({ ...base, authVerified: false }), /Oturum/);
   assert.match(getBurstBuyBlockReason({ ...base, accountError: 'HTTP 500' }), /Hesap hatası/);

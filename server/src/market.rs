@@ -1162,7 +1162,8 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
             .collect()
     };
 
-    let rows = opportunity::evaluate_batch(&fresh_snaps, &mom_snapshot, &liq_summary.per_symbol_5m);
+    let mut rows = opportunity::evaluate_batch(&fresh_snaps, &mom_snapshot, &liq_summary.per_symbol_5m);
+    opportunity::attach_m1_candles(&rt.client, &mut rows, &mom_snapshot, now_sec).await;
 
     let paper_dto = {
         let mut pf = rt.paper.write().await;
@@ -1261,14 +1262,14 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         paper: paper_dto,
     };
 
-    if let Ok(json) = serde_json::to_string(&WsBroadcastMsg {
+    let broadcast = serde_json::to_string(&WsBroadcastMsg {
         kind: "snapshot".to_string(),
         snapshot: snap.clone(),
-    }) {
+    });
+    *rt.latest.write().await = snap;
+    if let Ok(json) = broadcast {
         let _ = rt.tx.send(json);
     }
-
-    *rt.latest.write().await = snap;
 
     if rt.real_auto.read().await.enabled && rt.trade_lock.try_lock().is_ok() {
         let _ = execute_real_auto_entries(rt).await;

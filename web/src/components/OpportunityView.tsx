@@ -180,7 +180,7 @@ export function OpportunityView() {
           ))}
         </div>
 
-        <div className="flex items-center gap-2 flex-1 min-w-0 sm:flex-initial sm:w-56 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5">
+        <div className="flex items-center gap-2 basis-full min-w-0 sm:flex-initial sm:w-56 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5">
           <Search className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
           <input
             value={query}
@@ -188,6 +188,7 @@ export function OpportunityView() {
               setQuery(e.target.value);
               setShowAll(false);
             }}
+            aria-label="Sembol ara"
             placeholder="Sembol ara (HOME, STRK...)"
             enterKeyHint="search"
             className="w-full min-w-0 bg-transparent text-sm text-[var(--text)] outline-none placeholder:text-[var(--muted)]"
@@ -204,7 +205,7 @@ export function OpportunityView() {
       {/* Tablo */}
       <div className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
         <table className="w-full text-left border-collapse text-xs">
-          <thead>
+          <thead className={filtered.length ? "whitespace-nowrap" : "hidden sm:table-header-group whitespace-nowrap"}>
             <tr className="border-b border-[var(--border)] bg-[var(--subbar)] text-[var(--muted)]">
               <th className="py-2.5 px-2.5 text-right font-medium w-10">#</th>
               <th className="py-2.5 px-3 font-medium">Sembol</th>

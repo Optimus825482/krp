@@ -300,6 +300,8 @@ pub struct OpportunityRow {
     pub pred_15m_rev: f64,
     pub dna_hit1_rate: f64,
     pub dna_samples: usize,
+    #[serde(default)]
+    pub candle_ts: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -1298,6 +1300,7 @@ mod tests {
             pred_15m_rev: 0.18,
             dna_hit1_rate: 0.35,
             dna_samples: 120,
+            candle_ts: None,
         }
     }
 

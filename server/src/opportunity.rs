@@ -1,8 +1,12 @@
+use crate::m1_events;
+use crate::market::{self, KlineCandleDto};
 use crate::ml;
 use crate::paper::OpportunityRow;
 use crate::scanner::TechSnapshot;
 use crate::v6_gate::{self, LobRegime};
+use futures_util::{stream, StreamExt};
 use std::collections::HashMap;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy)]
 pub struct OppWeights {
@@ -237,11 +241,57 @@ pub fn evaluate_batch(
             pred_15m_rev: fc15.p_exit_rev,
             dna_hit1_rate: fc15.dna.hit1_rate,
             dna_samples: fc15.dna.sample_count,
+            candle_ts: None,
         });
     }
 
     sort_opportunities(&mut out);
     out
+}
+
+pub async fn attach_m1_candles(
+    client: &reqwest::Client,
+    rows: &mut [OpportunityRow],
+    price_history: &HashMap<String, Vec<(i64, f64)>>,
+    scan_sample_sec: i64,
+) {
+    let candidates: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            if !row.chg_1m.is_some_and(m1_events::triggers) {
+                return None;
+            }
+            let symbol = m1_events::canonical_symbol(&row.symbol)?;
+            let &(sample_sec, _) = price_history.get(&row.symbol)?.last()?;
+            (sample_sec == scan_sample_sec).then_some((index, symbol))
+        })
+        .collect();
+    let mut lookups = stream::iter(candidates)
+        .map(|(index, symbol)| async move {
+            let open_ms = market::fetch_klines(client, &symbol, "1m", 20)
+                .await
+                .ok()
+                .and_then(|candles| source_candle_open_ms(&candles, scan_sample_sec));
+            (index, open_ms)
+        })
+        .buffer_unordered(8);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while let Ok(Some((index, open_ms))) = tokio::time::timeout_at(deadline, lookups.next()).await {
+        rows[index].candle_ts = open_ms;
+    }
+}
+
+fn source_candle_open_ms(candles: &[KlineCandleDto], sample_sec: i64) -> Option<i64> {
+    let expected_open_sec = sample_sec - sample_sec.rem_euclid(60);
+    candles
+        .iter()
+        .find(|candle| {
+            candle.time == expected_open_sec && candle.close.is_finite() && candle.close > 0.0
+        })?
+        .time
+        .checked_mul(1000)
+        .filter(|&open_ms| open_ms > 0)
 }
 
 fn sort_opportunities(rows: &mut [OpportunityRow]) {
@@ -349,10 +399,10 @@ fn cmp_desc(a: f64, b: f64) -> std::cmp::Ordering {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn sample_row(symbol: &str, v6_allow: bool, final_score: f64) -> OpportunityRow {
+    pub(crate) fn sample_row(symbol: &str, v6_allow: bool, final_score: f64) -> OpportunityRow {
         OpportunityRow {
             symbol: symbol.into(),
             base: base_from_symbol(symbol),
@@ -378,7 +428,47 @@ mod tests {
             pred_15m_rev: 0.0,
             dna_hit1_rate: 0.0,
             dna_samples: 0,
+            candle_ts: None,
         }
+    }
+
+    #[test]
+    fn m1_source_candle_is_the_one_containing_the_sample_even_at_the_boundary() {
+        let candle = |time| KlineCandleDto {
+            time,
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            volume: 0.0,
+        };
+        let open = 1_700_000_040;
+        let source = [candle(open), candle(open + 60)];
+        assert_eq!(source_candle_open_ms(&source, open + 59), Some(open * 1000));
+        assert_eq!(source_candle_open_ms(&source, open + 60), Some((open + 60) * 1000));
+        assert_eq!(source_candle_open_ms(&source[..1], open + 60), None);
+        assert_eq!(source_candle_open_ms(&source[1..], open + 59), None);
+    }
+
+    #[test]
+    fn m1_signal_requires_fresh_matching_server_row_and_active_trigger() {
+        let candle = 1_700_000_040_000;
+        let event = m1_events::M1Event::parse("ETHTRY", &format!("ETHTRY:ts:{candle}")).unwrap();
+        let mut row = sample_row("ETH_TRY", true, 60.0);
+        row.candle_ts = Some(candle);
+        row.chg_1m = Some(m1_events::MIN_CHANGE_PCT);
+        assert!(event.matches_signal(&row, candle));
+        assert!(event.matches_signal(&row, candle + 359_999));
+        assert!(!event.matches_signal(&row, candle + 360_000));
+        assert!(!event.matches_signal(&row, candle - 1));
+        row.chg_1m = Some(m1_events::MIN_CHANGE_PCT - 0.01);
+        assert!(!event.matches_signal(&row, candle));
+        row.chg_1m = Some(10.0);
+        row.candle_ts = Some(candle + 60_000);
+        assert!(!event.matches_signal(&row, candle + 60_000));
+        row.candle_ts = Some(candle);
+        row.symbol = "BTCTRY".into();
+        assert!(!event.matches_signal(&row, candle));
     }
 
     #[test]

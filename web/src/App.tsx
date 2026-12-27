@@ -2,7 +2,8 @@ import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { Flame, X } from 'lucide-react';
 import { DeskHeader, useDesk } from './Desk';
 import { useAppStore } from './store';
-import { getAccountPayloadError } from './tradeRequests';
+import { M1BurstAlert } from './components/M1BurstAlert';
+import { getAccountPayloadError, sendTrade } from './tradeRequests';
 import type { MarketSnapshotDto, OpportunityRow } from './types';
 import { LoginGate } from './components/LoginGate';
 import { PwaInstallBanner } from './components/PwaInstallBanner';
@@ -24,6 +25,8 @@ export function App() {
     authVerified,
     reconciling,
     reconciled,
+    accountData,
+    snapshot,
     accountVerified,
     accountError,
     offline,
@@ -231,7 +234,8 @@ export function App() {
     };
   }, [authenticated, setSnapshot, applyLivePrices, setWsConnected, setEliteAlert]);
 
-  const [rotateBanner, setRotateBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  const [burstSubmitting, setBurstSubmitting] = useState(false);
+  const [tradeBanner, setTradeBanner] = useState<{ ok: boolean; text: string } | null>(null);
   const requestRotation = useAppStore((s) => s.requestRotation);
 
   async function logout() {
@@ -337,16 +341,16 @@ export function App() {
         </div>
       )}
 
-      {rotateBanner && (
+      {tradeBanner && (
         <div
           className={`mx-3 mt-2 rounded-lg border px-3 py-2 text-xs flex items-center justify-between gap-2 ${
-            rotateBanner.ok
+            tradeBanner.ok
               ? 'border-[#0ECB81]/40 bg-[#0ECB81]/15 text-[var(--green)]'
               : 'border-[#F6465D]/40 bg-[#F6465D]/15 text-[var(--red)]'
           }`}
         >
-          <span role="status" className="min-w-0 [overflow-wrap:anywhere]">{rotateBanner.text}</span>
-          <button type="button" onClick={() => setRotateBanner(null)} className="shrink-0">
+          <span role="status" className="min-w-0 [overflow-wrap:anywhere]">{tradeBanner.text}</span>
+          <button type="button" onClick={() => setTradeBanner(null)} className="shrink-0">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -390,6 +394,35 @@ export function App() {
 
       <PwaInstallBanner />
 
+      {accountData?.configured === true && (
+        <M1BurstAlert
+          rows={snapshot?.rows ?? []}
+          freeTry={typeof accountData.free_try === 'number' ? accountData.free_try : 0}
+          isOffline={offline}
+          authVerified={authVerified}
+          reconciling={reconciling}
+          reconciled={reconciled}
+          accountVerified={accountVerified}
+          accountError={accountError}
+          submitting={burstSubmitting}
+          onInspectSymbol={openChart}
+          onConfirmBuy={async ({ symbol, tryAmount, eventId }) => {
+            setBurstSubmitting(true);
+            try {
+              const result = await sendTrade(
+                '/api/tr/buy',
+                { symbol, try_amount: tryAmount, event_id: eventId },
+                `${symbol} M1 Patlama piyasa alımı borsaya iletildi.`,
+              );
+              setTradeBanner(result);
+              if (result.pending) setTab('tr');
+              window.dispatchEvent(new Event('desk-refresh'));
+            } finally {
+              setBurstSubmitting(false);
+            }
+          }}
+        />
+      )}
       <main
         className={`flex-1 w-full min-w-0 mx-auto p-3 pb-24 lg:pb-12 ${
           tab === 'tr' ? 'max-w-[1600px]' : 'max-w-7xl'
@@ -416,7 +449,8 @@ export function App() {
       </main>
       <RotationConfirmDialog
         onResult={(res) => {
-          setRotateBanner(res);
+          setTradeBanner(res);
+          window.dispatchEvent(new Event('desk-refresh'));
           setTab('tr');
         }}
       />

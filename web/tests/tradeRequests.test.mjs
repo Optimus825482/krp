@@ -5,7 +5,9 @@ import {
   OFFLINE_TRADE_ERROR,
   RECONCILE_FAILED_TRADE_ERROR,
   RECONCILING_TRADE_ERROR,
+  clearPendingTradeRequest,
   getAccountPayloadError,
+  loadPendingTradeRequest,
   postTrAction,
   queryTradeRequestStatus,
   sendRotation,
@@ -22,7 +24,7 @@ test('a second action cannot submit while a trade request is in flight', async (
   }));
 
   const first = sendTrade('/api/tr/buy', { symbol: 'ETHTRY', try_amount: 250 }, 'Emir gönderildi.');
-  assert.equal((await sendRotation('BTCTRY')).ok, false);
+  assert.equal((await sendRotation('BTCTRY', 'server-issued-plan')).ok, false);
   assert.equal(fetchMock.mock.callCount(), 1);
 
   const [path, options] = fetchMock.mock.calls[0].arguments;
@@ -43,7 +45,7 @@ test('network errors and pending responses keep the request ID until confirmatio
     () => { throw new TypeError('network error'); },
     () => new Response('Bad gateway', { status: 502 }),
     () => Response.json({ ok: false, pending: true }, { status: 409 }),
-    () => Response.json({ ok: true, message: 'Rotasyon tamamlandı.' }),
+    () => Response.json({ ok: true, message: 'Alım tamamlandı.' }),
     () => Response.json({ ok: true }),
   ];
   const requestIds = [];
@@ -52,15 +54,48 @@ test('network errors and pending responses keep the request ID until confirmatio
     return replies.shift()();
   });
 
-  assert.equal((await sendRotation('BTCTRY')).ok, false);
-  assert.equal((await sendRotation('BTCTRY')).ok, false);
-  assert.equal((await sendRotation('BTCTRY')).ok, false);
-  const r4 = await sendRotation('BTCTRY');
+  const submit = () => sendTrade('/api/tr/buy', { symbol: 'BTCTRY', try_amount: 500 }, 'Alım tamamlandı.');
+  assert.equal((await submit()).ok, false);
+  assert.equal((await submit()).ok, false);
+  assert.equal((await submit()).ok, false);
+  const r4 = await submit();
   assert.equal(r4.ok, true);
-  assert.equal(r4.text, 'Rotasyon tamamlandı.');
-  assert.equal((await sendRotation('BTCTRY')).ok, true);
+  assert.equal(r4.text, 'Alım tamamlandı.');
+  assert.equal((await submit()).ok, true);
   assert.deepEqual(requestIds.slice(0, 4), Array(4).fill(requestIds[0]));
   assert.notEqual(requestIds[4], requestIds[0]);
+});
+
+test('an M1 buy with no verified response preserves its request ID for read-only status lookup', async (t) => {
+  clearPendingTradeRequest();
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', (path, options) => {
+    calls.push({ path, options });
+    if (calls.length === 1) throw new TypeError('network error');
+    return Response.json({ ok: true, terminal: true, order_status: 'FILLED' });
+  });
+
+  try {
+    const result = await sendTrade(
+      '/api/tr/buy',
+      { symbol: 'ETHTRY', try_amount: 500, event_id: 'ETHTRY:1780000020000' },
+      'Alım tamamlandı.',
+    );
+    assert.equal(result.pending, true);
+    assert.match(result.text, /m1 patlama alımı sonucu doğrulanamadı/i);
+    assert.equal(calls.length, 1);
+    const body = JSON.parse(calls[0].options.body);
+    assert.equal(loadPendingTradeRequest()?.requestId, body.request_id);
+
+    const status = await queryTradeRequestStatus(body.request_id);
+    assert.equal(status.terminal, true);
+    assert.equal(status.ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].path, `/api/tr/requests/${body.request_id}`);
+    assert.equal(calls[1].options.method, 'GET');
+  } finally {
+    clearPendingTradeRequest();
+  }
 });
 
 test('HTTP error and business refusal cannot show a success message', async (t) => {
@@ -101,7 +136,7 @@ test('offline state blocks sendTrade, sendRotation, and postTrAction with zero f
       await sendTrade('/api/tr/buy', { symbol: 'BTCTRY', try_amount: 500 }, 'Emir gönderildi.'),
       { ok: false, text: OFFLINE_TRADE_ERROR },
     );
-    assert.deepEqual(await sendRotation('ETHTRY'), { ok: false, text: OFFLINE_TRADE_ERROR });
+    assert.deepEqual(await sendRotation('ETHTRY', 'server-issued-plan'), { ok: false, text: OFFLINE_TRADE_ERROR });
     await assert.rejects(
       () => postTrAction('/api/tr/cancel', { symbol: 'BTCTRY', order_id: '1' }),
       { message: OFFLINE_TRADE_ERROR },
@@ -147,7 +182,7 @@ test('offline to online transition with reconciling or unverified auth blocks PO
   });
   try {
     // 1. Offline
-    assert.deepEqual(await sendRotation('BTCTRY'), { ok: false, text: OFFLINE_TRADE_ERROR });
+    assert.deepEqual(await sendRotation('BTCTRY', 'server-issued-plan'), { ok: false, text: OFFLINE_TRADE_ERROR });
     // 2. Back online but reconciling auth/account
     state = { offline: false, reconciling: true, authVerified: false };
     assert.deepEqual(

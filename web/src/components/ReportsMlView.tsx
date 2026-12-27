@@ -471,51 +471,73 @@ export function ReportsMlView({ mode = 'all' }: { mode?: 'all' | 'ml' | 'reports
       ? localFilteredForecasts
       : localFilteredForecasts.slice((safeForecastsPage - 1) * PAGE_SIZE, safeForecastsPage * PAGE_SIZE);
 
+  async function fetchAllReportItems<T>(url: string): Promise<T[]> {
+    let res: Response;
+    try {
+      res = await fetch(url);
+    } catch {
+      throw new Error('Bağlantı hatası');
+    }
+    let payload: unknown = null;
+    try {
+      payload = await res.json();
+    } catch {
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      throw new Error('Geçersiz sunucu yanıtı');
+    }
+    const errMsg =
+      payload && typeof payload === 'object' && 'error' in payload && typeof (payload as { error?: unknown }).error === 'string'
+        ? (payload as { error: string }).error.trim()
+        : '';
+    if (!res.ok) {
+      throw new Error(errMsg ? `HTTP ${res.status}: ${errMsg}` : `HTTP ${res.status}`);
+    }
+    if (errMsg) {
+      throw new Error(errMsg);
+    }
+    if (!payload || typeof payload !== 'object' || !Array.isArray((payload as { items?: unknown }).items)) {
+      throw new Error('Geçersiz sunucu yanıtı');
+    }
+    return (payload as { items: T[] }).items;
+  }
+
+  function reportExportError(err: unknown) {
+    const reason = err instanceof Error && err.message ? err.message : 'Bilinmeyen hata';
+    setLoadError(`Tam dışa aktarım alınamadı (${reason}). Dosya oluşturulmadı.`);
+  }
+
   async function fetchAllFilteredTradesForExport(): Promise<PaperReportItem[]> {
     if (!paperServerUnavailable) {
-      try {
-        const qs = buildPaperQueryString({
-          day: normDay,
-          symbol: symbolFilter,
-          badge: badgeFilter,
-          pnl: pnlFilter,
-          all: true,
-        });
-        const res = await fetch(`/api/reports/paper?${qs}`);
-        if (res.ok) {
-          const data = (await res.json()) as PaperReportResponse;
-          return data.items;
-        }
-      } catch {
-        // Graceful fallback to local filtered dataset below.
-      }
+      const qs = buildPaperQueryString({
+        day: normDay,
+        symbol: symbolFilter,
+        badge: badgeFilter,
+        pnl: pnlFilter,
+        all: true,
+      });
+      return fetchAllReportItems<PaperReportItem>(`/api/reports/paper?${qs}`);
     }
     return localFilteredTrades;
   }
 
   async function fetchAllFilteredForecastsForExport(): Promise<MlReportItem[]> {
     if (!mlServerUnavailable) {
-      try {
-        const qs = buildMlQueryString({
-          day: normDay,
-          symbol: symbolFilter,
-          outcome: statusFilter,
-          all: true,
-        });
-        const res = await fetch(`/api/reports/ml?${qs}`);
-        if (res.ok) {
-          const data = (await res.json()) as MlReportResponse;
-          return data.items;
-        }
-      } catch {
-        // Graceful fallback to local filtered dataset below.
-      }
+      const qs = buildMlQueryString({
+        day: normDay,
+        symbol: symbolFilter,
+        outcome: statusFilter,
+        all: true,
+      });
+      return fetchAllReportItems<MlReportItem>(`/api/reports/ml?${qs}`);
     }
     return localFilteredForecasts;
   }
 
   async function exportPaperCsv() {
     setExportBusy(true);
+    setLoadError(null);
     try {
       const rows = await fetchAllFilteredTradesForExport();
       const header = 'day,entry_wall,exit_wall,symbol,qty_try,net_pnl_try,net_pnl_pct,fees_try,entry_reason,exit_reason\n';
@@ -536,6 +558,8 @@ export function ReportsMlView({ mode = 'all' }: { mode?: 'all' | 'ml' | 'reports
         )
         .join('\n');
       downloadCsv('paper_trades_rapor.csv', header + lines);
+    } catch (err) {
+      reportExportError(err);
     } finally {
       setExportBusy(false);
     }
@@ -543,6 +567,7 @@ export function ReportsMlView({ mode = 'all' }: { mode?: 'all' | 'ml' | 'reports
 
   async function exportPaperXlsx() {
     setExportBusy(true);
+    setLoadError(null);
     try {
       const rows = await fetchAllFilteredTradesForExport();
       downloadXlsx(
@@ -562,6 +587,8 @@ export function ReportsMlView({ mode = 'all' }: { mode?: 'all' | 'ml' | 'reports
           t.exit_reason,
         ])
       );
+    } catch (err) {
+      reportExportError(err);
     } finally {
       setExportBusy(false);
     }
@@ -569,6 +596,7 @@ export function ReportsMlView({ mode = 'all' }: { mode?: 'all' | 'ml' | 'reports
 
   async function exportForecastsCsv() {
     setExportBusy(true);
+    setLoadError(null);
     try {
       const rows = await fetchAllFilteredForecastsForExport();
       const header = 'day,created_at,symbol,entry_price,actual_price,pred_15m_pct,actual_pct,hit\n';
@@ -587,6 +615,8 @@ export function ReportsMlView({ mode = 'all' }: { mode?: 'all' | 'ml' | 'reports
         )
         .join('\n');
       downloadCsv('ml_15dk_tahmin_karnesi.csv', header + lines);
+    } catch (err) {
+      reportExportError(err);
     } finally {
       setExportBusy(false);
     }
@@ -594,6 +624,7 @@ export function ReportsMlView({ mode = 'all' }: { mode?: 'all' | 'ml' | 'reports
 
   async function exportForecastsXlsx() {
     setExportBusy(true);
+    setLoadError(null);
     try {
       const rows = await fetchAllFilteredForecastsForExport();
       downloadXlsx(
@@ -611,6 +642,8 @@ export function ReportsMlView({ mode = 'all' }: { mode?: 'all' | 'ml' | 'reports
           f.hit == null ? 'BEKLIYOR' : f.hit ? 'ISABET' : 'KACTI',
         ])
       );
+    } catch (err) {
+      reportExportError(err);
     } finally {
       setExportBusy(false);
     }

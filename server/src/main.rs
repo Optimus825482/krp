@@ -5,10 +5,12 @@ mod config;
 mod db;
 mod desktop;
 mod liquidation;
+mod m1_events;
 mod market;
 mod ml;
 mod opportunity;
 mod paper;
+mod rotation_api;
 mod reports;
 mod scanner;
 mod settings;
@@ -83,7 +85,7 @@ async fn main() {
         .route("/api/tr/limit-sell", post(api_tr_limit_sell))
         .route("/api/tr/stop-limit-sell", post(api_tr_stop_limit_sell))
         .route("/api/tr/oco-sell", post(api_tr_oco_sell))
-        .route("/api/tr/rotate", post(api_tr_rotate))
+        .route("/api/tr/rotate", post(rotation_api::execute))
         .route_layer(middleware::from_fn_with_state(state.clone(), trade_requests::guard));
     let protected_api = Router::new()
         .merge(orders)
@@ -109,6 +111,7 @@ async fn main() {
         .route("/api/settings", get(api_settings_get).put(api_settings_put))
         .route("/api/settings/test-llm", post(api_settings_test_llm))
         .route("/api/tr/account", get(api_tr_account))
+        .route("/api/tr/rotate/preview", get(rotation_api::preview))
         .route("/api/tr/trades", get(api_tr_trades))
         .route("/api/tr/cancel", post(api_tr_cancel))
         .route("/api/tr/smart-stops", get(api_tr_smart_stops))
@@ -906,6 +909,8 @@ async fn api_tr_trades(
 struct TrBuyReq {
     symbol: String,
     try_amount: f64,
+    #[serde(default)]
+    event_id: Option<String>,
 }
 
 async fn api_tr_buy(
@@ -913,6 +918,10 @@ async fn api_tr_buy(
     Json(req): Json<TrBuyReq>,
 ) -> impl IntoResponse {
     let s = st.rt.settings.read().await.clone();
+    if let Some(event_id) = req.event_id.as_deref() {
+        return api_m1_buy(&st, &s, &req, event_id).await;
+    }
+
     match binance_tr::market_buy(
         &st.rt.client,
         &s.binance_tr_api_key,
@@ -923,7 +932,72 @@ async fn api_tr_buy(
     .await
     {
         Ok(v) => Json(serde_json::json!({ "ok": true, "data": v })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e })),
+        ).into_response(),
+    }
+}
+
+async fn api_m1_buy(
+    st: &ServerState,
+    settings: &settings::RuntimeSettings,
+    req: &TrBuyReq,
+    event_id: &str,
+) -> axum::response::Response {
+    let invalid_event = || (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "ok": false,
+            "code": "m1_event_invalid",
+            "error": "M1 olayı geçerli tarama sinyaliyle eşleşmiyor."
+        })),
+    ).into_response();
+    let Some(event) = m1_events::M1Event::parse(&req.symbol, event_id) else {
+        return invalid_event();
+    };
+    if !(req.try_amount * 100.0).is_finite() || req.try_amount < 15.0 {
+        return stop_error(StatusCode::BAD_REQUEST, "Alım tutarı en az 15 TL olmalı.").into_response();
+    }
+    let api_key = settings.binance_tr_api_key.trim();
+    let api_secret = settings.binance_tr_api_secret.trim();
+    if api_key.is_empty() || api_secret.is_empty() {
+        return stop_error(StatusCode::BAD_REQUEST, "Binance TR hesabı yapılandırılmamış.").into_response();
+    }
+    let current_signal = {
+        let latest = st.rt.latest.read().await;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        latest.rows.iter().any(|row| event.matches_signal(row, now_ms))
+    };
+    if !current_signal {
+        return invalid_event();
+    }
+
+    let account = m1_events::account_key(api_key);
+    let order = binance_tr::market_buy_with_outcome(
+        &st.rt.client, api_key, api_secret, event.symbol(), req.try_amount,
+    );
+    match m1_events::buy(st.rt.pool.as_ref(), &account, &event, order).await {
+        Ok(v) => Json(serde_json::json!({ "ok": true, "data": v })).into_response(),
+        Err(m1_events::BuyError::Duplicate) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "duplicate": true,
+                "error": "Bu M1 olayı için bu hesapta zaten alım başlatıldı."
+            })),
+        ).into_response(),
+        Err(m1_events::BuyError::StoreUnavailable) => stop_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "M1 alım kaydı doğrulanamadı. Emir gönderilmedi.",
+        ).into_response(),
+        Err(m1_events::BuyError::Order(error)) if error.rejected => {
+            stop_error(StatusCode::BAD_REQUEST, &error.message).into_response()
+        }
+        Err(m1_events::BuyError::Order(error)) => stop_error(
+            StatusCode::BAD_GATEWAY,
+            &format!("{} {}", binance_tr::UNCERTAIN_ORDER, error.message),
+        ).into_response(),
     }
 }
 
@@ -1380,31 +1454,6 @@ async fn api_tr_cancel(
     }
 }
 
-#[derive(Deserialize)]
-struct TrRotateReq {
-    symbol: String,
-}
-
-async fn api_tr_rotate(
-    State(st): State<ServerState>,
-    Json(req): Json<TrRotateReq>,
-) -> impl IntoResponse {
-    let s = st.rt.settings.read().await.clone();
-    let prices = live_price_map(&st.rt).await;
-    match binance_tr::quick_rotate_buy(
-        &st.rt.client,
-        &s.binance_tr_api_key,
-        &s.binance_tr_api_secret,
-        &req.symbol,
-        &prices,
-    )
-    .await
-    {
-        Ok(msg) => Json(serde_json::json!({ "ok": true, "message": msg })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e }))).into_response(),
-    }
-}
-
 async fn api_ai_messages(State(st): State<ServerState>) -> Json<Vec<ai::AiMessageItem>> {
     Json(ai::load_recent_messages(st.rt.pool.as_ref()).await)
 }
@@ -1637,4 +1686,63 @@ async fn handle_ws(socket: WebSocket, st: ServerState) {
 
     while let Some(Ok(_)) = receiver.next().await {}
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[sqlx::test]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn m1_buy_route_blocks_a_reserved_event_with_different_request_ids(pool: sqlx::PgPool) {
+        let cfg = config::AppConfig {
+            port: 0,
+            web_dist_dir: String::new(),
+            database_url: None,
+            app_pin: "m1-test".into(),
+            session_secret: "isolated-m1-test-secret".into(),
+            binance_tr_api_key: Some("m1-test-key".into()),
+            binance_tr_api_secret: Some("m1-test-secret".into()),
+            llm_api_url: None,
+            llm_api_key: None,
+            llm_model: String::new(),
+        };
+        let mut rt = AppRuntime::new(Some(pool.clone()), None, Default::default(), &cfg).await;
+        Arc::get_mut(&mut rt).unwrap().client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("www.binance.tr", SocketAddr::from(([127, 0, 0, 1], 1)))
+            .build()
+            .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let candle = now - now.rem_euclid(60_000);
+        let mut row = opportunity::tests::sample_row("ETHTRY", true, 60.0);
+        row.candle_ts = Some(candle);
+        row.chg_1m = Some(3.0);
+        rt.latest.write().await.rows = vec![row];
+        sqlx::query(
+            "INSERT INTO m1_events (account_key, symbol, candle_open_ms, state)
+             VALUES ($1, 'ETHTRY', $2, 'ambiguous')",
+        )
+        .bind(m1_events::account_key("m1-test-key"))
+        .bind(candle)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let auth = AuthState::new(cfg.app_pin.clone(), cfg.session_secret.clone());
+        let st = ServerState { cfg, auth, rt };
+
+        for request_id in ["tab-1-click", "tab-2-click"] {
+            let req = serde_json::from_value(serde_json::json!({
+                "symbol": "ETHTRY",
+                "event_id": format!("ETHTRY:ts:{candle}"),
+                "try_amount": 500.0,
+                "request_id": request_id,
+            })).unwrap();
+            let response = api_tr_buy(State(st.clone()), Json(req)).await.into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["duplicate"], true);
+        }
+    }
 }

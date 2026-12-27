@@ -191,8 +191,8 @@ export function DeskHeader({control,logout}:{control:Control;logout:()=>Promise<
         <span>Serbest TRY: <b className="up">{money(account?.free_try)} TRY</b></span>
         <button type="button" onClick={()=>{localStorage.setItem('desk-hide',hidden?'0':'1');setHidden(!hidden)}} aria-label={hidden?'Bakiyeyi göster':'Bakiyeyi gizle'}>{hidden?<Eye size={14}/>:<EyeOff size={14}/>}</button>
       </div>}
-      {tab!=='tr'&&<div className="desk-stats">{['Sinyal','Güçlü (YÜKSELİR)','A+','Roket','Temiz'].map((name,i)=><span key={name}>{name}: <b>{s?.counts[i]??'—'}</b></span>)}
-        <span>Tur: <b>#{s?.round??0}</b></span><span className="push">Son: <b>{snapshot?.scanned_at_wall??'—'}</b></span><span>Süre: <b>{s?.duration.toFixed(2)??'—'}sn</b></span><span>Sonraki: <b className="gold">{s&&!s.paused&&!s.running?s.left+'sn':'—'}</b></span>
+      {tab!=='tr'&&<div className="desk-stats">{['Sinyal','Güçlü (YÜKSELİR)','A+','Roket','Temiz'].map((name,i)=><span key={name}>{name}: <b>{s?.counts?.[i]??'—'}</b></span>)}
+        <span>Tur: <b>#{s?.round??0}</b></span><span className="push">Son: <b>{snapshot?.scanned_at_wall??'—'}</b></span><span>Süre: <b>{typeof s?.duration==='number'?s.duration.toFixed(2):'—'}sn</b></span><span>Sonraki: <b className="gold">{s&&!s.paused&&!s.running?s.left+'sn':'—'}</b></span>
       </div>}
     </header>
     {(issue||pinError)&&<div className="desk-warning" role="status">{issue||pinError}{pinError&&<button type="button" onClick={()=>setPinError('')}>Kapat</button>}</div>}

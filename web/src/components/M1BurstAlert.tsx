@@ -142,8 +142,10 @@ export function M1BurstAlert({
     const next = detected[0];
     setNowMs(now);
     setActiveEvent((curr) => {
-      if (curr && !isBurstExpired(curr, now) && curr.chg1mPct >= next.chg1mPct) {
-        return curr;
+      if (curr && !isBurstExpired(curr, now)) {
+        if (curr.eventId === next.eventId || curr.chg1mPct >= next.chg1mPct) {
+          return curr;
+        }
       }
       setSelectedRatio(null);
       setCustomTryInput('');

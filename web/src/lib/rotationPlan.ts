@@ -1,29 +1,11 @@
-export const ROTATION_MIN_SELL_TRY = 10;
-export const ROTATION_SPEND_MULTIPLIER = 0.992;
-export const ROTATION_MIN_BUY_TRY = 15;
-
-export interface RotationOpenOrderLike {
-  order_id?: string | number;
-  symbol?: string;
-  side?: string;
-  price?: number;
-  orig_qty?: number;
-  executed_qty?: number;
-}
-
-export interface RotationBalanceLike {
-  asset?: string;
-  free?: number;
-  locked?: number;
-  try_value?: number;
-  live_price?: number;
-}
-
-export interface RotationAccountLike {
-  configured?: boolean;
-  free_try?: number;
-  balances?: RotationBalanceLike[];
-  open_orders?: RotationOpenOrderLike[];
+export interface RotationOpenOrder {
+  order_id: string | number;
+  symbol: string;
+  side: string;
+  price: number;
+  orig_qty: number;
+  executed_qty: number;
+  remaining_qty: number;
 }
 
 export interface RotationSellAsset {
@@ -48,7 +30,7 @@ export interface RotationPlan {
   symbol: string;
   trSymbol: string;
   targetBase: string;
-  openOrders: RotationOpenOrderLike[];
+  openOrders: RotationOpenOrder[];
   sellAssets: RotationSellAsset[];
   excludedTargetAsset: RotationExcludedAsset | null;
   skippedAssets: RotationExcludedAsset[];
@@ -60,114 +42,56 @@ export interface RotationPlan {
   belowMinBuy: boolean;
 }
 
-function nonNeg(value: unknown): number {
-  const n = typeof value === 'number' ? value : Number(value);
-  return Number.isFinite(n) && n > 0 ? n : 0;
+export interface RotationPreview {
+  fingerprint: string;
+  plan: RotationPlan;
 }
 
-export function toTrSymbol(sym: string): string {
-  const up = sym.trim().toUpperCase();
-  if (up.includes('_')) return up;
-  if (up.endsWith('TRY')) return `${up.slice(0, -3)}_TRY`;
-  return `${up}_TRY`;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
-export function normalizeRotationBaseAsset(targetSymbol: string): string {
-  const trSymbol = toTrSymbol(targetSymbol);
-  return trSymbol.endsWith('_TRY') ? trSymbol.slice(0, -4) : trSymbol;
+function isAmount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
-export function computeRotationAccountFingerprint(acct: RotationAccountLike | null | undefined): string {
-  if (!acct) return 'none';
-  const orders = (Array.isArray(acct.open_orders) ? acct.open_orders : [])
-    .map((o) => `${o.order_id ?? ''}:${o.symbol ?? ''}:${o.side ?? ''}:${o.price ?? ''}:${o.orig_qty ?? ''}:${o.executed_qty ?? ''}`)
-    .sort()
-    .join(',');
-  const bals = (Array.isArray(acct.balances) ? acct.balances : [])
-    .filter((b) => nonNeg(b.free) > 0 || nonNeg(b.locked) > 0)
-    .map((b) => `${(b.asset ?? '').trim().toUpperCase()}:${nonNeg(b.free).toFixed(8)}:${nonNeg(b.locked).toFixed(8)}`)
-    .sort()
-    .join(',');
-  const configured = acct.configured === undefined ? '' : acct.configured ? '1|' : '0|';
-  return `${configured}${nonNeg(acct.free_try).toFixed(2)}|${orders}|${bals}`;
+function hasAssetAmounts(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && typeof value.asset === 'string' && value.asset.trim().length > 0 &&
+    [value.free, value.locked, value.qty, value.tryValue].every(isAmount);
 }
 
-export function computeRotationPlan(
-  accountData: RotationAccountLike | null | undefined,
-  targetSymbol: string,
-): RotationPlan | null {
-  if (!accountData || !targetSymbol.trim()) return null;
+function isExcluded(value: unknown): boolean {
+  return hasAssetAmounts(value) && ['target', 'below_min', 'unpriced'].includes(String(value.reason));
+}
 
-  const trSymbol = toTrSymbol(targetSymbol);
-  const targetBase = normalizeRotationBaseAsset(targetSymbol);
-  const displaySymbol = trSymbol.endsWith('_TRY') ? `${targetBase}TRY` : targetSymbol.trim().toUpperCase();
-  const balances = Array.isArray(accountData.balances) ? accountData.balances : [];
-  const openOrders = Array.isArray(accountData.open_orders) ? accountData.open_orders : [];
+function isOpenOrder(value: unknown): boolean {
+  return isRecord(value) &&
+    (typeof value.order_id === 'string' || typeof value.order_id === 'number') &&
+    typeof value.symbol === 'string' && typeof value.side === 'string' &&
+    [value.price, value.orig_qty, value.executed_qty, value.remaining_qty].every(isAmount);
+}
 
-  const tryRow = balances.find((b) => (b.asset ?? '').trim().toUpperCase() === 'TRY');
-  const freeTry = accountData.free_try !== undefined ? nonNeg(accountData.free_try) : nonNeg(tryRow?.free);
-  const lockedTry = nonNeg(tryRow?.locked);
+function isRotationPlan(value: unknown, targetSymbol: string): value is RotationPlan {
+  const targetBase = targetSymbol.trim().toUpperCase().replace(/_?TRY$/, '');
+  return isRecord(value) && targetBase.length > 0 &&
+    value.targetBase === targetBase && value.symbol === `${targetBase}TRY` &&
+    value.trSymbol === `${targetBase}_TRY` &&
+    typeof value.belowMinBuy === 'boolean' &&
+    [value.freeTry, value.lockedTry, value.sellTryEstimate, value.estimatedTotalTry, value.estimatedSpendTry]
+      .every(isAmount) &&
+    Array.isArray(value.openOrders) && value.openOrders.every(isOpenOrder) &&
+    Array.isArray(value.sellAssets) &&
+    value.sellAssets.every((asset) => hasAssetAmounts(asset) && isAmount(asset.price)) &&
+    (value.excludedTargetAsset === null || isExcluded(value.excludedTargetAsset)) &&
+    Array.isArray(value.skippedAssets) && value.skippedAssets.every(isExcluded);
+}
 
-  const sellAssets: RotationSellAsset[] = [];
-  const skippedAssets: RotationExcludedAsset[] = [];
-  let excludedTargetAsset: RotationExcludedAsset | null = null;
-
-  for (const row of balances) {
-    const asset = (row.asset ?? '').trim().toUpperCase();
-    if (!asset || asset === 'TRY') continue;
-
-    const free = nonNeg(row.free);
-    const locked = nonNeg(row.locked);
-    const qty = free + locked;
-    if (qty <= 0) continue;
-
-    const livePrice = nonNeg(row.live_price);
-    const rawTryValue = nonNeg(row.try_value);
-    const price = livePrice > 0 ? livePrice : rawTryValue > 0 ? rawTryValue / qty : 0;
-    const tryValue = livePrice > 0 ? qty * livePrice : rawTryValue;
-
-    if (asset === targetBase) {
-      excludedTargetAsset = {
-        asset,
-        free,
-        locked,
-        qty,
-        tryValue,
-        reason: 'target',
-      };
-      continue;
-    }
-
-    if (!(price > 0) || !Number.isFinite(tryValue)) {
-      skippedAssets.push({ asset, free, locked, qty, tryValue: 0, reason: 'unpriced' });
-      continue;
-    }
-
-    if (tryValue < ROTATION_MIN_SELL_TRY) {
-      skippedAssets.push({ asset, free, locked, qty, tryValue, reason: 'below_min' });
-      continue;
-    }
-
-    sellAssets.push({ asset, free, locked, qty, price, tryValue });
+export function parseRotationPreview(value: unknown, targetSymbol: string): RotationPreview | null {
+  if (!isRecord(value) || value.ok !== true ||
+      typeof value.plan_fingerprint !== 'string' || !value.plan_fingerprint.trim() ||
+      !isRotationPlan(value.plan, targetSymbol)) {
+    return null;
   }
 
-  const sellTryEstimate = sellAssets.reduce((acc, item) => acc + item.tryValue, 0);
-  const estimatedTotalTry = freeTry + lockedTry + sellTryEstimate;
-  const estimatedSpendTry = Math.floor(estimatedTotalTry * ROTATION_SPEND_MULTIPLIER * 100) / 100;
-
-  return {
-    symbol: displaySymbol,
-    trSymbol,
-    targetBase,
-    openOrders,
-    sellAssets,
-    excludedTargetAsset,
-    skippedAssets,
-    freeTry,
-    lockedTry,
-    sellTryEstimate,
-    estimatedTotalTry,
-    estimatedSpendTry,
-    belowMinBuy: estimatedSpendTry < ROTATION_MIN_BUY_TRY,
-  };
+  return { fingerprint: value.plan_fingerprint, plan: value.plan };
 }

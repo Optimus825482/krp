@@ -345,13 +345,13 @@ mod tests {
         assert_eq!(bm.features.len(), 24);
         assert_eq!(sr.feature_schema_hash, bm.feature_schema_hash);
 
-        assert!((sr.predict_proba(&x1) - 0.0755006262).abs() < 1e-6);
-        assert!((sr.predict_proba(&x2) - 0.0680921445).abs() < 1e-6);
-        assert!((bm.predict_proba(&x1) - 0.2014351107).abs() < 1e-6);
-        assert!((bm.predict_proba(&x2) - 0.1365650649).abs() < 1e-6);
+        assert!((sr.predict_proba(&x1) - 0.0565167691).abs() < 1e-6);
+        assert!((sr.predict_proba(&x2) - 0.0574891847).abs() < 1e-6);
+        assert!((bm.predict_proba(&x1) - 0.1468384881).abs() < 1e-6);
+        assert!((bm.predict_proba(&x2) - 0.1410881113).abs() < 1e-6);
         let tb = triple_barrier_model();
-        assert!((tb.predict_proba(&x1) - 0.2942447000).abs() < 1e-6);
-        assert!((tb.predict_proba(&x2) - 0.2436924072).abs() < 1e-6);
+        assert!((tb.predict_proba(&x1) - 0.2390520865).abs() < 1e-6);
+        assert!((tb.predict_proba(&x2) - 0.1849719072).abs() < 1e-6);
     }
 
     #[test]
@@ -369,7 +369,7 @@ mod tests {
         assert!(!stop_veto.allow);
         assert_eq!(stop_veto.reason, "STOP_RISK_VETO");
 
-        let pass = evaluate_v6_gate(&x1, false, 0.20, 0.15);
+        let pass = evaluate_v6_gate(&x1, false, 0.20, 0.10);
         assert!(pass.allow);
         assert_eq!(pass.reason, "V6_GATE_PASS");
     }

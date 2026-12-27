@@ -222,6 +222,73 @@ pub async fn update_symbol(
     sync_rules(&rules);
     Ok(Json(json!({"symbol":sym,"mode":req.mode})))
 }
+fn flag_px_at(samples: &[(i64, f64)], target: i64, max_lag: i64) -> Option<f64> {
+    let idx = samples.partition_point(|(ts, _)| *ts <= target);
+    if idx == 0 {
+        return None;
+    }
+    let (ts, px) = samples[idx - 1];
+    if target - ts <= max_lag && px.is_finite() && px > 0.0 {
+        Some(px)
+    } else {
+        None
+    }
+}
+
+/// Windows `flag_mom_features` birebir karşılığı:
+/// `(pump_recent, dd30, r5)` — son 20dk maks 5dk getirisi, 30dk zirveden geri çekilme, güncel 5dk getirisi.
+fn flag_mom_features(
+    q: &std::collections::VecDeque<(i64, f64)>,
+    now: i64,
+) -> Option<(f64, f64, f64)> {
+    let (last_ts, last_px) = *q.back()?;
+    if !(0..=120).contains(&(now - last_ts)) || !last_px.is_finite() || last_px <= 0.0 {
+        return None;
+    }
+    let since = now - 2400;
+    let samples: Vec<(i64, f64)> = q
+        .iter()
+        .filter(|(ts, px)| *ts >= since && px.is_finite() && *px > 0.0)
+        .copied()
+        .collect();
+    if samples.len() < 50 {
+        return None;
+    }
+    let hi30 = samples
+        .iter()
+        .filter(|(ts, _)| *ts >= now - 1800)
+        .map(|(_, px)| *px)
+        .fold(f64::MIN, f64::max);
+    if !(hi30.is_finite() && hi30 > 0.0) {
+        return None;
+    }
+    let dd30 = (last_px / hi30 - 1.0) * 100.0;
+    let p_now = flag_px_at(&samples, now, 20)?;
+    let b_now = flag_px_at(&samples, now - 300, 20)?;
+    let r5_now = (p_now / b_now - 1.0) * 100.0;
+    let mut pump = f64::NEG_INFINITY;
+    let mut valid = 0usize;
+    for k in 0..20i64 {
+        let end = now - k * 60;
+        if let (Some(p), Some(b)) = (
+            flag_px_at(&samples, end, 20),
+            flag_px_at(&samples, end - 300, 20),
+        ) {
+            let r = (p / b - 1.0) * 100.0;
+            if r.is_finite() {
+                if r > pump {
+                    pump = r;
+                }
+                valid += 1;
+            }
+        }
+    }
+    if valid < 5 || !pump.is_finite() {
+        return None;
+    }
+    Some((pump, dd30, r5_now))
+}
+
 pub async fn symbols(State(st): State<ServerState>) -> Json<Value> {
     let rt = &st.rt;
     let now = chrono::Utc::now().timestamp();
@@ -234,15 +301,28 @@ pub async fn symbols(State(st): State<ServerState>) -> Json<Value> {
     for (sym, px) in prices.iter().filter(|(k, _)| k.ends_with("TRY")) {
         let changes = [60, 180, 300, 900, 3600]
             .map(|win| hist.get(sym).and_then(|q| window_change_pct(q, now, win)));
+        let flag = hist.get(sym).and_then(|q| flag_mom_features(q, now));
         let s = snaps
             .get(sym)
             .filter(|_| stamps.get(sym).is_some_and(|ts| now - ts <= 180));
         let mode = resolve_mode(sym, &rules);
-        rows.push(
-            json!({"symbol":sym,"price":px,"changes":changes,"mode":mode,"chop":s.map(|v|v.chop14),
-            "adx":s.map(|v|v.adx14),"plus":s.map(|v|v.plus_di14),"minus":s.map(|v|v.minus_di14),
-            "spread":s.map(|v|v.spread_pct),"taker":s.map(|v|v.taker_buy_pct_last)}),
-        );
+        rows.push(json!({
+            "symbol": sym,
+            "price": px,
+            "changes": changes,
+            "mode": mode,
+            "chop": s.map(|v| v.chop14),
+            "adx": s.map(|v| v.adx14),
+            "plus": s.map(|v| v.plus_di14),
+            "minus": s.map(|v| v.minus_di14),
+            "spread": s.map(|v| v.spread_pct),
+            "taker": s.map(|v| v.taker_buy_pct_last),
+            "pump_recent": flag.map(|(p, _, _)| p),
+            "dd30": flag.map(|(_, d, _)| d),
+            "r5": flag.map(|(_, _, r)| r),
+            "ema20_gt_50_15m": s.map(|v| v.mtf_ema20_gt_50_15m),
+            "last5m_green": s.map(|v| v.last5m_green)
+        }));
     }
     Json(json!({"rows":rows,"persistent":rt.pool.is_some()}))
 }
@@ -298,5 +378,26 @@ mod tests {
         assert_eq!(resolve_mode("bar-try", &rules), "banned");
         assert_eq!(resolve_mode("TNSR_TRY", &rules), "fixed");
         assert_eq!(resolve_mode("fogo_try", &rules), "fixed");
+    }
+
+    #[test]
+    fn flag_mom_features_computes_pump_and_pullback() {
+        let now = 10_000i64;
+        let mut q = std::collections::VecDeque::new();
+        for i in (0..=2100).step_by(30) {
+            let ts = now - 2100 + i;
+            let px = if ts < now - 900 {
+                100.0
+            } else if ts <= now - 300 {
+                110.0
+            } else {
+                108.0
+            };
+            q.push_back((ts, px));
+        }
+        let (pump, dd30, r5) = flag_mom_features(&q, now).expect("valid mom_hist");
+        assert!(pump >= 9.9, "pump={pump}");
+        assert!(dd30 < -1.5 && dd30 > -2.5, "dd30={dd30}");
+        assert!(r5 < -1.5 && r5 > -2.5, "r5={r5}");
     }
 }

@@ -3,6 +3,7 @@ export interface OpportunityRow {
   base: string;
   last_price: number;
   chg_1m: number | null;
+  candle_ts?: number | null;
   chg_5m: number | null;
   ch24: number;
   final_score: number;

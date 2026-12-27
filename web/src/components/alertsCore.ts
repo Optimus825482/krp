@@ -75,6 +75,7 @@ export interface M1BurstRowInput {
 }
 
 export interface M1BurstEvent {
+  candleTs?: number | null;
   eventId: string;
   symbol: string;
   chg1mPct: number;
@@ -120,7 +121,14 @@ export function clearM1BurstMemoryCache(): void {
 
 function normalizeBurstTimestamp(raw: unknown): number | string | null {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    return Math.floor(raw);
+    const intVal = Math.floor(raw);
+    if (intVal >= 1_000_000_000_000) {
+      return Math.floor(intVal / 60_000) * 60_000;
+    }
+    if (intVal >= 1_000_000_000) {
+      return Math.floor(intVal / 60) * 60_000;
+    }
+    return intVal;
   }
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
@@ -292,12 +300,16 @@ export function getConsumedM1BurstEventIds(
   return consumed;
 }
 
+function burstSymbol(symbol: string): string {
+  return symbol.trim().toUpperCase().replace(/_TRY$/, 'TRY');
+}
+
 export function makeBurstEventId(
   symbol: string,
   rowOrTs?: Pick<M1BurstRowInput, 'chg_1m' | 'last_price' | 'candle_ts' | 'updated_at_ms' | 'ts'> | number | string | null,
   fallbackTimestamp?: number | string | null,
 ): string {
-  const sym = symbol.trim().toUpperCase();
+  const sym = burstSymbol(symbol);
   if (rowOrTs != null && typeof rowOrTs === 'object') {
     const dataTs =
       normalizeBurstTimestamp(rowOrTs.candle_ts) ??
@@ -308,18 +320,15 @@ export function makeBurstEventId(
       return `${sym}:ts:${dataTs}`;
     }
     const chgKey = typeof rowOrTs.chg_1m === 'number' && Number.isFinite(rowOrTs.chg_1m)
-      ? rowOrTs.chg_1m.toFixed(2)
+      ? (Math.round(rowOrTs.chg_1m * 10) / 10).toFixed(1)
       : 'na';
-    const priceKey = typeof rowOrTs.last_price === 'number' && Number.isFinite(rowOrTs.last_price)
-      ? Number(rowOrTs.last_price.toPrecision(8)).toString()
-      : 'na';
-    return `${sym}:fp:${chgKey}:${priceKey}`;
+    return `${sym}:no-ts:${chgKey}`;
   }
   const directTs = normalizeBurstTimestamp(rowOrTs) ?? normalizeBurstTimestamp(fallbackTimestamp);
   if (directTs !== null) {
     return `${sym}:ts:${directTs}`;
   }
-  return `${sym}:fp:na:na`;
+  return `${sym}:no-ts:na`;
 }
 
 export function formatTimeWall(nowMs: number): string {
@@ -363,8 +372,8 @@ export function detectM1BurstEvents(
   const detected: M1BurstEvent[] = [];
 
   for (const row of rows) {
-    const symbol = String(row.symbol || '').trim().toUpperCase();
-    if (!symbol || !symbol.endsWith('TRY')) continue;
+    const symbol = burstSymbol(String(row.symbol || ''));
+    if (!/^[A-Z0-9]{1,32}TRY$/.test(symbol)) continue;
     if (allowed && !allowed.has(symbol)) continue;
     const chg1m = row.chg_1m;
     if (typeof chg1m !== 'number' || !Number.isFinite(chg1m) || chg1m < settings.minChg1mPct) continue;
@@ -383,6 +392,7 @@ export function detectM1BurstEvents(
     seenEventIds.add(eventId);
 
     const event: M1BurstEvent = {
+      candleTs: typeof row.candle_ts === 'number' ? row.candle_ts : null,
       eventId,
       symbol,
       chg1mPct: chg1m,
@@ -439,7 +449,7 @@ export interface BurstBuyValidationInput {
 }
 
 export function getBurstBuyBlockReason(input: BurstBuyValidationInput): string | null {
-  const minTry = input.minTryAmount ?? 10;
+  const minTry = input.minTryAmount ?? 15;
   if (!input.event) return 'Aktif M1 Patlama uyarısı yok.';
   if (input.isOffline) return 'Çevrimdışı: İnternet bağlantısı yok. Alım kilitli.';
   if (!input.authVerified) return 'Oturum henüz doğrulanmadı. Alım kilitli.';
@@ -457,6 +467,11 @@ export function getBurstBuyBlockReason(input: BurstBuyValidationInput): string |
   }
   if (isBurstExpired(input.event, input.nowMs)) {
     return `${sym} M1 Patlama uyarısının süresi doldu.`;
+  }
+  const candle = input.event.candleTs;
+  if (!candle || candle % 60_000 !== 0 || input.event.eventId !== `${sym}:ts:${candle}` ||
+      candle > input.nowMs || input.nowMs - candle >= 360_000) {
+    return 'Güncel M1 mumu doğrulanamadı. Alım kilitli.';
   }
   if (input.submittedEventIds.has(input.event.eventId)) {
     return `${sym} için bu M1 Patlama uyarısından zaten emir gönderildi.`;
