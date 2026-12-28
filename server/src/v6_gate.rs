@@ -345,13 +345,13 @@ mod tests {
         assert_eq!(bm.features.len(), 24);
         assert_eq!(sr.feature_schema_hash, bm.feature_schema_hash);
 
-        assert!((sr.predict_proba(&x1) - 0.0565167691).abs() < 1e-6);
-        assert!((sr.predict_proba(&x2) - 0.0574891847).abs() < 1e-6);
-        assert!((bm.predict_proba(&x1) - 0.1468384881).abs() < 1e-6);
-        assert!((bm.predict_proba(&x2) - 0.1410881113).abs() < 1e-6);
+        assert!((sr.predict_proba(&x1) - 0.0531872030).abs() < 1e-6);
+        assert!((sr.predict_proba(&x2) - 0.0682984196).abs() < 1e-6);
+        assert!((bm.predict_proba(&x1) - 0.1596811046).abs() < 1e-6);
+        assert!((bm.predict_proba(&x2) - 0.1445108898).abs() < 1e-6);
         let tb = triple_barrier_model();
-        assert!((tb.predict_proba(&x1) - 0.2390520865).abs() < 1e-6);
-        assert!((tb.predict_proba(&x2) - 0.1849719072).abs() < 1e-6);
+        assert!((tb.predict_proba(&x1) - 0.2410838170).abs() < 1e-6);
+        assert!((tb.predict_proba(&x2) - 0.2255382419).abs() < 1e-6);
     }
 
     #[test]

@@ -1256,7 +1256,13 @@ pub fn compute_position_size_in_regime_try(
         max_try,
     );
     if kelly_try < MIN_ORDER_TRY {
-        return (0.0, format!("Kelly negatif edge ({})", regime.label_tr()));
+        let reason = format!(
+            "{} · Kelly devre dışı · {}({:.2}x)",
+            base_reason,
+            regime.label_tr(),
+            reg_mult
+        );
+        return (max_try.min(free_cash_try), reason);
     }
     let reason = format!(
         "{} · Kelly(p={:.0}%,b={:.2},u={:.0}%) · {}({:.2}x)",
@@ -1595,6 +1601,19 @@ mod tests {
         assert!(sz_trend >= MIN_ORDER_TRY && sz_trend <= cap);
         assert!(sz_calm <= sz_trend);
         assert!(sz_panic <= sz_calm);
+
+        let mut bad = sample_row("ELİT", 55.0, 1_000.0);
+        bad.pred_15m_up = 0.12;
+        bad.pred_15m_pct = 0.05;
+        let (base_bad, _) = compute_position_size_try(10_000.0, 10_000.0, &bad);
+        let (sz_bad, _) = compute_position_size_in_regime_try(
+            10_000.0,
+            10_000.0,
+            &bad,
+            MarketRegime::Trend,
+            1.0,
+        );
+        assert!(sz_bad >= MIN_ORDER_TRY && sz_bad <= base_bad + 1e-6);
     }
 
     #[test]
