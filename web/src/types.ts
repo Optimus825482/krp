@@ -82,6 +82,8 @@ export interface EntryGateConfig {
   aggressive: boolean;
   /** Agresif dilim: 100 = tek işlem, 50 = iki işlem, 25 = dört işlem. */
   aggressive_alloc_pct?: number;
+  /** Agresif modda kâra geçme süresi (sn): 15/30/45/60/90/120. */
+  aggressive_hold_sec?: number;
 }
 
 export interface PaperDiagnostics {

@@ -389,6 +389,20 @@ pub fn aggressive_pct(pct: f64) -> f64 {
     }
 }
 
+/// Varsayilan agresif kara gecme suresi (sn).
+pub const AGGRESSIVE_HOLD_SEC: i64 = 60;
+/// Ayarlardan secilebilen agresif kara gecme sureleri (sn).
+pub const AGGRESSIVE_HOLD_OPTIONS: [i64; 6] = [15, 30, 45, 60, 90, 120];
+
+/// Secilen sureyi izin verilen degerlere oturtur (en yakin secenek).
+pub fn aggressive_hold_sec(sec: i64) -> i64 {
+    AGGRESSIVE_HOLD_OPTIONS
+        .iter()
+        .copied()
+        .min_by_key(|o| (o - sec).abs())
+        .unwrap_or(AGGRESSIVE_HOLD_SEC)
+}
+
 /// Agresif modda ayni anda acik tutulacak islem sayisi.
 pub fn aggressive_slots(pct: f64) -> usize {
     match aggressive_pct(pct) as i64 {
@@ -454,6 +468,8 @@ pub struct EntryGateConfig {
     pub aggressive: bool,
     /// Agresif dilim: 100 = tek islem, 50 = iki islem, 25 = dort islem.
     pub aggressive_alloc_pct: f64,
+    /// Agresif modda kara gecme suresi (sn): 15/30/45/60/90/120.
+    pub aggressive_hold_sec: i64,
 }
 
 impl Default for EntryGateConfig {
@@ -469,6 +485,7 @@ impl Default for EntryGateConfig {
             require_up_gt_dn: true,
             aggressive: false,
             aggressive_alloc_pct: 100.0,
+            aggressive_hold_sec: AGGRESSIVE_HOLD_SEC,
         }
     }
 }
@@ -494,6 +511,7 @@ impl EntryGateConfig {
         if !s.min_edge_cost_mult.is_finite() { s.min_edge_cost_mult = 0.85; }
         s.min_edge_cost_mult = s.min_edge_cost_mult.clamp(0.0, 3.0);
         s.aggressive_alloc_pct = aggressive_pct(s.aggressive_alloc_pct);
+        s.aggressive_hold_sec = aggressive_hold_sec(s.aggressive_hold_sec);
         s
     }
 }

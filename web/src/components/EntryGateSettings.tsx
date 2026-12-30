@@ -11,7 +11,17 @@ export const DEFAULT_ENTRY_GATE: EntryGateConfig = {
   require_up_gt_dn: false,
   aggressive: false,
   aggressive_alloc_pct: 100,
+  aggressive_hold_sec: 60,
 };
+
+/** Agresif kâra geçme süresi seçenekleri (sn). */
+const AGGRESSIVE_HOLD_OPTIONS = [15, 30, 45, 60, 90, 120];
+
+const holdSec = (sec?: number) =>
+  AGGRESSIVE_HOLD_OPTIONS.reduce(
+    (best, o) => (Math.abs(o - (sec ?? 60)) < Math.abs(best - (sec ?? 60)) ? o : best),
+    60,
+  );
 
 /** Agresif dilim seçenekleri: işlem sayısı ve girişler arası bekleme. */
 const AGGRESSIVE_SLOTS: Array<{ pct: number; label: string; slots: number; stagger: number }> = [
@@ -78,6 +88,7 @@ export function EntryGateSettings({
       min_ml15_pct: clamp(draft.min_ml15_pct, ...FIELD_BOUNDS.min_ml15_pct),
       max_spread_pct: clamp(draft.max_spread_pct, ...FIELD_BOUNDS.max_spread_pct),
       aggressive_alloc_pct: aggressivePct(draft.aggressive_alloc_pct),
+      aggressive_hold_sec: holdSec(draft.aggressive_hold_sec),
     };
     if (sanitized.max_stop_risk_fast > sanitized.max_stop_risk) {
       setDraft(sanitized);
@@ -238,6 +249,28 @@ export function EntryGateSettings({
             · giriş arası {AGGRESSIVE_SLOTS.find((o) => o.pct === aggressivePct(draft.aggressive_alloc_pct))?.stagger ?? 0} sn
             {' '}· maks {AGGRESSIVE_SLOTS.find((o) => o.pct === aggressivePct(draft.aggressive_alloc_pct))?.slots ?? 1} açık işlem
           </span>
+          <div className="flex w-full flex-wrap items-center gap-2 pt-1">
+            <span className="text-[10px] text-[var(--muted)]">Kâra geçme süresi:</span>
+            {AGGRESSIVE_HOLD_OPTIONS.map((sec) => {
+              const selected = holdSec(draft.aggressive_hold_sec) === sec;
+              return (
+                <button
+                  key={sec}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setDraft({ ...draft, aggressive_hold_sec: sec })}
+                  className={`rounded border px-2 py-1 ${
+                    selected
+                      ? 'border-[var(--gold)] bg-[#F0B90B]/15 text-[var(--gold)]'
+                      : 'border-[var(--border)] text-[var(--muted)]'
+                  }`}
+                >
+                  {sec} sn
+                </button>
+              );
+            })}
+            <span className="text-[10px] text-[var(--muted)]">içinde net kâra geçmezse çıkış</span>
+          </div>
         </div>
       )}
     </div>

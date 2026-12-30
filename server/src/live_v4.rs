@@ -286,8 +286,19 @@ impl Session<'_> {
             p.peak_price = b.bid;
             p.save(self.pool, &self.tag, s).await?;
         }
+        let hold_sec = {
+            let paper = self.rt.paper.read().await;
+            paper.entry_cfg.aggressive_hold_sec
+        };
         let exit_reason = if p.aggressive {
-            v4::exit_aggressive(net, p.peak, b.bid, p.peak_price, (b.ts - p.opened) / 1000)
+            v4::exit_aggressive(
+                net,
+                p.peak,
+                b.bid,
+                p.peak_price,
+                (b.ts - p.opened) / 1000,
+                hold_sec,
+            )
         } else {
             v4::exit(net, p.peak)
         };

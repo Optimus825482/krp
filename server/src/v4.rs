@@ -79,6 +79,7 @@ pub fn exit_aggressive(
     price: f64,
     peak_price: f64,
     age: i64,
+    hold_sec: i64,
 ) -> Option<&'static str> {
     if net <= -2. {
         Some("V4 stop")
@@ -87,8 +88,8 @@ pub fn exit_aggressive(
         Some("Agresif kâr kilidi")
     } else if peak >= 1.8 && peak_price > 0. && price <= peak_price * 0.99 {
         Some("Agresif iz süren")
-    } else if age >= 60 && net <= 0. {
-        Some("Agresif 60s")
+    } else if age >= hold_sec.clamp(1, 3600) && net <= 0. {
+        Some("Agresif süre sonu")
     } else {
         None
     }
@@ -425,7 +426,14 @@ impl PaperPortfolio {
             p.last_exit_label = format!("V4 net {pnl:+.2}%");
             let peak_net = net(p.peak_price);
             let reason_opt = if p.entry_reason.starts_with("AGRESİF") {
-                exit_aggressive(pnl, peak_net, b.bid, p.peak_price, now - p.hold_anchor_ts())
+                exit_aggressive(
+                    pnl,
+                    peak_net,
+                    b.bid,
+                    p.peak_price,
+                    now - p.hold_anchor_ts(),
+                    self.entry_cfg.aggressive_hold_sec,
+                )
             } else {
                 exit(pnl, peak_net)
             };
@@ -1134,24 +1142,49 @@ mod tests {
         assert!(pf.cash_try < 1.);
     }
     #[test]
+    fn aggressive_hold_seconds_are_configurable() {
+        // Ayarlardan secilebilen sureler: 15 / 30 / 45 / 60 / 90 / 120.
+        assert_eq!(crate::paper::AGGRESSIVE_HOLD_OPTIONS, [15, 30, 45, 60, 90, 120]);
+        assert_eq!(crate::paper::aggressive_hold_sec(33), 30);
+        assert_eq!(crate::paper::aggressive_hold_sec(200), 120);
+        let mut c = EntryGateConfig::v4();
+        assert_eq!(c.aggressive_hold_sec, 60);
+        c.aggressive_hold_sec = 15;
+        assert_eq!(c.sanitized().aggressive_hold_sec, 15);
+        c.aggressive_hold_sec = 7;
+        assert_eq!(c.sanitized().aggressive_hold_sec, 15);
+        // 15 sn secilirse cikis 15. saniyede gelir; 120 sn secilirse 60'ta gelmez.
+        assert_eq!(exit_aggressive(0.0, 0.0, 100., 101., 14, 15), None);
+        assert_eq!(
+            exit_aggressive(0.0, 0.0, 100., 101., 15, 15),
+            Some("Agresif süre sonu")
+        );
+        assert_eq!(exit_aggressive(0.0, 0.0, 100., 101., 60, 120), None);
+        assert_eq!(
+            exit_aggressive(0.0, 0.0, 100., 101., 120, 120),
+            Some("Agresif süre sonu")
+        );
+    }
+
+    #[test]
     fn aggressive_exit_rules() {
         // Net %1.5'e ulasinca %0.8 kar kilitlenir (break-even).
-        assert_eq!(exit_aggressive(0.8, 1.5, 100., 101., 10), Some("Agresif kâr kilidi"));
-        assert_eq!(exit_aggressive(0.85, 1.5, 100., 101., 10), None);
-        assert_eq!(exit_aggressive(1.6, 1.6, 100., 101., 10), None);
-        assert_eq!(exit_aggressive(0.5, 2.0, 100., 101., 10), Some("Agresif kâr kilidi"));
-        assert_eq!(exit_aggressive(0.5, 0.8, 100., 101., 59), None);
-        assert_eq!(exit_aggressive(0.5, 0.8, 100., 101., 60), None);
+        assert_eq!(exit_aggressive(0.8, 1.5, 100., 101., 10, 60), Some("Agresif kâr kilidi"));
+        assert_eq!(exit_aggressive(0.85, 1.5, 100., 101., 10, 60), None);
+        assert_eq!(exit_aggressive(1.6, 1.6, 100., 101., 10, 60), None);
+        assert_eq!(exit_aggressive(0.5, 2.0, 100., 101., 10, 60), Some("Agresif kâr kilidi"));
+        assert_eq!(exit_aggressive(0.5, 0.8, 100., 101., 59, 60), None);
+        assert_eq!(exit_aggressive(0.5, 0.8, 100., 101., 60, 60), None);
         assert_eq!(
-            exit_aggressive(-0.4, 0.8, 100., 101., 60),
-            Some("Agresif 60s")
+            exit_aggressive(-0.4, 0.8, 100., 101., 60, 60),
+            Some("Agresif süre sonu")
         );
-        assert_eq!(exit_aggressive(2.0, 2.0, 99.5, 100., 200), None);
+        assert_eq!(exit_aggressive(2.0, 2.0, 99.5, 100., 200, 60), None);
         assert_eq!(
-            exit_aggressive(1.9, 1.9, 99., 100., 200),
+            exit_aggressive(1.9, 1.9, 99., 100., 200, 60),
             Some("Agresif iz süren")
         );
-        assert_eq!(exit_aggressive(-2.1, 1.9, 99., 100., 200), Some("V4 stop"));
+        assert_eq!(exit_aggressive(-2.1, 1.9, 99., 100., 200, 60), Some("V4 stop"));
     }
     #[test]
     fn sizing_profit_and_exit() {

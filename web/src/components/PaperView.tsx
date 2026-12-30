@@ -6,11 +6,15 @@ import type { PaperDiagnostics } from '../types';
 import { EntryGateSettings } from './EntryGateSettings';
 
 const signed = (amount: number, digits = 2) => `${amount >= 0 ? '+' : ''}${amount.toFixed(digits)}`;
-/** Agresif mod geri sayım süresi (sn) — sunucudaki AGGRESSIVE_HOLD_SEC ile aynı. */
-const AGGRESSIVE_HOLD_SEC = 60;
+/** Agresif mod geri sayım süresi (sn) ayarlardan gelir; varsayılan 60. */
+const AGGRESSIVE_HOLD_DEFAULT = 60;
 /** Agresif kalan saniye: "Süre Uzat" ile hold_ts sıfırlanır. */
-const aggressiveLeftSec = (entryTs: number, holdTs: number | null | undefined, nowSec: number) =>
-  Math.max(0, AGGRESSIVE_HOLD_SEC - (nowSec - (holdTs ?? entryTs)));
+const aggressiveLeftSec = (
+  entryTs: number,
+  holdTs: number | null | undefined,
+  nowSec: number,
+  holdSec: number,
+) => Math.max(0, holdSec - (nowSec - (holdTs ?? entryTs)));
 const pnlColor = (amount: number) => amount >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]';
 
 const decisionLabels: Record<string, string> = {
@@ -71,6 +75,7 @@ export function PaperView() {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const paper = snapshot?.paper;
   const aggressiveOn = Boolean(paper?.entry_cfg?.aggressive);
+  const aggressiveHoldSec = paper?.entry_cfg?.aggressive_hold_sec ?? AGGRESSIVE_HOLD_DEFAULT;
 
   // Agresif geri sayım sayacı saniyede bir yenilenir (açık pozisyon varken).
   useEffect(() => {
@@ -386,10 +391,15 @@ export function PaperView() {
                         <td className="py-2.5 px-3 text-right">
                           {pos.entry_reason?.startsWith('AGRESİF') ? (
                             (() => {
-                              const left = aggressiveLeftSec(pos.entry_ts, pos.hold_ts, nowSec);
+                              const left = aggressiveLeftSec(
+                                pos.entry_ts,
+                                pos.hold_ts,
+                                nowSec,
+                                aggressiveHoldSec,
+                              );
                               return (
                                 <span
-                                  title={`Agresif 60 sn geri sayım · satıra sağ tıkla: Süre Uzat`}
+                                  title={`Agresif ${aggressiveHoldSec} sn geri sayım · satıra sağ tıkla: Süre Uzat`}
                                   className={`inline-block min-w-[46px] rounded px-2 py-0.5 text-right font-mono text-[11px] ${
                                     left <= 10
                                       ? 'bg-[#F6465D]/15 text-[var(--red)]'
