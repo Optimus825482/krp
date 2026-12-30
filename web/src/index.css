@@ -13,6 +13,8 @@
   --gold: #f0b90b;
   --hover-row: rgba(255, 255, 255, 0.04);
   --header-bg: rgba(18, 22, 28, 0.95);
+  --paper-action: #078055;
+  --paper-scan: #ac7b00;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 }
 
@@ -29,6 +31,8 @@
   --gold: #b88600;
   --hover-row: rgba(15, 23, 42, 0.04);
   --header-bg: rgba(255, 255, 255, 0.94);
+  --paper-action: #007f58;
+  --paper-scan: #916900;
 }
 
 html,
@@ -282,13 +286,16 @@ button:active,
   transition: width 350ms linear;
 }
 
+.desk-navigation {
+  min-width: 0;
+}
+
 .desktop-tabs {
   display: none;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  padding: 5px 12px;
-  border-top: 1px solid var(--border);
+  gap: 6px;
+  padding: 4px 14px;
   background: var(--surface);
   overflow-x: auto;
   min-width: 0;
@@ -296,13 +303,13 @@ button:active,
 }
 
 .desktop-tabs button {
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--muted);
-  border-radius: 6px;
-  padding: 5px 10px;
-  font-size: 11px;
-  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--subbar);
+  color: var(--gold);
+  border-radius: 7px;
+  padding: 5px 8px;
+  font-size: 14px;
+  line-height: 1.4;
   white-space: nowrap;
   cursor: pointer;
 }
@@ -312,8 +319,10 @@ button:active,
 }
 
 .desktop-tabs button[aria-current="page"] {
-  background: var(--gold);
-  color: #0b0e11;
+  border-color: var(--gold);
+  box-shadow: inset 0 0 0 1px var(--gold);
+  background: var(--subbar);
+  color: var(--text);
 }
 
 .desk-balances,
@@ -542,8 +551,7 @@ main .rounded-lg {
     opacity: 0.92;
   }
   .desktop-tabs button[aria-current="page"]:hover {
-    background: var(--gold);
-    color: #0b0e11;
+    border-color: var(--gold);
   }
 }
 
@@ -592,8 +600,28 @@ main .rounded-lg {
   .phone-tabs {
     display: none;
   }
+  .desk-navigation {
+    background: var(--surface);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0 8px;
+  }
   .desktop-tabs {
     display: flex;
+  }
+  .desk-balances {
+    margin-left: auto;
+    background: transparent;
+    border: 0;
+    font-size: 13px;
+    padding: 4px 14px;
+  }
+  .desk-stats {
+    background: var(--subbar);
+    font-size: 13px;
+    padding: 7px 16px;
   }
   .desk-footer {
     position: fixed;
@@ -609,5 +637,186 @@ main .rounded-lg {
     background: var(--header-bg);
     font-size: 11px;
     color: var(--muted);
+  }
+}
+
+/* Paper uses the same compact dashboard order and typography on desktop and PWA. */
+.paper-desk {
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.paper-summary {
+  display: grid;
+  gap: 10px;
+  align-items: start;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.paper-kpi,
+.paper-table,
+.paper-settings {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.paper-kpi {
+  padding: 11px 14px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.paper-kpi h2 {
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: uppercase;
+}
+
+.paper-kpi-value {
+  font-size: 20px;
+  line-height: 1.35;
+  margin-bottom: 4px;
+}
+
+.paper-manager[data-running="true"] {
+  border-color: var(--green);
+}
+
+.paper-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+
+.paper-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--subbar);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.paper-actions button[aria-pressed="true"] {
+  background: var(--paper-action);
+  color: white;
+}
+
+.paper-actions .paper-scan {
+  background: var(--paper-scan);
+  color: white;
+}
+
+.paper-actions button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.paper-settings {
+  width: fit-content;
+  max-width: 100%;
+}
+
+.paper-settings[open] {
+  width: 100%;
+}
+
+.paper-table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+  border-radius: inherit;
+}
+
+.paper-table-scroll table {
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.paper-table-scroll th {
+  font-weight: 500;
+}
+
+.paper-table-scroll :is(th, td) {
+  white-space: nowrap;
+}
+
+.paper-table-scroll td:last-child {
+  white-space: normal;
+}
+
+.paper-table-scroll button {
+  cursor: pointer;
+}
+
+.paper-open-table {
+  width: 100%;
+}
+
+.paper-open-table thead {
+  background: var(--subbar);
+}
+
+.paper-open-table td {
+  height: 50px;
+}
+
+.paper-closed-table th:first-child,
+.paper-closed-table td:first-child {
+  min-width: 156px;
+}
+
+.paper-closed-table td:last-child {
+  min-width: 140px;
+}
+
+.paper-desk :is(button, summary, .paper-table-scroll):focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
+}
+
+@media (max-width: 1110px) {
+  .paper-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: stretch;
+  }
+}
+
+@media (max-width: 520px) {
+  .paper-summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (min-width: 1600px) {
+  .desktop-tabs button,
+  .desk-balances {
+    font-size: 16px;
+  }
+
+  .desk-stats,
+  .paper-table-scroll table {
+    font-size: 14px;
+  }
+
+  .paper-desk,
+  .paper-context .text-sm,
+  .paper-settings > summary {
+    font-size: 15px;
+  }
+
+  .paper-kpi h2 {
+    font-size: 13px;
+  }
+
+  .paper-kpi-value {
+    font-size: 21px;
   }
 }

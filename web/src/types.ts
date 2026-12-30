@@ -81,6 +81,16 @@ export interface EntryGateConfig {
   require_up_gt_dn: boolean;
 }
 
+export interface PaperDiagnostics {
+  scan_ts: number;
+  candidates: number;
+  opened: number;
+  pending_v4: number;
+  regime: string;
+  first_reasons: Record<string, number>;
+  example: [string, string] | null;
+}
+
 export interface PaperSummaryDto {
   enabled: boolean;
   initial_capital_try: number;
@@ -96,6 +106,12 @@ export interface PaperSummaryDto {
   profit_factor: number;
   open_positions: OpenOppPosition[];
   closed_trades: ClosedOppTrade[];
+  closed_total?: number;
+  statistics_count?: number;
+  realized_pnl_try?: number;
+  unrealized_pnl_try?: number;
+  shadow?: { open: number; closed: number; censored: number; last_net_pct: number | null };
+  diagnostics?: PaperDiagnostics | null;
   alloc_pct?: number;
   entry_cfg?: EntryGateConfig;
 }

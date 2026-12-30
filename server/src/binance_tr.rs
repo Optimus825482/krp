@@ -49,21 +49,29 @@ pub async fn get_tr_try_global_set(
         .await
         .ok()?;
     let v: Value = resp.json().await.ok()?;
-    let arr = v.pointer("/data/list").and_then(|x| x.as_array())?;
-    let mut set = std::collections::HashSet::new();
-    for s in arr {
-        let sym = s.get("symbol").and_then(|x| x.as_str()).unwrap_or("");
-        let base = s.get("baseAsset").and_then(|x| x.as_str()).unwrap_or("");
-        let quote = s.get("quoteAsset").and_then(|x| x.as_str()).unwrap_or("");
-        if (quote.eq_ignore_ascii_case("TRY") || sym.ends_with("_TRY")) && !base.is_empty() {
-            set.insert(format!("{}USDT", base.to_ascii_uppercase()));
-        }
-    }
+    let set = tr_markets(&v);
     if set.is_empty() {
         return None;
     }
     *cache.write().await = Some((std::time::Instant::now(), set.clone()));
     Some(set)
+}
+
+fn tr_markets(v: &Value) -> std::collections::HashSet<String> {
+    let entries = v.pointer("/data/list").or_else(|| v.get("data")).or_else(|| v.get("symbols"));
+    entries.and_then(Value::as_array).into_iter().flatten().filter_map(|row| {
+        let sym = row.as_str().or_else(|| row["symbol"].as_str())?.trim().to_ascii_uppercase();
+        let base = sym.strip_suffix("TRY")?.trim_end_matches('_');
+        (!base.is_empty() && !base.contains('_')).then(|| format!("{base}USDT"))
+    }).collect()
+}
+
+#[test]
+fn desktop_try_universe_accepts_flat_and_separated_symbols_only_once() {
+    let items = serde_json::json!({"data":{"list":[{"symbol":"eth_try"},"ETHTRY","BTC_TRY","AAA_USDT","TRY"]}});
+    let set = tr_markets(&items);
+    assert_eq!(set.len(), 2);
+    assert!(set.contains("ETHUSDT") && set.contains("BTCUSDT"));
 }
 
 pub fn format_step(val: f64, step: f64, floor_mode: bool) -> String {

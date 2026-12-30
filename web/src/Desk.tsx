@@ -51,13 +51,14 @@ export function DeskHeader({control,logout}:{control:Control;logout:()=>Promise<
   const [refresh,setRefresh]=useState(0);
   const pipSupported=typeof window!=='undefined'&&Boolean((window as Window & {documentPictureInPicture?:{requestWindow:(o:object)=>Promise<Window>}}).documentPictureInPicture);
   const paper=snapshot?.paper;
+  const paperShown = paper?.statistics_count ?? Math.min(200, paper?.closed_total ?? paper?.closed_trades.length ?? 0);
   const tabs:[TabKey,string,string|number,boolean?][]=[
-    ['opp','FIRSAT TARAMASI',snapshot?.elite_count?snapshot.elite_count+' ELİT':snapshot?.rows.filter(r=>r.v6_allow).length??'–'],
+    ['opp','FIRSAT TARAMASI',snapshot?.rows.length ?? '–'],
     ['chart','Grafik','GRF'],['technical','Teknik Analiz','TA'],['ai','SCANNER AI','AI'],
     ['symbols','Semboller',s?.symbols||snapshot?.total_symbols||'–'],
-    ['paper','Paper Trade',paper?paper.open_positions.length+'/'+paper.closed_trades.length:'–',paper?.enabled],
+    ['paper','Paper Trade',paper?paper.open_positions.length+'/'+paperShown:'–',paper?.enabled],
     ['tr','Binance TR',account?.balances?.filter(b=>b.asset!=='TRY'&&b.try_value>=50).length??'–',true],
-    ['reports','Raporlar',paper?.closed_trades.length??'–']
+    ['reports','Raporlar',paper ? paperShown : '–']
   ];
   const choose=(t:TabKey)=>{setTab(t);setMenu(false);window.scrollTo(0,0)};
   useEffect(()=>{
@@ -127,7 +128,8 @@ export function DeskHeader({control,logout}:{control:Control;logout:()=>Promise<
     const keys=(e:KeyboardEvent)=>{
       if(e.repeat||e.altKey||e.ctrlKey||e.metaKey||menu||(e.target as HTMLElement)?.closest('input,textarea,select,[contenteditable],dialog'))return;
       if(e.key==='F5'||e.key.toLowerCase()==='r'){e.preventDefault();run()}
-      if(e.code==='Space'&&s&&!busy&&!offline){e.preventDefault();void update({paused:!s.paused})}
+      const spaceActivatesControl = (e.target as HTMLElement)?.closest('button,summary,a,[role="button"],[role="region"]');
+      if(e.code==='Space'&&!spaceActivatesControl&&s&&!busy&&!offline){e.preventDefault();void update({paused:!s.paused})}
     };
     window.addEventListener('keydown',keys);return()=>window.removeEventListener('keydown',keys)
   },[run,s,busy,update,menu,offline]);
@@ -184,16 +186,18 @@ export function DeskHeader({control,logout}:{control:Control;logout:()=>Promise<
         <button type="button" aria-label="Yenile" onClick={run} disabled={busy||s?.running||offline}><RefreshCw size={16}/></button></div>
       </div>
       <div className="scan-progress"><div style={{width:(s&&!s.paused?Math.min(100,100*s.left/s.seconds):0)+'%'}}/></div>
+      <div className="desk-navigation">
       <nav className="desktop-tabs" aria-label="Ana sekmeler">{tabs.map(([key,name,count,positive])=><button type="button" key={key} aria-current={tab===key?'page':undefined} className={positive?'up':'gold'} onClick={()=>choose(key)}>{name}  [{count}]</button>)}</nav>
       {tab!=='tr'&&<div className="desk-balances">
+        <span>Serbest TRY: <b className="up">{money(account?.free_try)} TRY</b></span>
         <span>Bakiye: <b>{money(account?.total_try_estimate)} TRY</b></span>
         <b className={(account?.total_pnl_try??0)<0?'down':'up'}>{money(account?.total_pnl_try)} TL</b>
-        <span>Serbest TRY: <b className="up">{money(account?.free_try)} TRY</b></span>
         <button type="button" onClick={()=>{localStorage.setItem('desk-hide',hidden?'0':'1');setHidden(!hidden)}} aria-label={hidden?'Bakiyeyi göster':'Bakiyeyi gizle'}>{hidden?<Eye size={14}/>:<EyeOff size={14}/>}</button>
       </div>}
-      {tab!=='tr'&&<div className="desk-stats">{['Sinyal','Güçlü (YÜKSELİR)','A+','Roket','Temiz'].map((name,i)=><span key={name}>{name}: <b>{s?.counts?.[i]??'—'}</b></span>)}
+      </div>
+      <div className="desk-stats">{['Sinyal','Güçlü (YÜKSELİR)','A+','Roket','Temiz'].map((name,i)=><span key={name}>{name}: <b>{s?.counts?.[i]??'—'}</b></span>)}
         <span>Tur: <b>#{s?.round??0}</b></span><span className="push">Son: <b>{snapshot?.scanned_at_wall??'—'}</b></span><span>Süre: <b>{typeof s?.duration==='number'?s.duration.toFixed(2):'—'}sn</b></span><span>Sonraki: <b className="gold">{s&&!s.paused&&!s.running?s.left+'sn':'—'}</b></span>
-      </div>}
+      </div>
     </header>
     {(issue||pinError)&&<div className="desk-warning" role="status">{issue||pinError}{pinError&&<button type="button" onClick={()=>setPinError('')}>Kapat</button>}</div>}
     <nav aria-label="Mobil sekmeler" className="phone-tabs">

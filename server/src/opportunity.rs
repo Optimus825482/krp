@@ -26,8 +26,27 @@ impl Default for OppWeights {
             w_triple_b: 0.40,
             w_velocity: 0.24,
             elite_min_score: 56.0,
-            elite_max_stop_risk: 0.26,
+            elite_max_stop_risk: 0.18,
         }
+    }
+}
+
+pub(crate) fn resolve_h60(snap: &TechSnapshot, chg_5m: Option<f64>) -> (f64, f64) {
+    let (up, prob) = (snap.h60.up, snap.h60.prob);
+    if up.is_finite() && prob.is_finite() && prob > 0. && prob <= 100. {
+        (up, prob)
+    } else {
+        (chg_5m.unwrap_or(snap.ch24 * 0.25).clamp(-10., 15.),
+         (50. + (snap.score as f64 - 50.) * 0.45).clamp(20., 85.))
+    }
+}
+
+fn fresh_history(pts: &[(i64, f64)], now: i64) -> &[(i64, f64)] {
+    if pts.last().is_some_and(|&(ts, px)| ts > 0 && ts <= now && now - ts <= 180
+        && px.is_finite() && px > 0.) && pts.windows(2).all(|w| w[0].0 <= w[1].0) {
+        pts
+    } else {
+        &[]
     }
 }
 
@@ -47,13 +66,12 @@ pub fn evaluate_batch(
             .get(&snap.symbol)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
+        let pts = fresh_history(pts, now_sec);
         let (chg_1m, chg_3m, chg_5m) = compute_window_speeds(pts);
         let sample_ts = pts.last().map(|&(ts, _)| ts).unwrap_or(now_sec);
         let qh_vol_mult = quarter_hour_vol_mult(sample_ts);
 
-        // TechSnapshot içinde h60 alanları olmadığından momentum/ch24 tabanlı güvenli kestirim
-        let h60_up = chg_5m.unwrap_or(snap.ch24 * 0.25).clamp(-10.0, 15.0);
-        let h60_prob = (50.0 + (snap.score as f64 - 50.0) * 0.45).clamp(20.0, 85.0);
+        let (h60_up, h60_prob) = resolve_h60(snap, chg_5m);
         let v6 = v6_gate::compute_opportunity_score(snap, h60_up, h60_prob);
 
         let (short_liq_usdt, short_liq_count) = liq_map.get(&base).copied().unwrap_or((0.0, 0));
@@ -165,7 +183,7 @@ pub fn evaluate_batch(
             (Some(v1), Some(v5)) => v1 >= 0.15 || v5 >= 0.35,
             (_, Some(v5)) => v5 >= 0.35,
             (Some(v1), None) => v1 >= 0.15,
-            (None, None) => snap.ch24 >= 4.0,
+            (None, None) => false,
         };
         let has_ml_upside = (v6.big_move_prob >= 0.14 && v6.triple_barrier_prob >= 0.22)
             || v6.triple_barrier_prob >= 0.26
@@ -299,6 +317,7 @@ fn sort_opportunities(rows: &mut [OpportunityRow]) {
         b.v6_allow
             .cmp(&a.v6_allow)
             .then_with(|| cmp_desc(a.final_score, b.final_score))
+            .then_with(|| a.symbol.cmp(&b.symbol))
     });
 }
 
@@ -472,13 +491,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn desktop_h60_and_history_contract() {
+        let mut snap = TechSnapshot::default();
+        snap.score = 50;
+        assert_eq!(resolve_h60(&snap, Some(1.)), (1., 50.));
+        snap.h60.up = 2.4;
+        snap.h60.prob = 58.;
+        assert_eq!(resolve_h60(&snap, Some(1.)), (2.4, 58.));
+        snap.h60.prob = f64::NAN;
+        assert_eq!(resolve_h60(&snap, Some(1.)), (1., 50.));
+        assert!(fresh_history(&[(800,1.)],1000).is_empty());
+        assert!(fresh_history(&[(1001,1.)],1000).is_empty());
+        assert!(fresh_history(&[(999,1.),(900,2.)],1000).is_empty());
+        assert_eq!(fresh_history(&[(820,1.)],1000).len(),1);
+    }
+
+    #[test]
     fn sort_opportunities_orders_by_v6_allow_then_score_desc() {
         let mut rows = vec![
             sample_row("AAA_TRY", false, 95.0),
             sample_row("BBB_TRY", true, 52.0),
             sample_row("CCC_TRY", false, 40.0),
-            sample_row("DDD_TRY", true, 78.5),
             sample_row("EEE_TRY", true, 78.5),
+            sample_row("DDD_TRY", true, 78.5),
         ];
         sort_opportunities(&mut rows);
         let ordered: Vec<(&str, bool, f64)> = rows

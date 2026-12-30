@@ -3,7 +3,7 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 
 pub const INITIAL_CAPITAL_TRY: f64 = 10_000.0;
-const COMMISSION_RATE: f64 = 0.0010;
+pub(crate) const COMMISSION_RATE: f64 = 0.0010;
 pub(crate) const MAX_OPEN_POSITIONS: usize = 5;
 pub const SYMBOL_COOLDOWN_SEC: i64 = 900;
 pub(crate) const DAILY_DRAWDOWN_LIMIT_PCT: f64 = -4.0;
@@ -169,12 +169,28 @@ pub fn classify_market_regime(
 
 /// Infers the cross-sectional `MarketRegime` from opportunity rows.
 pub fn infer_market_regime(opp_rows: &[OpportunityRow]) -> (MarketRegime, f64, f64) {
+    infer_regime(opp_rows, None)
+}
+
+pub(crate) fn infer_paper_market_regime(
+    opp_rows: &[OpportunityRow],
+    snapshots: &HashMap<String, crate::scanner::TechSnapshot>,
+) -> (MarketRegime, f64, f64) {
+    infer_regime(opp_rows, Some(snapshots))
+}
+
+fn infer_regime(
+    opp_rows: &[OpportunityRow],
+    snapshots: Option<&HashMap<String, crate::scanner::TechSnapshot>>,
+) -> (MarketRegime, f64, f64) {
     let mut up_count = 0usize;
     let mut chg_count = 0usize;
     let mut btc_chg_5m: Option<f64> = None;
     let mut chgs: Vec<f64> = Vec::new();
     let mut atr_sum = 0.0_f64;
     let mut atr_n = 0usize;
+    let mut adx_sum = 0.;
+    let mut chop_sum = 0.;
 
     for row in opp_rows {
         let norm = row.symbol.replace('_', "").to_uppercase();
@@ -188,7 +204,18 @@ pub fn infer_market_regime(opp_rows: &[OpportunityRow]) -> (MarketRegime, f64, f
                 btc_chg_5m = Some(c5);
             }
         }
-        if row.atr14_pct.is_finite() && row.atr14_pct > 0.0 {
+        if let Some(snapshot) = snapshots.and_then(|map| map.get(&norm).or_else(|| map.get(&row.symbol))) {
+            if snapshot.atr14_pct.is_finite() && snapshot.atr14_pct > 0. {
+                atr_sum += snapshot.atr14_pct;
+                atr_n += 1;
+                adx_sum += if snapshot.adx14.is_finite() { snapshot.adx14 } else { 18. };
+                chop_sum += if snapshot.chop14.is_finite() && snapshot.chop14 > 0. {
+                    snapshot.chop14
+                } else {
+                    55.
+                };
+            }
+        } else if snapshots.is_none() && row.atr14_pct.is_finite() && row.atr14_pct > 0.0 {
             atr_sum += row.atr14_pct;
             atr_n += 1;
         }
@@ -212,6 +239,12 @@ pub fn infer_market_regime(opp_rows: &[OpportunityRow]) -> (MarketRegime, f64, f
             chgs[chgs.len() / 2]
         }
     });
+
+    if snapshots.is_some() {
+        let adx = if atr_n > 0 { adx_sum / atr_n as f64 } else { 18. };
+        let chop = if atr_n > 0 { chop_sum / atr_n as f64 } else { 55. };
+        return classify_market_regime(breadth_up_pct, atr_pct, adx, chop, btc);
+    }
 
     // OpportunityRow lacks per-symbol ADX/CHOP, so derive conservative directional proxies
     // from cross-sectional breadth consensus and 5m move strength.
@@ -403,6 +436,32 @@ impl EntryGateConfig {
 }
 
 pub const MAX_CLOSED_TRADES_MEMORY: usize = 2_000;
+const DESKTOP_STATS_ROWS: usize = 200;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperDiagnostics {
+    pub scan_ts: i64,
+    pub candidates: usize,
+    pub opened: usize,
+    pub pending_v4: usize,
+    pub regime: String,
+    pub first_reasons: std::collections::BTreeMap<String, usize>,
+    pub example: Option<(String, String)>,
+}
+
+impl PaperDiagnostics {
+    pub(crate) fn count(&mut self, reason: &str) {
+        *self.first_reasons.entry(reason.to_owned()).or_default() += 1;
+    }
+}
+
+fn trading_day(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .unwrap_or_else(chrono::Utc::now)
+        .with_timezone(&chrono::FixedOffset::east_opt(3 * 3_600).expect("UTC+3"))
+        .format("%Y-%m-%d")
+        .to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaperSummaryDto {
@@ -418,6 +477,16 @@ pub struct PaperSummaryDto {
     pub losses: usize,
     pub win_rate_pct: f64,
     pub profit_factor: f64,
+    #[serde(default)]
+    pub realized_pnl_try: f64,
+    #[serde(default)]
+    pub unrealized_pnl_try: f64,
+    #[serde(default)]
+    pub statistics_count: usize,
+    #[serde(default)]
+    pub diagnostics: Option<PaperDiagnostics>,
+    #[serde(default)]
+    pub shadow: crate::paper_shadow::ShadowSummary,
     pub open_positions: Vec<OpenOppPosition>,
     pub closed_trades: Vec<ClosedOppTrade>,
     #[serde(default)]
@@ -429,6 +498,8 @@ pub struct PaperSummaryDto {
 #[derive(Clone)]
 pub struct PaperPortfolio {
     pub generation: u64,
+    pub(crate) diagnostics: Option<PaperDiagnostics>,
+    pub(crate) shadow: crate::paper_shadow::ShadowBook,
     pub(crate) load_failed: bool,
     pub enabled: bool,
     pub initial_capital_try: f64,
@@ -448,12 +519,14 @@ impl Default for PaperPortfolio {
     fn default() -> Self {
         Self {
             generation: 0,
+            diagnostics: None,
+            shadow: Default::default(),
             alloc_pct: 50.,
             load_failed: false,
             enabled: true,
             initial_capital_try: INITIAL_CAPITAL_TRY,
             cash_try: INITIAL_CAPITAL_TRY,
-            day_str: chrono::Utc::now().format("%Y-%m-%d").to_string(),
+            day_str: trading_day(chrono::Utc::now().timestamp()),
             day_start_equity_try: INITIAL_CAPITAL_TRY,
             next_id: 1,
             open_positions: Vec::new(),
@@ -480,13 +553,14 @@ impl PaperPortfolio {
         let mut tx = p.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx).await?;
-        let state_row = sqlx::query_as::<_, (bool, f64, f64, String, f64, i64, serde_json::Value, f64, Option<sqlx::types::Json<EntryGateConfig>>)>(
-            "SELECT enabled, initial_capital_try, cash_try, day_str, day_start_equity_try, next_pos_id, cooldowns, alloc_pct, entry_cfg FROM paper_portfolio_state WHERE id = 1",
+        let state_row = sqlx::query_as::<_, (bool, f64, f64, String, f64, i64, serde_json::Value, f64, Option<sqlx::types::Json<EntryGateConfig>>, sqlx::types::Json<crate::paper_shadow::ShadowBook>)>(
+            "SELECT enabled, initial_capital_try, cash_try, day_str, day_start_equity_try, next_pos_id, cooldowns, alloc_pct, entry_cfg, shadow FROM paper_portfolio_state WHERE id = 1",
         )
         .fetch_optional(&mut *tx).await?;
 
         let mut pf = Self::default();
-        if let Some((en, init_cap, cash, day_str, day_eq, next_id, cds, pct, cfg)) = state_row {
+        if let Some((en, init_cap, cash, day_str, day_eq, next_id, cds, pct, cfg, shadow)) = state_row {
+            pf.shadow = shadow.0;
             pf.alloc_pct = pct;
             if let Some(c) = cfg { pf.entry_cfg = c.sanitized(); }
             pf.enabled = en;
@@ -563,8 +637,8 @@ impl PaperPortfolio {
         }
         let cds = serde_json::to_value(&self.cooldowns).unwrap_or_else(|_| serde_json::json!({}));
         sqlx::query(
-            "INSERT INTO paper_portfolio_state (id, enabled, initial_capital_try, cash_try, day_str, day_start_equity_try, next_pos_id, cooldowns, alloc_pct, entry_cfg, updated_at)
-             VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+            "INSERT INTO paper_portfolio_state (id, enabled, initial_capital_try, cash_try, day_str, day_start_equity_try, next_pos_id, cooldowns, alloc_pct, entry_cfg, shadow, updated_at)
+             VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
              ON CONFLICT (id) DO UPDATE SET
                enabled = EXCLUDED.enabled,
                initial_capital_try = EXCLUDED.initial_capital_try,
@@ -573,7 +647,7 @@ impl PaperPortfolio {
                day_start_equity_try = EXCLUDED.day_start_equity_try,
                next_pos_id = EXCLUDED.next_pos_id,
                cooldowns = EXCLUDED.cooldowns,
-               alloc_pct = EXCLUDED.alloc_pct, entry_cfg = EXCLUDED.entry_cfg,
+               alloc_pct = EXCLUDED.alloc_pct, entry_cfg = EXCLUDED.entry_cfg, shadow = EXCLUDED.shadow,
                updated_at = NOW()",
         )
         .bind(self.enabled)
@@ -585,6 +659,7 @@ impl PaperPortfolio {
         .bind(cds)
         .bind(self.alloc_pct)
         .bind(sqlx::types::Json(&self.entry_cfg))
+        .bind(sqlx::types::Json(&self.shadow))
         .execute(&mut *tx)
         .await?;
 
@@ -675,18 +750,15 @@ impl PaperPortfolio {
         } else {
             0.0
         };
-        // A V4 partial fill contributes to the result only once the position closes.
-        let mut pnl = HashMap::<i64, f64>::new();
-        for t in &self.closed_trades {
-            *pnl.entry(t.id).or_default() += t.net_pnl_try;
-        }
-        let results: Vec<_> = self.closed_trades.iter().filter(|t| !t.is_partial)
-            .map(|t| pnl[&t.id]).collect();
-        let wins = results.iter().filter(|&&n| n > 0.).count();
+        // Match the desktop cards, which count each executed sale in the most recent 200.
+        let results = &self.closed_trades[..self.closed_trades.len().min(DESKTOP_STATS_ROWS)];
+        let wins = results.iter().filter(|t| t.net_pnl_try > 0.).count();
         let losses = results.len() - wins;
         let win_rate_pct = wins as f64 / results.len().max(1) as f64 * 100.;
-        let gw: f64 = results.iter().map(|n| n.max(0.)).sum();
-        let gl: f64 = results.iter().map(|n| (-n).max(0.)).sum();
+        let gw: f64 = results.iter().map(|t| t.net_pnl_try.max(0.)).sum();
+        let gl: f64 = results.iter().map(|t| (-t.net_pnl_try).max(0.)).sum();
+        let unrealized_pnl_try =
+            open_value_try - self.open_positions.iter().map(|p| p.invested_try).sum::<f64>();
         let profit_factor = if gl > 1e-6 {
             gw / gl
         } else if gw > 0.0 {
@@ -707,6 +779,11 @@ impl PaperPortfolio {
             losses,
             win_rate_pct,
             profit_factor,
+            realized_pnl_try: results.iter().map(|trade| trade.net_pnl_try).sum(),
+            unrealized_pnl_try,
+            statistics_count: results.len(),
+            diagnostics: self.diagnostics.clone(),
+            shadow: self.shadow.summary(),
             open_positions: self.open_positions.clone(),
             closed_trades: self.closed_trades.clone(),
             closed_total: self.closed_total.max(self.closed_trades.len()),
@@ -715,14 +792,25 @@ impl PaperPortfolio {
         }
     }
 
-    pub fn tick(&mut self, opp_rows: &[OpportunityRow], now_sec: i64, wall: &str) -> Vec<ClosedOppTrade> {
-        let mut newly_closed = Vec::new();
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        if self.day_str != today {
-            self.day_str = today;
-            self.day_start_equity_try = self.total_equity();
+    pub(crate) fn roll_day(&mut self, ts: i64) -> bool {
+        let today = trading_day(ts);
+        if self.day_str == today {
+            return false;
         }
-        let (regime, _regime_conf, _) = infer_market_regime(opp_rows);
+        self.day_str = today;
+        self.day_start_equity_try = self.total_equity();
+        true
+    }
+
+    pub fn tick(&mut self, opp_rows: &[OpportunityRow], now_sec: i64, wall: &str) -> Vec<ClosedOppTrade> {
+        self.tick_in_regime(opp_rows, now_sec, wall, infer_market_regime(opp_rows).0)
+    }
+
+    pub fn tick_in_regime(
+        &mut self, opp_rows: &[OpportunityRow], now_sec: i64, wall: &str, regime: MarketRegime,
+    ) -> Vec<ClosedOppTrade> {
+        let mut newly_closed = Vec::new();
+        self.roll_day(now_sec);
         let exit_prof = regime_exit_profile(regime);
 
         let row_map: HashMap<String, &OpportunityRow> = opp_rows
@@ -1548,6 +1636,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn paper_regime_uses_observed_adx_and_chop() {
+        let mut btc = sample_row("ELİT", 65.0, 1_000.0);
+        btc.symbol = "BTCTRY".into();
+        btc.chg_5m = Some(0.1);
+        let mut alt = sample_row("ELİT", 68.0, 1_000.0);
+        alt.chg_5m = Some(-0.1);
+        let snapshots = HashMap::from([(
+            btc.symbol.clone(),
+            crate::scanner::TechSnapshot {
+                atr14_pct: 1.,
+                adx14: 48.,
+                chop14: 31.,
+                ..Default::default()
+            },
+        )]);
+        let rows = [btc, alt];
+        assert_eq!(infer_market_regime(&rows).0, MarketRegime::Calm);
+        assert_eq!(infer_paper_market_regime(&rows, &snapshots).0, MarketRegime::Trend);
+    }
+
+    #[test]
     fn fractional_kelly_and_regime_sizing_behave_safely() {
         assert_eq!(
             fractional_kelly_size_try(10_000.0, 0.35, 1.0, 1.0, 0.1, 1.0, 250.0, 4_000.0),
@@ -1658,5 +1767,20 @@ pub(crate) mod tests {
         let s_full = pf.summary();
         assert_eq!(s_full.closed_trades.len(), MAX_CLOSED_TRADES_MEMORY);
         assert_eq!(s_full.closed_total, MAX_CLOSED_TRADES_MEMORY + 2);
+        assert_eq!(s_full.statistics_count, 200);
+        assert_eq!(s_full.wins, 200);
+        let expected = s_full.closed_trades.iter().take(200).map(|t| t.net_pnl_try).sum::<f64>();
+        assert_eq!(s_full.realized_pnl_try, expected);
+    }
+
+    #[test]
+    fn traded_day_rolls_over_at_turkey_midnight() {
+        let mut paper = PaperPortfolio::default();
+        paper.day_str.clear();
+        assert!(paper.roll_day(1_798_664_399));
+        let before = paper.day_str.clone();
+        assert!(!paper.roll_day(1_798_664_399));
+        assert!(paper.roll_day(1_798_664_400));
+        assert_ne!(paper.day_str, before);
     }
 }

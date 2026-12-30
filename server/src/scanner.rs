@@ -472,6 +472,8 @@ pub fn calib_h60_prob(raw: f64) -> f64 {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TechSnapshot {
+    #[serde(default)]
+    pub technical_close_ts: Option<i64>,
     // Identity & Time Context
     pub symbol: String,
     pub dir: String,
@@ -2684,7 +2686,13 @@ async fn analyze_candidate(client: Client, c: Candidate) -> Option<ScanRow> {
     let btc_ratio_1h_pct = r1h - c.btc.r1h;
     let btc_ratio_4h_pct = r4h - c.btc.r4h;
 
+    let technical_close_ts = kl.get(lc)
+        .and_then(|bar| bar.get(6))
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&ts| ts > 0 && ts <= now_epoch_ms())
+        .map(|ts| ts / 1000);
     let snapshot = TechSnapshot {
+        technical_close_ts,
         symbol: c.sym.clone(),
         dir: dir.to_string(),
         score,
@@ -3546,6 +3554,20 @@ pub async fn rich_snapshot_json(_symbol: &str) -> Option<String> {
     None
 }
 
+pub fn rotation_pick(
+    pool: &[String],
+    last_analyzed: &HashMap<String, i64>,
+    count: usize,
+) -> Vec<String> {
+    let mut v: Vec<&String> = pool.iter().collect();
+    v.sort_by(|a, b| {
+        let la = last_analyzed.get(*a).copied().unwrap_or(0);
+        let lb = last_analyzed.get(*b).copied().unwrap_or(0);
+        la.cmp(&lb).then_with(|| a.cmp(b))
+    });
+    v.into_iter().take(count).cloned().collect()
+}
+
 pub async fn run_scan(
     client: &Client,
     ws_tickers: &HashMap<String, WsTicker>,
@@ -3753,24 +3775,20 @@ pub async fn run_scan(
         }
     };
 
-    // Aday havuzu: 8 slot likidite/oynaklık (uyuyan majörler de kapsanır),
-    // 8 slot trend/fırsat. Böylece hem "şimdi trendde" coinler hem de taze
-    // pump'lar tam analize girer; tek boyutlu sıralama darboğazı kalkar.
-    const BASE_SLOTS: usize = 8;
-    const TOTAL_SLOTS: usize = 16;
-    let base_n = BASE_SLOTS.min(scored.len());
-    let mut picked: Vec<Candidate> = scored.drain(0..base_n).map(|(_, c)| c).collect();
-    scored.sort_by(|a, b| {
-        opp_score(&b.1)
-            .partial_cmp(&opp_score(&a.1))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    picked.extend(
-        scored
-            .into_iter()
-            .take(TOTAL_SLOTS.saturating_sub(picked.len()))
-            .map(|(_, c)| c),
-    );
+    // Match the desktop selection budget. Rotation broadens the rolling scan universe.
+    static LAST_ANALYZED: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    let mut picked: Vec<Candidate> = scored.drain(..8.min(scored.len())).map(|(_, c)| c).collect();
+    scored.sort_by(|a, b| opp_score(&b.1).total_cmp(&opp_score(&a.1)));
+    picked.extend(scored.drain(..6.min(scored.len())).map(|(_, c)| c));
+    {
+        let now = chrono::Utc::now().timestamp();
+        let mut last = LAST_ANALYZED.get_or_init(Default::default).lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pool: Vec<_> = scored.iter().map(|(_, c)| c.sym.clone()).collect();
+        let rotation = rotation_pick(&pool, &last, 2);
+        picked.extend(scored.into_iter().filter(|(_, c)| rotation.contains(&c.sym)).map(|(_, c)| c));
+        for c in &picked { last.insert(c.sym.clone(), now); }
+    }
     let candidates = picked;
 
     let lim = scan_acl()
@@ -4619,6 +4637,12 @@ mod tests {
     // ---------------- is_excluded_base ----------------
 
     /// Bilinen stablecoin/majör/kullanıcı hariçleri ve JUP istisnası doğru olmalı.
+    #[test]
+    fn rotation_uses_oldest_then_symbol() {
+        let pool = ["D","B","A","C"].map(String::from);
+        let last = HashMap::from([("D".into(), 13), ("B".into(), 14)]);
+        assert_eq!(rotation_pick(&pool, &last, 3), ["A","C","D"]);
+    }
     #[test]
     fn is_excluded_base_known_bases() {
         assert!(is_excluded_base("USDT"));

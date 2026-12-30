@@ -362,24 +362,27 @@ impl MasterBundle {
 
         let p_fast_riser = self.fast_riser.predict_proba(&x28).clamp(0.0, 1.0);
         let p_exit_rev = self.exit_reversal.predict_proba(&x28).clamp(0.0, 1.0);
-        let raw_up = self.up_15m.predict_proba(&x28).clamp(0.01, 0.99);
-        let raw_dn = self.dn_15m.predict_proba(&x28).clamp(0.01, 0.99);
-        let pred_ret_pct = self.ret_15m.predict_raw(&x28).clamp(-6.0, 6.0);
+        let model_up = self.up_15m.predict_proba(&x28);
+        let model_dn = self.dn_15m.predict_proba(&x28);
+        let model_ret = self.ret_15m.predict_raw(&x28);
         let rank_val = self.predict_top_ranker(&x28);
         let v6_stop_risk = crate::v6_gate::stop_risk_model().predict_proba(&x28[..24]);
         let meta_val = self.predict_meta_gate(
             p_fast_riser,
             p_exit_rev,
-            raw_up,
-            raw_dn,
-            pred_ret_pct,
+            model_up,
+            model_dn,
+            model_ret,
             rank_val,
             v6_stop_risk,
             snap.atr14_pct,
-            snap.spread_pct.unwrap_or(0.12),
+            snap.spread_pct.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
             snap.market_breadth_up_pct,
         );
 
+        let raw_up = model_up.clamp(0.01, 0.99);
+        let raw_dn = model_dn.clamp(0.01, 0.99);
+        let pred_ret_pct = model_ret.clamp(-6.0, 6.0);
         let raw_flat = (1.0 - 0.55 * (raw_up + raw_dn)).clamp(0.10, 0.85);
         let sum = raw_up + raw_dn + raw_flat;
         let p_up = raw_up / sum;
@@ -393,8 +396,8 @@ impl MasterBundle {
         };
         let gate_label = if p_up >= 0.45 && p_fast_riser >= 0.48 && p_dn <= 0.30 {
             "ALIM"
-        } else if p_dn >= 0.42 || p_exit_rev >= 0.55 {
-            "RİSK"
+        } else if p_dn >= 0.46 || p_exit_rev >= 0.62 {
+            "DÜŞÜŞ"
         } else {
             "NÖTR"
         };
@@ -437,9 +440,46 @@ pub fn bundle() -> &'static MasterBundle {
     B.get_or_init(MasterBundle::from_embedded)
 }
 
+pub(crate) fn compare_challenger(snap:&crate::scanner::TechSnapshot, up:f64, prob:f64) -> Option<serde_json::Value> {
+    let g = bundle();
+    let dna = g.dna_for(&snap.symbol);
+    let x = extract_28_with_dna(snap,up,prob,&dna);
+    let active = [g.fast_riser.predict_proba(&x),g.exit_reversal.predict_proba(&x),
+        g.up_15m.predict_proba(&x),g.dn_15m.predict_proba(&x),g.ret_15m.predict_raw(&x)];
+    crate::ml_challenger::compare(&x,active)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_platform_forecast_fixture() {
+        let mut snap = crate::scanner::TechSnapshot::default();
+        snap.symbol = "HOMETRY".to_string();
+        snap.last_close = 0.469;
+        snap.score = 72;
+        snap.ch24 = 6.5;
+        snap.rsi14 = 64.;
+        snap.adx14 = 31.;
+        snap.vol_zscore_20 = 2.4;
+        snap.quote_vol_24h_try = 45_000_000.;
+        snap.atr14_pct = 0.65;
+        snap.dist_ema = 1.8;
+        snap.taker_buy_pct_last = 58.;
+        let sr = crate::v6_gate::compute_opportunity_score(&snap, 1.2, 62.).stop_risk_prob;
+        let forecast = bundle().predict_15m_from_snapshot(&snap, 1.2, 62.);
+        let output = [sr, forecast.p_fast_riser, forecast.pred_ret_pct, forecast.p_up, forecast.p_dn,
+            forecast.p_exit_rev, forecast.rank_score.unwrap(), forecast.meta_prob.unwrap()];
+        // Golden output from the Windows runtime with the 30 December package.
+        let expected = [0.11744685545462542, 0.13097370280225934, -0.12217220561827084,
+            0.19609839140831942, 0.28083115458020586, 0.2297449059283366,
+            -0.009265643802539848, 0.33103759168172886];
+        for (actual, target) in output.iter().zip(expected) {
+            assert!((actual - target).abs() < 1e-10);
+        }
+        println!("ML_PARITY {output:?}");
+    }
 
     #[test]
     fn embedded_master_models_load_and_predict() {

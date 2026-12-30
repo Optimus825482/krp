@@ -233,6 +233,9 @@ export const useAppStore = create<AppStore>((set) => ({
             total_equity_try: totalEquityTry,
             total_pnl_try: totalPnlTry,
             total_pnl_pct: totalPnlPct,
+            unrealized_pnl_try: paper.unrealized_pnl_try == null
+              ? undefined
+              : paper.unrealized_pnl_try + (openValueTry - paper.open_value_try),
             open_positions: openPositions,
           },
         },

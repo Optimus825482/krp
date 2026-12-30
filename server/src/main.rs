@@ -10,8 +10,10 @@ mod market;
 mod v4;
 mod live_v4;
 mod ml;
+mod ml_challenger;
 mod opportunity;
 mod paper;
+mod paper_shadow;
 mod rotation_api;
 mod reports;
 mod scanner;
@@ -162,6 +164,7 @@ async fn api_health(State(st): State<ServerState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
         "service": "crypto-scanner-pro-web",
+        "stop_risk_version": v6_gate::stop_risk_model().version,
         "db_connected": st.rt.pool.is_some(),
         "db_error": st.rt.db_error,
     }))

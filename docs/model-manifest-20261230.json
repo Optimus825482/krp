@@ -1,0 +1,22 @@
+{
+  "challenger/master_15m_dn.json": "a771f6cf3b4a26049caa9285a6d5a1fd73f91bb4a72d1dff9a5f611822a2bdf6",
+  "challenger/master_15m_ret.json": "c8cc33e4ff0153f3b87a1f64ea2978e1b0131cd3bb37b0e4a7397d558c04716e",
+  "challenger/master_15m_up.json": "3c2fb9a93499d253562ad2b443fa26453e47e17e1c396bfde1028a4234f1f963",
+  "challenger/master_exit_reversal.json": "00571a1b75029ea6f65319286b8231d162e2e1568c3c1b65bebea34ade44c3c6",
+  "challenger/master_fast_riser.json": "ec9820fdbeda41d586ddc09d4900cc08965c114c55a8a85d471cc0672bca96d8",
+  "challenger/v6_big_move_compact.json": "8837378ba368833e7de7c44c135dafd5de8d106f6b1cdc45f6894eeb9630148f",
+  "challenger/v6_stop_risk_compact.json": "d36d4ed279fe8531be120d5a6593422a48295dfad42212c5983c79bd484d6210",
+  "challenger/v6_triple_barrier_compact.json": "a08c74a2e5c3a5540c5e32488c5cf428acc159bf09e9f606df094a5ceafa89bb",
+  "master_15m_dn.json": "4ab23e190409d7da51af9c2454806611c0d95ca90882cfff8ada72d1c052ddc9",
+  "master_15m_ret.json": "f56cb26ad8cd6dc62188e7e432a1b4c90e066de25db1c686c86373dae547c088",
+  "master_15m_up.json": "6ccb18a891e92781182721d1fabb19e29e45dcf33bcb204e8505ee46a2564f3f",
+  "master_exit_reversal.json": "b617866a182bf052b76fdf5fe775ed40e15bed196166cb80042e6841a926dcba",
+  "master_fast_riser.json": "a6e73e99f65782c52fc4378e540d4d4e32aa2744aa9abb4dd9605e6952019db4",
+  "master_meta_gate.json": "0fcb56962aa1b39348fc0bd9cc17f4d985747f799bfe87bf52dfeb1d5ef84075",
+  "master_models_meta.json": "b81f84e165af9ba00927bed1796988ef39a3d0c484d2959cd9e66ffc2c1bf3ae",
+  "master_top_ranker.json": "e952f3d890538f6bef9ba19c64ce7bbb6ebfccd44b018f51e51ed9346b6c49af",
+  "symbol_dna_profiles.json": "71532e0fcd7b6b1b56d6ed5ebe9832bf5a8d7a6a98ce210105a1a68226fcf2ed",
+  "v6_big_move_compact.json": "be3a0755b1a4dfaad0edd2cd56d0763c3dfc04e80b4be8c62f28a379d24355b8",
+  "v6_stop_risk_compact.json": "ece802be8e3868ef59f9fa9a5ed0d23c958cbe9073fd20c23277a73104135e8f",
+  "v6_triple_barrier_compact.json": "346a3d30e1b82f89fd0fe19660185765aa74f252f13d6f1d0e9041eb0dcde44a"
+}

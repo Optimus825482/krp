@@ -1,5 +1,5 @@
 //! Sub-millisecond Rust evaluator for V6 compact LightGBM models:
-//! - `assets/v6_stop_risk_compact.json` (24 live features, blind OOS AUC 0.8001)
+//! - `assets/v6_stop_risk_compact.json` (24 live features, scan-walk-20261230)
 //! - `assets/v6_big_move_compact.json` (24 live features, blind OOS AUC 0.6133)
 //! - `assets/v6_triple_barrier_compact.json` (24 live features, blind OOS AUC 0.6493)
 
@@ -345,8 +345,8 @@ mod tests {
         assert_eq!(bm.features.len(), 24);
         assert_eq!(sr.feature_schema_hash, bm.feature_schema_hash);
 
-        assert!((sr.predict_proba(&x1) - 0.0531872030).abs() < 1e-6);
-        assert!((sr.predict_proba(&x2) - 0.0682984196).abs() < 1e-6);
+        assert!((sr.predict_proba(&x1) - 0.0557716477597848).abs() < 1e-6);
+        assert!((sr.predict_proba(&x2) - 0.07223241270175994).abs() < 1e-6);
         assert!((bm.predict_proba(&x1) - 0.1596811046).abs() < 1e-6);
         assert!((bm.predict_proba(&x2) - 0.1445108898).abs() < 1e-6);
         let tb = triple_barrier_model();

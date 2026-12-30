@@ -425,7 +425,8 @@ export function App() {
       )}
       <main
         className={`flex-1 w-full min-w-0 mx-auto p-3 pb-24 lg:pb-12 ${
-          tab === 'tr' ? 'max-w-[1600px]' : 'max-w-7xl'
+          tab === 'paper' || tab === 'opp' || tab === 'symbols' ? 'max-w-none lg:px-4' :
+            tab === 'tr' ? 'max-w-[1600px]' : 'max-w-7xl'
         }`}
       >
         <Suspense

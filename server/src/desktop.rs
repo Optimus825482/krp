@@ -158,13 +158,7 @@ pub async fn status(State(st): State<ServerState>) -> Json<Value> {
         .binance_tr_api_key
         .trim()
         .is_empty();
-    let count = rt
-        .last_all_prices
-        .read()
-        .await
-        .keys()
-        .filter(|s| s.ends_with("TRY"))
-        .count();
+    let count = rt.tr_symbols.read().await.len();
     let s = rt.desk.state.read().await;
     Json(
         json!({"seconds":s.seconds,"paused":s.paused,"running":s.running||s.manual,"round":s.round,
@@ -292,13 +286,15 @@ fn flag_mom_features(
 pub async fn symbols(State(st): State<ServerState>) -> Json<Value> {
     let rt = &st.rt;
     let now = chrono::Utc::now().timestamp();
+    let listed = rt.tr_symbols.read().await.clone();
     let prices = rt.last_all_prices.read().await;
     let hist = rt.mom_hist.read().await;
     let snaps = rt.last_all_snapshots.read().await;
     let stamps = rt.last_all_snapshots_at.read().await;
     let rules = rt.desk.rules.read().await;
     let mut rows = Vec::new();
-    for (sym, px) in prices.iter().filter(|(k, _)| k.ends_with("TRY")) {
+    for sym in &listed {
+        let px = prices.get(sym).copied().unwrap_or_default();
         let changes = [60, 180, 300, 900, 3600]
             .map(|win| hist.get(sym).and_then(|q| window_change_pct(q, now, win)));
         let flag = hist.get(sym).and_then(|q| flag_mom_features(q, now));

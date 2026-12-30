@@ -3,7 +3,7 @@ use crate::{
     market::AppRuntime,
     paper::{
         ClosedOppTrade, EntryGateConfig, MarketRegime, OpenOppPosition, OpportunityRow,
-        PaperPortfolio,
+        PaperDiagnostics, PaperPortfolio,
     },
 };
 use chrono::Utc;
@@ -85,36 +85,111 @@ fn eligible(r: &OpportunityRow, c: &EntryGateConfig, panic: bool) -> bool {
         && r.symbol.ends_with("TRY")
         && !crate::scanner::is_banned_symbol(&r.symbol)
 }
-pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) {
-    let panic = matches!(
+pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
+    let real_panic = matches!(
         crate::paper::infer_market_regime(rows).0,
         MarketRegime::Panic
     );
+    let regime = {
+        let snapshots = rt.last_all_snapshots.read().await;
+        crate::paper::infer_paper_market_regime(rows, &snapshots).0
+    };
+    let panic = matches!(regime, MarketRegime::Panic);
     let times = rt.last_all_snapshots_at.read().await;
-    let pf = rt.paper.read().await;
+    let mut pf = rt.paper.write().await;
     let auto = rt.real_auto.read().await;
     let mut watches = rt.watches.lock().await;
     let start = Utc::now().timestamp_millis();
-    for (real, on, generation, c) in [
-        (false, pf.enabled, pf.generation, &pf.entry_cfg),
-        (true, auto.enabled, auto.generation, &auto.entry_cfg),
-    ] {
-        if on {
-            for row in rows.iter().filter(|r| {
-                eligible(r, c, panic)
-                    && times
-                        .get(&r.symbol)
-                        .or_else(|| times.get(&crate::binance_tr::to_tr_symbol(&r.symbol)))
-                        .is_some_and(|ts| (0..=60).contains(&(start / 1000 - ts)))
-            }) {
-                watches.push(Watch {
-                    real,
-                    row: row.clone(),
-                    generation,
-                    start,
-                });
-            }
+    let now = start / 1000;
+    let mut diagnostics = PaperDiagnostics {
+        scan_ts: now,
+        candidates: rows.len(),
+        opened: 0,
+        pending_v4: 0,
+        regime: regime.label_tr().to_owned(),
+        first_reasons: Default::default(),
+        example: None,
+    };
+    if rows.is_empty() {
+        diagnostics.count("EMPTY_SCAN");
+    }
+    let mut real_watches = Vec::new();
+    for row in rows {
+        let snapshot_age = times
+            .get(&row.symbol)
+            .or_else(|| times.get(&crate::binance_tr::to_tr_symbol(&row.symbol)))
+            .map(|ts| now - ts);
+        let paper_fresh = snapshot_age.is_some_and(|age| (0..=180).contains(&age));
+        let paper_rejected = paper_filter_reason(row, &pf.entry_cfg, panic);
+        let reason = if !pf.enabled {
+            "DISABLED"
+        } else if !paper_fresh {
+            "STALE_SNAPSHOT"
+        } else {
+            paper_rejected
+                .or_else(|| pf.entry_block(&row.symbol, now))
+                .unwrap_or("V4_WATCH")
+        };
+        diagnostics.count(reason);
+        if diagnostics.example.is_none() {
+            diagnostics.example = Some((row.symbol.clone(), reason.to_owned()));
         }
+        if pf.enabled && paper_fresh && paper_rejected.is_none() {
+            watches.push(Watch {
+                real: false,
+                row: row.clone(),
+                generation: pf.generation,
+                start,
+            });
+        }
+        if auto.enabled
+            && snapshot_age.is_some_and(|age| (0..=60).contains(&age))
+            && eligible(row, &auto.entry_cfg, real_panic)
+        {
+            real_watches.push(Watch {
+                real: true,
+                row: row.clone(),
+                generation: auto.generation,
+                start,
+            });
+        }
+    }
+    diagnostics.pending_v4 = watches
+        .iter()
+        .filter(|w| !w.real && w.generation == pf.generation && w.valid(start))
+        .count();
+    watches.extend(real_watches);
+    pf.diagnostics = Some(diagnostics);
+    regime
+}
+
+fn paper_filter_reason(
+    row: &OpportunityRow,
+    config: &EntryGateConfig,
+    panic: bool,
+) -> Option<&'static str> {
+    if eligible(row, config, panic) {
+        return None;
+    }
+    if crate::scanner::is_banned_symbol(&row.symbol) {
+        Some("BANNED_SYMBOL")
+    } else if !row.v6_allow {
+        Some("NOT_ALLOWED")
+    } else if row.last_price < 0.02 || !row.last_price.is_finite() {
+        Some("PRICE")
+    } else if panic && row.final_score < config.min_score + 8. {
+        Some("PANIC_SCORE_MARGIN")
+    } else if row.stop_risk_prob > 0.16 || row.stop_risk_prob > config.max_stop_risk {
+        Some("STOP_RISK")
+    } else if row.short_liq_usdt > config.max_climax_liq_usdt {
+        Some("CLIMAX_LIQ")
+    } else if row
+        .spread_pct
+        .is_none_or(|spread| !(0.0..=config.max_spread_pct).contains(&spread))
+    {
+        Some("SPREAD")
+    } else {
+        Some("V4_FILTER")
     }
 }
 
@@ -126,25 +201,28 @@ impl PaperPortfolio {
             if !p.entry_reason.starts_with("V4 ") {
                 continue;
             }
-            let Some(b) = books.get(&p.symbol) else {
+            let Some(b) = books.get(&p.symbol).filter(|b| b.bid_qty >= p.qty) else {
+                "Satış kotasyonu bekleniyor".clone_into(&mut p.last_exit_label);
                 continue;
             };
-            if b.bid_qty < p.qty {
-                continue;
-            }
             p.live_price = b.bid;
             if b.bid > p.peak_price {
                 p.peak_price = b.bid;
                 p.peak_ts = now;
             }
             let net = |price: f64| (price * p.qty * 0.999 / p.invested_try - 1.) * 100.;
-            let Some((half, reason)) = exit(
-                net(b.bid),
-                net(p.peak_price),
-                now - p.entry_ts,
-                p.partial_tp_done,
-            ) else {
+            let pnl = net(b.bid);
+            p.last_exit_label = format!("V4 net {pnl:+.2}%");
+            let Some((half, reason)) =
+                exit(pnl, net(p.peak_price), now - p.entry_ts, p.partial_tp_done)
+            else {
                 continue;
+            };
+            let reason = match reason {
+                "V4 stop" => "V4 net stop",
+                "V4 iz süren stop" => "V4 iz süren çıkış",
+                "V4 yarım satış" => "V4 net %1 · yarım satış",
+                _ => reason,
             };
             let trade = if half {
                 self.partial_close_half_idx(i, now, wall, reason, 0., 0.)
@@ -157,24 +235,36 @@ impl PaperPortfolio {
         }
         closed
     }
+    fn entry_block(&self, symbol: &str, now: i64) -> Option<&'static str> {
+        if !self.enabled || self.load_failed {
+            Some("DISABLED")
+        } else if crate::scanner::is_banned_symbol(symbol) {
+            Some("BANNED_SYMBOL")
+        } else if self.daily_pnl_pct() <= crate::paper::DAILY_DRAWDOWN_LIMIT_PCT {
+            Some("DAILY_LIMIT")
+        } else if self.open_positions.len() >= crate::paper::MAX_OPEN_POSITIONS {
+            Some("OPEN_LIMIT")
+        } else if self.open_positions.iter().any(|p| p.symbol == symbol) {
+            Some("OPEN_POSITION")
+        } else if self
+            .cooldowns
+            .get(symbol)
+            .is_some_and(|t| now.saturating_sub(*t) < crate::paper::SYMBOL_COOLDOWN_SEC)
+        {
+            Some("COOLDOWN")
+        } else if allocation(self.cash_try, self.alloc_pct) < 250. {
+            Some("BELOW_MIN_SIZE")
+        } else {
+            None
+        }
+    }
+
     fn open_v4(&mut self, row: &OpportunityRow, b: &Book, now: i64, wall: &str) -> bool {
         let amount = allocation(self.cash_try, self.alloc_pct);
-        if !self.enabled
-            || crate::scanner::is_banned_symbol(&row.symbol)
-            || self.load_failed
-            || self.open_positions.len() >= crate::paper::MAX_OPEN_POSITIONS
-            || self.daily_pnl_pct() <= crate::paper::DAILY_DRAWDOWN_LIMIT_PCT
-            || amount < 250.
-            || !b.liquid(amount, &self.entry_cfg)
-            || self.open_positions.iter().any(|p| p.symbol == row.symbol)
-            || self
-                .cooldowns
-                .get(&row.symbol)
-                .is_some_and(|t| now - *t < crate::paper::SYMBOL_COOLDOWN_SEC)
-        {
+        if self.entry_block(&row.symbol, now).is_some() || !b.liquid(amount, &self.entry_cfg) {
             return false;
         }
-        let fee = amount * 0.001;
+        let fee = amount * crate::paper::COMMISSION_RATE;
         let pos = OpenOppPosition {
             id: self.next_id,
             symbol: row.symbol.clone(),
@@ -194,10 +284,16 @@ impl PaperPortfolio {
             hard_stop_pct: 2.,
             partial_tp_done: false,
             be_floor_price: 0.,
-            entry_reason: "V4 tarama ve derinlik".into(),
+            entry_reason: format!(
+                "V4 tarama ve derinlik · Skor {:.0} · ML15 {:+.2}%",
+                row.final_score, row.pred_15m_pct
+            ),
             size_reason: format!("Serbest TRY %{}", self.alloc_pct),
             last_exit_score: 0.,
-            last_exit_label: "V4".into(),
+            last_exit_label: format!(
+                "V4 net {:+.2}%",
+                (b.bid / b.ask * (1. - crate::paper::COMMISSION_RATE).powi(2) - 1.) * 100.
+            ),
         };
         self.next_id += 1;
         self.cash_try -= amount;
@@ -264,6 +360,16 @@ pub async fn run(rt: Arc<AppRuntime>) {
                 symbols.insert(w.row.symbol.clone());
             }
         }
+        {
+            let paper = rt.paper.read().await;
+            symbols.extend(
+                paper
+                    .shadow
+                    .symbols()
+                    .take(24usize.saturating_sub(symbols.len()))
+                    .map(str::to_owned),
+            );
+        }
         let mut jobs = tokio::task::JoinSet::new();
         for s in symbols {
             let client = rt.client.clone();
@@ -286,12 +392,19 @@ pub async fn run(rt: Arc<AppRuntime>) {
                 .to_string();
             books.retain(|_, b| (0..=12000).contains(&(now.timestamp_millis() - b.ts)));
             let mut next = pf.clone();
+            let mut changed = next.roll_day(now.timestamp());
             let closed = next.mark_v4(&books, now.timestamp(), &wall);
-            let mut changed = !closed.is_empty()
+            changed |= !closed.is_empty()
                 || next
                     .open_positions
                     .iter()
-                    .any(|p| p.entry_reason.starts_with("V4 ") && books.contains_key(&p.symbol));
+                    .zip(&pf.open_positions)
+                    .any(|(p, old)| {
+                        p.live_price != old.live_price || p.last_exit_label != old.last_exit_label
+                    });
+            changed |= next.shadow.advance(&books, now.timestamp());
+            let mut opened_count = 0;
+            let mut paper_reasons = std::collections::BTreeMap::new();
             watches.retain_mut(|w| {
                 let (enabled, g, c) = if w.real {
                     (auto.enabled, auto.generation, &auto.entry_cfg)
@@ -302,20 +415,49 @@ pub async fn run(rt: Arc<AppRuntime>) {
                     return false;
                 }
                 let Some(&b) = books.get(&w.row.symbol) else {
+                    if !w.real {
+                        paper_reasons.insert(w.row.symbol.clone(), "QUOTE_WAIT");
+                    }
                     return true;
                 };
                 if !w.trigger(b, c) {
+                    if !w.real {
+                        paper_reasons.insert(w.row.symbol.clone(), "DEPTH_OR_EDGE_WAIT");
+                    }
                     return true;
                 }
                 if w.real {
                     entries.push((w.clone(), b));
                     return false;
                 }
+                changed |= next.shadow.observe(&w.row.symbol, &b, now.timestamp());
                 let opened = next.open_v4(&w.row, &b, now.timestamp(), &wall);
                 changed |= opened;
+                opened_count += usize::from(opened);
+                let reason = if opened {
+                    "OPENED"
+                } else {
+                    next.entry_block(&w.row.symbol, now.timestamp())
+                        .unwrap_or("DEPTH_OR_EDGE_WAIT")
+                };
+                paper_reasons.insert(w.row.symbol.clone(), reason);
                 !opened
             });
-            rt.watches.lock().await.extend(watches);
+            let pending_v4 = {
+                let mut queue = rt.watches.lock().await;
+                queue.extend(watches);
+                queue
+                    .iter()
+                    .filter(|w| !w.real && w.generation == next.generation)
+                    .count()
+            };
+            if let Some(diagnostics) = &mut next.diagnostics {
+                diagnostics.opened += opened_count;
+                diagnostics.pending_v4 = pending_v4;
+                if let Some((symbol, reason)) = paper_reasons.into_iter().next() {
+                    diagnostics.example = Some((symbol, reason.to_owned()));
+                }
+            }
             if changed {
                 match pf
                     .commit_candidate(rt.pool.as_ref(), next, &closed, false)
@@ -333,6 +475,8 @@ pub async fn run(rt: Arc<AppRuntime>) {
                     }
                     Err(e) => tracing::error!("V4 Paper kayıt hatası {e}"),
                 }
+            } else {
+                pf.diagnostics = next.diagnostics;
             }
         }
         let _ = tx.try_send(entries);
@@ -430,22 +574,59 @@ mod tests {
         assert!(pf.open_v4(&r, &book(0, 100.), 1001, ""));
         assert_eq!(pf.cash_try, 2500.);
         let mark = |x| Books::from([(r.symbol.clone(), book(0, x))]);
+        assert!(pf.mark_v4(&Books::new(), 1002, "").is_empty());
+        assert_eq!(
+            pf.open_positions[1].last_exit_label,
+            "Satış kotasyonu bekleniyor"
+        );
         assert!(pf.mark_v4(&mark(101.), 1002, "").is_empty());
+        assert!(pf.open_positions[1].last_exit_label.starts_with("V4 net +"));
         assert!(pf.mark_v4(&mark(101.5), 1003, "")[0].is_partial);
-        assert_eq!(pf.summary().wins, 0);
+        assert_eq!(pf.summary().wins, 1);
         assert!(pf.mark_v4(&mark(102.5), 1004, "").is_empty());
         assert!(!pf.mark_v4(&mark(101.4), 1005, "")[0].is_partial);
-        assert_eq!(pf.summary().wins, 1);
+        assert_eq!(pf.summary().wins, 2);
         assert!(!pf.open_v4(&r, &book(0, 100.), 1304, ""));
         assert!(pf.open_v4(&r, &book(0, 100.), 1305, ""));
         assert_eq!(exit(1., 1., 3600, false), Some((false, "V4 süre")));
         assert_eq!(exit(-2., 1., 1, false), Some((false, "V4 stop")));
+    }
+
+    #[test]
+    fn shadow_observes_rejected_size_and_closes_without_touching_paper() {
+        let mut pf = PaperPortfolio::default();
+        let r = row();
+        let first = Book {
+            bid_qty: 20.,
+            ask_qty: 20.,
+            ..book(1_000_001, 100.)
+        };
+        assert!(!pf.open_v4(&r, &first, 1000, ""));
+        assert!(pf.shadow.observe(&r.symbol, &first, 1000));
+        assert!(!pf.shadow.observe(&r.symbol, &first, 1000));
+        assert!(pf.shadow.advance(
+            &Books::from([(r.symbol.clone(), book(1_001_001, 101.5))]),
+            1001
+        ));
+        assert_eq!(pf.shadow.summary().open, 1);
+        assert_eq!(pf.shadow.summary().closed, 0);
+        assert!(pf.shadow.advance(
+            &Books::from([(r.symbol.clone(), book(1_002_001, 97.))]),
+            1002
+        ));
+        assert_eq!(pf.shadow.summary().open, 0);
+        assert_eq!(pf.shadow.summary().closed, 1);
+        assert!(pf.shadow.summary().last_net_pct.unwrap() < 0.);
+        assert_eq!(pf.cash_try, 10_000.);
+        assert_eq!(pf.summary().statistics_count, 0);
+        assert!(pf.closed_trades.is_empty());
     }
     #[sqlx::test]
     #[ignore = "requires disposable PostgreSQL"]
     async fn allocation_restart(pool: sqlx::PgPool) {
         let mut p = PaperPortfolio::default();
         let mut next = p.clone();
+        assert!(next.shadow.observe("BTCTRY", &book(1000, 100.), 1));
         next.alloc_pct = 33.5;
         next.entry_cfg.min_score = 43.;
         assert!(next.open_v4(&row(), &book(0, 100.), 1000, ""));
@@ -453,8 +634,10 @@ mod tests {
             .await
             .unwrap();
         let mut q = PaperPortfolio::load_from_db(Some(&pool)).await;
+        assert_eq!(q.shadow.summary().open, 1);
         assert_eq!(q.open_positions[0].invested_try, 3350.);
         q.reset_10k();
+        assert_eq!(q.shadow.summary().open, 0);
         assert_eq!(q.alloc_pct, 33.5);
         assert_eq!(q.entry_cfg.min_score, 43.);
         assert_eq!(

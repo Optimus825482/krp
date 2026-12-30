@@ -11,7 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -136,6 +136,7 @@ pub struct AppRuntime {
     pub enc_key: String,
     pub client: reqwest::Client,
     pub liq_state: SharedLiqState,
+    pub tr_symbols: RwLock<Vec<String>>,
     pub last_all_prices: RwLock<HashMap<String, f64>>,
     pub last_all_snapshots: RwLock<HashMap<String, TechSnapshot>>,
     pub last_all_snapshots_at: RwLock<HashMap<String, i64>>,
@@ -199,6 +200,7 @@ impl AppRuntime {
             enc_key,
             client,
             liq_state,
+            tr_symbols: RwLock::default(),
             last_all_prices: RwLock::new(HashMap::new()),
             last_all_snapshots: RwLock::new(HashMap::new()),
             last_all_snapshots_at: RwLock::new(HashMap::new()),
@@ -948,6 +950,21 @@ struct WsPricesMsg {
     prices: HashMap<String, f64>,
 }
 
+// Same five-second sampling and two-hour horizon as the Windows momentum history.
+fn sample_prices(history: &mut HashMap<String, VecDeque<(i64, f64)>>,
+                 prices: &HashMap<String, f64>, now: i64) {
+    for (symbol, &price) in prices {
+        if !price.is_finite() || price <= 0. { continue; }
+        let q = history.entry(symbol.clone()).or_default();
+        if q.back().is_none_or(|&(ts, _)| now - ts >= 5) {
+            q.push_back((now, price));
+        }
+        while q.front().is_some_and(|&(ts, _)| now - ts > 7200) {
+            q.pop_front();
+        }
+    }
+}
+
 pub fn spawn_live_price_ws(rt: Arc<AppRuntime>) {
     tokio::spawn(async move {
         let urls = [
@@ -996,6 +1013,10 @@ pub fn spawn_live_price_ws(rt: Arc<AppRuntime>) {
                                     }
                                 }
 
+                                if !try_updates.is_empty() {
+                                    let mut history = rt.mom_hist.write().await;
+                                    sample_prices(&mut history, &try_updates, chrono::Utc::now().timestamp());
+                                }
                                 if !try_updates.is_empty()
                                     && last_broadcast.elapsed().as_millis() >= 1500
                                 {
@@ -1101,13 +1122,7 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
 
     {
         let mut mh = rt.mom_hist.write().await;
-        for (sym, px) in &all_prices {
-            let dq = mh.entry(sym.clone()).or_default();
-            dq.push_back((now_sec, *px));
-            while matches!(dq.front(), Some((ts, _)) if now_sec - *ts > 3660) {
-                dq.pop_front();
-            }
-        }
+        sample_prices(&mut mh, &all_prices, now_sec);
     }
 
     let mom_map: HashMap<String, (f64, f64)> = {
@@ -1124,10 +1139,21 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
     match scanner::run_scan(&rt.client, &ws_tickers, &mom_map).await {
         Ok(out) => {
             rt.desk.state.write().await.count(&out.ui_rows);
+            let listed = fetch_all_try_symbols(&rt.client).await;
+            let mut universe = rt.tr_symbols.write().await;
+            if !listed.is_empty() {
+                *universe = listed;
+            } else if universe.is_empty() {
+                // Keep the desk usable during a cold start without a TR listing response.
+                universe.extend(all_prices.keys().cloned());
+                universe.sort();
+            }
+            drop(universe);
+            let arrived = chrono::Utc::now().timestamp();
             let mut snaps_g = rt.last_all_snapshots.write().await;
             let mut ts_g = rt.last_all_snapshots_at.write().await;
             for s in out.all_snapshots {
-                ts_g.insert(s.symbol.clone(), now_sec);
+                ts_g.insert(s.symbol.clone(), arrived);
                 snaps_g.insert(s.symbol.clone(), s);
             }
         }
@@ -1136,15 +1162,18 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         }
     }
 
+    let now_sec = chrono::Utc::now().timestamp();
     const MAX_SNAPSHOT_AGE_SEC: i64 = 180;
     let fresh_snaps: Vec<TechSnapshot> = {
         let snaps_g = rt.last_all_snapshots.read().await;
         let ts_g = rt.last_all_snapshots_at.read().await;
         snaps_g
             .iter()
-            .filter(|(sym, _)| {
-                !scanner::is_banned_symbol(sym) && ts_g.get(*sym)
-                    .map(|&ts| ts > 0 && now_sec.saturating_sub(ts) <= MAX_SNAPSHOT_AGE_SEC)
+            .filter(|(sym, snap)| {
+                !scanner::is_banned_symbol(sym)
+                    && snap.technical_close_ts.is_none_or(|t| t > 0 && (0..=480).contains(&(now_sec-t)))
+                    && ts_g.get(*sym)
+                    .map(|&ts| ts > 0 && (0..=MAX_SNAPSHOT_AGE_SEC).contains(&(now_sec-ts)))
                     .unwrap_or(false)
             })
             .map(|(_, s)| s.clone())
@@ -1168,14 +1197,14 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
     let mut rows = opportunity::evaluate_batch(&fresh_snaps, &mom_snapshot, &liq_summary.per_symbol_5m);
     opportunity::attach_m1_candles(&rt.client, &mut rows, &mom_snapshot, now_sec).await;
 
-    crate::v4::arm(rt, &rows).await;
+    let paper_regime = crate::v4::arm(rt, &rows).await;
     let paper_dto = {
         let mut pf = rt.paper.write().await;
         if pf.load_failed {
             *pf = PaperPortfolio::load_from_db(rt.pool.as_ref()).await;
         }
         let mut next = pf.clone();
-        let closed = next.tick(&rows, now_sec, &wall);
+        let closed = next.tick_in_regime(&rows, now_sec, &wall, paper_regime);
         if let Err(e) = pf.commit_candidate(rt.pool.as_ref(), next, &closed, false).await {
             tracing::error!("Paper işlemleri kaydedilemedi, önceki durum korunuyor: {e}");
         }
@@ -1212,18 +1241,26 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         for r in rows.iter().take(12) {
             let prev = f_guard.get(&r.symbol).copied().unwrap_or(0);
             if now_sec - prev >= 180 {
-                f_guard.insert(r.symbol.clone(), now_sec);
-                let _ = sqlx::query(
-                    "INSERT INTO ml_forecasts_15m (symbol, entry_price, pred_15m_pct, pred_up, pred_dn, target_at)
-                     VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '15 minutes')",
+                let comparison = fresh_snaps.iter().find(|s| s.symbol == r.symbol).and_then(|snap| {
+                    let (up,prob) = opportunity::resolve_h60(snap,r.chg_5m);
+                    crate::ml::compare_challenger(snap,up,prob)
+                });
+                let result = sqlx::query(
+                    "INSERT INTO ml_forecasts_15m (symbol, entry_price, pred_15m_pct, pred_up, pred_dn, target_at, comparison)
+                     VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '15 minutes', $6)",
                 )
                 .bind(&r.symbol)
                 .bind(r.last_price)
                 .bind(r.pred_15m_pct)
                 .bind(r.pred_15m_up)
                 .bind(r.pred_15m_dn)
+                .bind(comparison)
                 .execute(pool)
                 .await;
+                match result {
+                    Ok(_) => { f_guard.insert(r.symbol.clone(), now_sec); }
+                    Err(error) => tracing::warn!("ML tahmini kaydedilemedi: {error}"),
+                }
             }
         }
         drop(f_guard);
@@ -1443,40 +1480,14 @@ pub async fn fetch_klines(
 }
 
 pub async fn fetch_all_try_symbols(client: &reqwest::Client) -> Vec<String> {
-    static CACHE: OnceLock<RwLock<(i64, Vec<String>)>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new((0, Vec::new())));
-    let now = chrono::Utc::now().timestamp();
-    {
-        let g = cache.read().await;
-        if !g.1.is_empty() && now - g.0 < 600 {
-            return g.1.clone();
-        }
-    }
-
-    #[derive(Deserialize)]
-    struct PriceItem {
-        symbol: String,
-    }
-    if let Ok(resp) = client
-        .get("https://api.binance.com/api/v3/ticker/price")
-        .send()
-        .await
-    {
-        if let Ok(items) = resp.json::<Vec<PriceItem>>().await {
-            let mut syms: Vec<String> = items
-                .into_iter()
-                .map(|p| p.symbol)
-                .filter(|s| s.ends_with("TRY"))
-                .collect();
-            syms.sort();
-            syms.dedup();
-            if !syms.is_empty() {
-                *cache.write().await = (now, syms.clone());
-                return syms;
-            }
-        }
-    }
-    cache.read().await.1.clone()
+    let Some(markets) = crate::binance_tr::get_tr_try_global_set(client).await else {
+        return Vec::new();
+    };
+    let mut symbols: Vec<_> = markets.iter()
+        .filter_map(|pair| pair.strip_suffix("USDT").map(|base| format!("{base}TRY")))
+        .collect();
+    symbols.sort();
+    symbols
 }
 
 #[cfg(test)]
@@ -1486,6 +1497,18 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+
+    #[test]
+    fn desktop_momentum_cadence_preserves_order_and_ttl() {
+        let mut history = std::collections::HashMap::new();
+        let prices = std::collections::HashMap::from([("ABCTRY".to_string(), 12.)]);
+        for now in [100, 101, 105, 103, 7300] {
+            super::sample_prices(&mut history, &prices, now);
+        }
+        assert_eq!(history["ABCTRY"].len(), 3);
+        super::sample_prices(&mut history, &prices, 7301);
+        assert_eq!(history["ABCTRY"].front(), Some(&(105,12.)));
+    }
 
     #[test]
     fn real_auto_defaults_disabled_and_clamps_alloc() {
