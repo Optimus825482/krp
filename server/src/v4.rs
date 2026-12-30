@@ -198,6 +198,10 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
     } else {
         None
     };
+    if aggressive {
+        let keep = pick.as_ref().map(|(r, _)| r.symbol.clone());
+        watches.retain(|w| w.aggressive && keep.as_deref() == Some(w.row.symbol.as_str()));
+    }
     let mut real_watches = Vec::new();
     for row in rows {
         let snapshot_age = times
