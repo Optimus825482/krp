@@ -1228,8 +1228,8 @@ pub fn compute_position_size_try(
     (alloc, tags.join(" · "))
 }
 
-/// Regime-aware Fractional Kelly sizing (Faz 4.2 + 4.3), bounded safely by
-/// `compute_position_size_try` (scaled by `regime_mult`) and `MIN_ORDER_TRY`.
+/// Regime-aware sizing bounded by `compute_position_size_try`
+/// (scaled by `regime_mult`) and `MIN_ORDER_TRY`.
 pub fn compute_position_size_in_regime_try(
     equity_try: f64,
     free_cash_try: f64,
@@ -1250,51 +1250,13 @@ pub fn compute_position_size_in_regime_try(
     if max_try < MIN_ORDER_TRY {
         return (0.0, format!("Rejim {} min 250 TL altı", regime.label_tr()));
     }
-
-    let atr_pct = if row.atr14_pct.is_finite() && row.atr14_pct > 0.0 {
-        row.atr14_pct
-    } else {
-        0.9
-    };
-    let hard_stop_pct = (1.6 * atr_pct).clamp(1.4, 1.9);
-    let p_up = row.pred_15m_up.clamp(0.10, 0.85);
-    let p_sr = (1.0 - row.stop_risk_prob).clamp(0.50, 0.95);
-    let win_prob = (0.65 * p_up + 0.35 * (p_sr * 0.65)).clamp(0.30, 0.78);
-    let upside_pct = row.pred_15m_pct.max(0.40) + row.pred_15m_fast.max(0.0) * 1.5;
-    let payoff_ratio = (upside_pct / hard_stop_pct).clamp(0.80, 3.00);
-    let spread_term = (row.spread_pct.unwrap_or(0.12) / 0.50).clamp(0.0, 1.0);
-    let uncertainty = (0.50 * row.stop_risk_prob + 0.35 * row.pred_15m_rev + 0.15 * spread_term)
-        .clamp(0.05, 0.90);
-
-    let kelly_try = fractional_kelly_size_try(
-        equity_try,
-        win_prob,
-        payoff_ratio,
-        atr_pct,
-        uncertainty,
-        reg_mult,
-        MIN_ORDER_TRY,
-        max_try,
-    );
-    if kelly_try < MIN_ORDER_TRY {
-        let reason = format!(
-            "{} · Kelly devre dışı · {}({:.2}x)",
-            base_reason,
-            regime.label_tr(),
-            reg_mult
-        );
-        return (max_try.min(free_cash_try), reason);
-    }
     let reason = format!(
-        "{} · Kelly(p={:.0}%,b={:.2},u={:.0}%) · {}({:.2}x)",
+        "{} · {}({:.2}x)",
         base_reason,
-        win_prob * 100.0,
-        payoff_ratio,
-        uncertainty * 100.0,
         regime.label_tr(),
         reg_mult
     );
-    (kelly_try.min(max_try).min(free_cash_try), reason)
+    (max_try.min(free_cash_try), reason)
 }
 
 #[cfg(test)]
