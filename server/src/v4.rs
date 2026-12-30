@@ -601,34 +601,25 @@ impl PaperPortfolio {
         if qty <= 0. || !qty.is_finite() {
             return false;
         }
-        let src = self.open_positions[idx].clone();
+        // Yeni pozisyon acilmaz: ilave alim mevcut pozisyonla birlesir, alis fiyati
+        // miktar agirlikli ortalama ile yeniden hesaplanir.
         self.cash_try -= amount;
-        self.open_positions.push(OpenOppPosition {
-            id: self.next_id,
-            symbol: src.symbol.clone(),
-            entry_ts: now,
-            entry_wall: wall.into(),
-            entry_price: ask,
-            live_price: ask,
-            peak_price: ask,
-            peak_ts: now,
-            qty,
-            invested_try: amount,
-            entry_fee_try: fee,
-            initial_equity_pct: amount / self.total_equity() * 100.,
-            entry_score: src.entry_score,
-            entry_tier: src.entry_tier.clone(),
-            short_liq_usdt: src.short_liq_usdt,
-            hard_stop_pct: 2.,
-            partial_tp_done: false,
-            be_floor_price: 0.,
-            entry_reason: format!("AGRESİF PİRAMİT · {net:+.2}% kârlı ekleme"),
-            size_reason: "Agresif piramit · tüm serbest bakiye".to_string(),
-            last_exit_score: 0.,
-            last_exit_label: "V4 net 0.00%".to_string(),
-            hold_ts: None,
-        });
-        self.next_id += 1;
+        let p = &mut self.open_positions[idx];
+        let total_qty = p.qty + qty;
+        p.entry_price = if total_qty > 0. {
+            (p.entry_price * p.qty + ask * qty) / total_qty
+        } else {
+            ask
+        };
+        p.live_price = ask;
+        p.qty = total_qty;
+        p.invested_try += amount;
+        p.entry_fee_try += fee;
+        p.peak_price = p.peak_price.max(ask);
+        // Yeni alim icin 60 sn geri sayim bastan baslar.
+        p.hold_ts = Some(now);
+        p.size_reason = "Agresif piramit · tüm serbest bakiye · agirlikli ortalama".to_string();
+        p.last_exit_label = format!("V4 net {net:+.2}%");
         true
     }
 
@@ -1028,13 +1019,23 @@ mod tests {
         assert_eq!(idx, 0);
         assert!(net >= AGGRESSIVE_PYRAMID_MIN_PCT);
         assert_eq!(ask, 102.);
-        // Piramit: tum serbest bakiye ayni sembole eklenir.
+        // Piramit: tum serbest bakiye ayni sembole eklenir ve tek pozisyonda birlesir.
         pf.cash_try = 5_000.;
+        let before_qty = pf.open_positions[0].qty;
+        let before_invested = pf.open_positions[0].invested_try;
+        let before_price = pf.open_positions[0].entry_price;
         assert!(pf.pyramid(&books, 1_020, ""));
-        assert_eq!(pf.open_positions.len(), 3);
-        assert_eq!(pf.open_positions[2].symbol, "AAATRY");
-        assert_eq!(pf.open_positions[2].invested_try, 5_000.);
-        assert!(pf.open_positions[2].entry_reason.starts_with("AGRESİF PİRAMİT"));
+        assert_eq!(pf.open_positions.len(), 2, "ikinci alim yeni pozisyon acmaz");
+        let merged = &pf.open_positions[0];
+        assert_eq!(merged.symbol, "AAATRY");
+        assert!((merged.invested_try - (before_invested + 5_000.)).abs() < 1e-6);
+        let added_qty = merged.qty - before_qty;
+        assert!(added_qty > 0.);
+        // Alis fiyati miktar agirlikli ortalama.
+        let expected = (before_price * before_qty + 102. * added_qty) / (before_qty + added_qty);
+        assert!((merged.entry_price - expected).abs() < 1e-6);
+        assert!(merged.entry_price > before_price && merged.entry_price < 102.);
+        assert_eq!(merged.hold_ts, Some(1_020));
         assert!(pf.cash_try < 1.);
         // %100 dilimde (tek islem) piramit yok.
         let mut pf2 = PaperPortfolio::default();
