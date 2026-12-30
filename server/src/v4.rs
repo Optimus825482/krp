@@ -51,6 +51,9 @@ pub fn exit_aggressive(
 ) -> Option<&'static str> {
     if net <= -2. {
         Some("V4 stop")
+    } else if peak >= 1.5 && net <= 0.8 {
+        // Net %1.5 kâra geçtiyse %0.8 kâr kilitlenir (break-even).
+        Some("Agresif kâr kilidi")
     } else if peak >= 1.8 && peak_price > 0. && price <= peak_price * 0.99 {
         Some("Agresif iz süren")
     } else if age >= 60 && net <= 0. {
@@ -82,7 +85,14 @@ impl Watch {
         if !self.valid(b.ts) || b.ts <= self.start {
             return false;
         }
-        if self.m1 || self.aggressive {
+        if self.aggressive {
+            // Agresif modda alici destegi (bid derinligi) ve tutar derinligi aranmaz.
+            return b.ask > 0.
+                && b.bid > 0.
+                && b.ask >= b.bid
+                && b.ask / b.bid <= 1. + c.max_spread_pct.min(0.25) / 100.;
+        }
+        if self.m1 {
             return b.liquid(500., c);
         }
         let edge = self.row.pred_15m_pct;
@@ -104,11 +114,14 @@ fn aggressive_pick(
     rows: &[OpportunityRow],
     last_m1: Option<&LastM1Burst>,
     c: &EntryGateConfig,
+    open: &[String],
 ) -> Option<(OpportunityRow, &'static str)> {
+    // Acik sembol yeniden secilmez: dilim dolarsa siradaki firsata gecilir.
     let tradable = |r: &OpportunityRow| {
         r.symbol.ends_with("TRY")
             && !crate::scanner::is_banned_symbol(&r.symbol)
             && r.last_price >= 0.02
+            && !open.iter().any(|s| s == &r.symbol)
             && r.spread_pct
                 .is_some_and(|x| (0.0..=c.max_spread_pct).contains(&x))
     };
@@ -193,8 +206,13 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
         slot.clone()
     };
     let aggressive = pf.entry_cfg.aggressive;
+    let open_symbols: Vec<String> = pf
+        .open_positions
+        .iter()
+        .map(|p| p.symbol.clone())
+        .collect();
     let pick = if aggressive {
-        aggressive_pick(rows, last_m1.as_ref(), &pf.entry_cfg)
+        aggressive_pick(rows, last_m1.as_ref(), &pf.entry_cfg, &open_symbols)
     } else {
         None
     };
@@ -376,7 +394,7 @@ impl PaperPortfolio {
             p.last_exit_label = format!("V4 net {pnl:+.2}%");
             let peak_net = net(p.peak_price);
             let reason_opt = if p.entry_reason.starts_with("AGRESİF") {
-                exit_aggressive(pnl, peak_net, b.bid, p.peak_price, now - p.entry_ts)
+                exit_aggressive(pnl, peak_net, b.bid, p.peak_price, now - p.hold_anchor_ts())
             } else {
                 exit(pnl, peak_net)
             };
@@ -395,17 +413,47 @@ impl PaperPortfolio {
         }
         closed
     }
+    /// Agresif modda acik tutulacak islem sayisi; degilse normal sinir.
+    fn open_limit(&self) -> usize {
+        if self.entry_cfg.aggressive {
+            crate::paper::aggressive_slots(self.entry_cfg.aggressive_alloc_pct)
+        } else {
+            crate::paper::MAX_OPEN_POSITIONS
+        }
+    }
+
+    /// Siradaki agresif dilim icin kalan bekleme (sn).
+    fn aggressive_stagger_left(&self, now: i64) -> i64 {
+        let stagger = crate::paper::aggressive_stagger_sec(self.entry_cfg.aggressive_alloc_pct);
+        if stagger <= 0 {
+            return 0;
+        }
+        self.open_positions
+            .iter()
+            .filter(|p| p.is_aggressive())
+            .map(|p| p.entry_ts)
+            .max()
+            .map(|ts| (stagger - (now - ts)).max(0))
+            .unwrap_or(0)
+    }
+
     fn entry_block(&self, symbol: &str, now: i64) -> Option<&'static str> {
         if !self.enabled || self.load_failed {
             Some("DISABLED")
         } else if crate::scanner::is_banned_symbol(symbol) {
             Some("BANNED_SYMBOL")
-        } else if self.open_positions.len() >= crate::paper::MAX_OPEN_POSITIONS {
+        } else if self.open_positions.len() >= self.open_limit() {
             Some("OPEN_LIMIT")
         } else if self.open_positions.iter().any(|p| p.symbol == symbol) {
             Some("OPEN_POSITION")
+        } else if self.entry_cfg.aggressive && self.aggressive_stagger_left(now) > 0 {
+            Some("AGRESIF_STAGGER")
         } else if (if self.entry_cfg.aggressive {
-            self.cash_try
+            crate::paper::aggressive_stake_try(
+                self.cash_try,
+                self.entry_cfg.aggressive_alloc_pct,
+                self.open_positions.iter().filter(|p| p.is_aggressive()).count(),
+            )
         } else {
             allocation(self.cash_try, self.alloc_pct)
         }) < 250.
@@ -426,7 +474,16 @@ impl PaperPortfolio {
         amount: f64,
         size_reason: String,
     ) -> bool {
-        if self.entry_block(&row.symbol, now).is_some() || !b.liquid(amount, &self.entry_cfg) {
+        // Agresif modda alici destegi (bid derinligi) aranmaz; sadece spread siniri.
+        let liquid = if self.entry_cfg.aggressive {
+            b.ask > 0.
+                && b.bid > 0.
+                && b.ask >= b.bid
+                && b.ask / b.bid <= 1. + self.entry_cfg.max_spread_pct.min(0.25) / 100.
+        } else {
+            b.liquid(amount, &self.entry_cfg)
+        };
+        if self.entry_block(&row.symbol, now).is_some() || !liquid {
             return false;
         }
         let fee = amount * crate::paper::COMMISSION_RATE;
@@ -456,6 +513,7 @@ impl PaperPortfolio {
                 "V4 net {:+.2}%",
                 (b.bid / b.ask * (1. - crate::paper::COMMISSION_RATE).powi(2) - 1.) * 100.
             ),
+            hold_ts: None,
         };
         self.next_id += 1;
         self.cash_try -= amount;
@@ -497,16 +555,19 @@ impl PaperPortfolio {
             source,
             row.chg_1m.unwrap_or(0.)
         );
-        let amount = self.cash_try;
-        self.open_pos(
-            row,
-            b,
-            now,
-            wall,
-            entry_reason,
-            amount,
-            "Agresif mod · serbest TRY %100".to_string(),
-        )
+        let pct = crate::paper::aggressive_pct(self.entry_cfg.aggressive_alloc_pct);
+        let open_aggressive = self
+            .open_positions
+            .iter()
+            .filter(|p| p.is_aggressive())
+            .count();
+        let amount = crate::paper::aggressive_stake_try(self.cash_try, pct, open_aggressive)
+            .min(self.cash_try);
+        let size = format!(
+            "Agresif mod · %{pct:.0} dilim · {} islem hedefi",
+            crate::paper::aggressive_slots(pct)
+        );
+        self.open_pos(row, b, now, wall, entry_reason, amount, size)
     }
 }
 
@@ -811,6 +872,80 @@ mod tests {
         assert!(!m1_burst(&w.row, &c));
     }
     #[test]
+    fn aggressive_slots_stagger_and_stake() {
+        // %100 -> 1 islem / bekleme yok, %50 -> 2 islem / 10 sn, %25 -> 4 islem / 5 sn.
+        assert_eq!(crate::paper::aggressive_slots(100.), 1);
+        assert_eq!(crate::paper::aggressive_slots(50.), 2);
+        assert_eq!(crate::paper::aggressive_slots(25.), 4);
+        assert_eq!(crate::paper::aggressive_stagger_sec(100.), 0);
+        assert_eq!(crate::paper::aggressive_stagger_sec(50.), 10);
+        assert_eq!(crate::paper::aggressive_stagger_sec(25.), 5);
+        assert_eq!(crate::paper::aggressive_stake_try(10_000., 100., 0), 10_000.);
+        assert_eq!(crate::paper::aggressive_stake_try(10_000., 50., 0), 5_000.);
+        assert_eq!(crate::paper::aggressive_stake_try(5_000., 50., 1), 5_000.);
+        assert_eq!(crate::paper::aggressive_stake_try(10_000., 25., 0), 2_500.);
+        assert_eq!(crate::paper::aggressive_stake_try(7_500., 25., 1), 2_500.);
+        // %50: ilk islem acildiktan sonra 10 sn yeni dilim acilmaz.
+        let mut c = EntryGateConfig::v4();
+        c.aggressive = true;
+        c.aggressive_alloc_pct = 50.;
+        let mut pf = PaperPortfolio::default();
+        pf.entry_cfg = c;
+        let mut r = row();
+        assert!(pf.open_aggressive(&r, &book(0, 100.), 1_000, "", "FIRSAT"));
+        assert_eq!(pf.open_positions[0].invested_try, 5_000.);
+        assert_eq!(pf.entry_block("OTHERTRY", 1_005), Some("AGRESIF_STAGGER"));
+        r.symbol = "OTHER_TRY".into();
+        assert_eq!(pf.entry_block("OTHER_TRY", 1_005), Some("AGRESIF_STAGGER"));
+        // 10 sn sonra ikinci dilim acilabilir ve yine %50 alir.
+        assert_eq!(pf.entry_block("OTHER_TRY", 1_010), None);
+        assert!(pf.open_positions[0].is_aggressive());
+        // Ikinci dilim sonrasi ucuncu islem dilim sinirina takilir.
+        r.symbol = "OTHER_TRY".into();
+        assert!(pf.open_aggressive(&r, &book(0, 100.), 1_010, "", "FIRSAT"));
+        assert_eq!(pf.open_positions.len(), 2);
+        assert_eq!(pf.open_positions[1].invested_try, 5_000.);
+        assert_eq!(pf.entry_block("THIRDTRY", 1_100), Some("OPEN_LIMIT"));
+    }
+
+    #[test]
+    fn aggressive_trigger_skips_buyer_support() {
+        let mut c = EntryGateConfig::v4();
+        c.aggressive = true;
+        let w = Watch {
+            row: row(),
+            generation: 0,
+            real: false,
+            m1: false,
+            aggressive: true,
+            source: "FIRSAT",
+            start: 1000,
+        };
+        // Alis ve satis derinligi 1 adet: normal modda bekler, agresif modda tetiklenir.
+        let thin = Book {
+            ts: 1001,
+            bid: 100.,
+            ask: 100.01,
+            bid_qty: 1.,
+            ask_qty: 1.,
+        };
+        assert!(w.trigger(thin, &c));
+        let mut normal = Watch {
+            aggressive: false,
+            ..w
+        };
+        c.aggressive = false;
+        assert!(!normal.trigger(thin, &c));
+        // Spread siniri hala gecerli.
+        let mut wide = thin;
+        wide.ask = 130.;
+        c.aggressive = true;
+        assert!(!normal.trigger(wide, &c));
+        normal.aggressive = true;
+        assert!(!normal.trigger(wide, &c));
+    }
+
+    #[test]
     fn aggressive_mode_picks_m1_or_fastest_and_uses_full_cash() {
         let mut c = EntryGateConfig::v4();
         c.aggressive = true;
@@ -827,12 +962,12 @@ mod tests {
             symbol: "BANTTRY".into(),
             price: 4.8,
         };
-        let (pick, source) = aggressive_pick(&rows, Some(&last), &c).unwrap();
+        let (pick, source) = aggressive_pick(&rows, Some(&last), &c, &[]).unwrap();
         assert_eq!(pick.symbol, "BANTTRY");
         assert_eq!(source, "M1 PATLAMA");
         let mut faded = rows.clone();
         faded[0].chg_1m = Some(0.3);
-        let (pick, source) = aggressive_pick(&faded, Some(&last), &c).unwrap();
+        let (pick, source) = aggressive_pick(&faded, Some(&last), &c, &[]).unwrap();
         assert_eq!(pick.symbol, "FASTTRY");
         assert_eq!(source, "FIRSAT");
         let mut pf = PaperPortfolio::default();
@@ -847,6 +982,11 @@ mod tests {
     }
     #[test]
     fn aggressive_exit_rules() {
+        // Net %1.5'e ulasinca %0.8 kar kilitlenir (break-even).
+        assert_eq!(exit_aggressive(0.8, 1.5, 100., 101., 10), Some("Agresif kâr kilidi"));
+        assert_eq!(exit_aggressive(0.85, 1.5, 100., 101., 10), None);
+        assert_eq!(exit_aggressive(1.6, 1.6, 100., 101., 10), None);
+        assert_eq!(exit_aggressive(0.5, 2.0, 100., 101., 10), Some("Agresif kâr kilidi"));
         assert_eq!(exit_aggressive(0.5, 0.8, 100., 101., 59), None);
         assert_eq!(exit_aggressive(0.5, 0.8, 100., 101., 60), None);
         assert_eq!(

@@ -360,6 +360,58 @@ pub struct OpenOppPosition {
     pub size_reason: String,
     pub last_exit_score: f64,
     pub last_exit_label: String,
+    /// Agresif geri sayimin baslangici; "Sure Uzat" ile simdiki zamana cekilir.
+    #[serde(default)]
+    pub hold_ts: Option<i64>,
+}
+
+impl OpenOppPosition {
+    /// Agresif geri sayimin dayandigi baslangic zamani.
+    pub fn hold_anchor_ts(&self) -> i64 {
+        self.hold_ts.unwrap_or(self.entry_ts)
+    }
+    pub fn is_aggressive(&self) -> bool {
+        self.entry_reason.starts_with("AGRESİF")
+    }
+}
+
+/// Agresif dilim: 25 / 50 / 100 disindaki degerler 100'e cekilir.
+pub fn aggressive_pct(pct: f64) -> f64 {
+    if !pct.is_finite() {
+        return 100.0;
+    }
+    if (pct - 25.0).abs() < 1.0 {
+        25.0
+    } else if (pct - 50.0).abs() < 1.0 {
+        50.0
+    } else {
+        100.0
+    }
+}
+
+/// Agresif modda ayni anda acik tutulacak islem sayisi.
+pub fn aggressive_slots(pct: f64) -> usize {
+    match aggressive_pct(pct) as i64 {
+        25 => 4,
+        50 => 2,
+        _ => 1,
+    }
+}
+
+/// Agresif dilimler arasi bekleme (sn): %100 -> 0, %50 -> 10, %25 -> 5.
+pub fn aggressive_stagger_sec(pct: f64) -> i64 {
+    match aggressive_pct(pct) as i64 {
+        25 => 5,
+        50 => 10,
+        _ => 0,
+    }
+}
+
+/// Agresif dilim basina dusen tutar: serbest bakiye kalan dilime bolunur.
+pub fn aggressive_stake_try(free: f64, pct: f64, open_aggressive: usize) -> f64 {
+    let free = if free.is_finite() && free > 0.0 { free } else { 0.0 };
+    let left = aggressive_slots(pct).saturating_sub(open_aggressive).max(1) as f64;
+    (free / left).max(0.0)
 }
 
 pub fn is_v4_managed(entry_reason: &str) -> bool {
@@ -400,6 +452,8 @@ pub struct EntryGateConfig {
     pub min_edge_cost_mult: f64,
     pub require_up_gt_dn: bool,
     pub aggressive: bool,
+    /// Agresif dilim: 100 = tek islem, 50 = iki islem, 25 = dort islem.
+    pub aggressive_alloc_pct: f64,
 }
 
 impl Default for EntryGateConfig {
@@ -414,6 +468,7 @@ impl Default for EntryGateConfig {
             min_edge_cost_mult: 0.85,
             require_up_gt_dn: true,
             aggressive: false,
+            aggressive_alloc_pct: 100.0,
         }
     }
 }
@@ -438,6 +493,7 @@ impl EntryGateConfig {
         s.max_spread_pct = s.max_spread_pct.clamp(0.05, 1.50);
         if !s.min_edge_cost_mult.is_finite() { s.min_edge_cost_mult = 0.85; }
         s.min_edge_cost_mult = s.min_edge_cost_mult.clamp(0.0, 3.0);
+        s.aggressive_alloc_pct = aggressive_pct(s.aggressive_alloc_pct);
         s
     }
 }
@@ -580,7 +636,7 @@ impl PaperPortfolio {
         }
 
         pf.open_positions = sqlx::query_as::<_, OpenOppPosition>(
-            "SELECT id, symbol, entry_ts, entry_wall, entry_price, live_price, peak_price, peak_ts, qty, invested_try, entry_fee_try, initial_equity_pct, entry_score, entry_tier, short_liq_usdt, hard_stop_pct, partial_tp_done, be_floor_price, entry_reason, size_reason, last_exit_score, last_exit_label FROM paper_open_positions ORDER BY entry_ts ASC",
+            "SELECT id, symbol, entry_ts, entry_wall, entry_price, live_price, peak_price, peak_ts, qty, invested_try, entry_fee_try, initial_equity_pct, entry_score, entry_tier, short_liq_usdt, hard_stop_pct, partial_tp_done, be_floor_price, entry_reason, size_reason, last_exit_score, last_exit_label, hold_ts FROM paper_open_positions ORDER BY entry_ts ASC",
         )
         .fetch_all(&mut *tx).await?;
 
@@ -673,8 +729,8 @@ impl PaperPortfolio {
         sqlx::query("DELETE FROM paper_open_positions").execute(&mut *tx).await?;
         for pos in &self.open_positions {
             sqlx::query(
-                "INSERT INTO paper_open_positions (id, symbol, entry_ts, entry_wall, entry_price, live_price, peak_price, peak_ts, qty, invested_try, entry_fee_try, initial_equity_pct, entry_score, entry_tier, short_liq_usdt, hard_stop_pct, partial_tp_done, be_floor_price, entry_reason, size_reason, last_exit_score, last_exit_label)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)",
+                "INSERT INTO paper_open_positions (id, symbol, entry_ts, entry_wall, entry_price, live_price, peak_price, peak_ts, qty, invested_try, entry_fee_try, initial_equity_pct, entry_score, entry_tier, short_liq_usdt, hard_stop_pct, partial_tp_done, be_floor_price, entry_reason, size_reason, last_exit_score, last_exit_label, hold_ts)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)",
             )
             .bind(pos.id)
             .bind(&pos.symbol)
@@ -698,6 +754,7 @@ impl PaperPortfolio {
             .bind(&pos.size_reason)
             .bind(pos.last_exit_score)
             .bind(&pos.last_exit_label)
+            .bind(pos.hold_ts)
             .execute(&mut *tx)
             .await?;
         }
@@ -978,6 +1035,7 @@ impl PaperPortfolio {
             size_reason,
             last_exit_score: 0.0,
             last_exit_label: "● TUT".to_string(),
+            hold_ts: None,
         });
         true
     }
@@ -1619,6 +1677,7 @@ pub(crate) mod tests {
             size_reason: "test".into(),
             last_exit_score: 0.0,
             last_exit_label: String::new(),
+            hold_ts: None,
         };
 
         for id in 1..=121 {

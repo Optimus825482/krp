@@ -104,6 +104,7 @@ async fn main() {
         .route("/api/paper/toggle", post(api_paper_toggle))
         .route("/api/paper/reset", post(api_paper_reset))
         .route("/api/paper/close", post(api_paper_close))
+        .route("/api/paper/extend", post(api_paper_extend))
         .route("/api/paper/allocation", post(api_paper_allocation))
         .route("/api/paper/config", post(api_paper_config))
         .route("/api/paper/scan", post(api_paper_scan))
@@ -337,6 +338,23 @@ async fn api_paper_close(
         if let Some(closed) = next.close_position_idx(idx, now_sec, &wall, "Manuel Satış", sc, 0.12) {
             pf.commit_candidate(st.rt.pool.as_ref(), next, &[closed], false).await.map_err(paper_error)?;
         }
+    }
+    Ok(Json(pf.summary()))
+}
+
+/// Agresif modda "Sure Uzat": 60 sn geri sayim simdiki zamandan yeniden baslar.
+async fn api_paper_extend(
+    State(st): State<ServerState>,
+    Json(req): Json<CloseReq>,
+) -> PaperResponse {
+    let now_sec = chrono::Utc::now().timestamp();
+    let mut pf = st.rt.paper.write().await;
+    if let Some(idx) = pf.open_positions.iter().position(|p| p.id == req.id) {
+        let mut next = pf.clone();
+        next.open_positions[idx].hold_ts = Some(now_sec);
+        pf.commit_candidate(st.rt.pool.as_ref(), next, &[], false)
+            .await
+            .map_err(paper_error)?;
     }
     Ok(Json(pf.summary()))
 }

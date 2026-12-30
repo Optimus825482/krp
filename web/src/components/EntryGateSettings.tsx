@@ -10,7 +10,18 @@ export const DEFAULT_ENTRY_GATE: EntryGateConfig = {
   max_spread_pct: 1.5,
   require_up_gt_dn: false,
   aggressive: false,
+  aggressive_alloc_pct: 100,
 };
+
+/** Agresif dilim seçenekleri: işlem sayısı ve girişler arası bekleme. */
+const AGGRESSIVE_SLOTS: Array<{ pct: number; label: string; slots: number; stagger: number }> = [
+  { pct: 100, label: '%100 · tek işlem', slots: 1, stagger: 0 },
+  { pct: 50, label: '%50 · 2 işlem', slots: 2, stagger: 10 },
+  { pct: 25, label: '%25 · 4 işlem', slots: 4, stagger: 5 },
+];
+
+const aggressivePct = (pct?: number) =>
+  AGGRESSIVE_SLOTS.find((o) => Math.abs(o.pct - (pct ?? 100)) < 1)?.pct ?? 100;
 
 const FIELD_BOUNDS = {
   min_score: [15, 85],
@@ -66,6 +77,7 @@ export function EntryGateSettings({
       max_stop_risk_fast: clamp(draft.max_stop_risk_fast, ...FIELD_BOUNDS.max_stop_risk_fast),
       min_ml15_pct: clamp(draft.min_ml15_pct, ...FIELD_BOUNDS.min_ml15_pct),
       max_spread_pct: clamp(draft.max_spread_pct, ...FIELD_BOUNDS.max_spread_pct),
+      aggressive_alloc_pct: aggressivePct(draft.aggressive_alloc_pct),
     };
     if (sanitized.max_stop_risk_fast > sanitized.max_stop_risk) {
       setDraft(sanitized);
@@ -196,11 +208,38 @@ export function EntryGateSettings({
           onChange={(e) => setDraft({ ...draft, aggressive: e.target.checked })}
         />
         <span>
-          Agresif mod · serbest bakiyenin %100'ü ile alım; 3 dk içinde net %1 olmazsa çıkış; net %1.8'de fiyatın %1
-          gerisinden trailing. Önce son M1 patlama sembolü (artıyorsa), değilse fırsat taramasının en hızlı artan
-          sembolü. Paper ve gerçek otonom aynı ayarlarla çalışır.
+          Agresif mod · alıcı desteği (bid derinliği) beklenmez; 60 sn içinde net kâra geçmezse (%0 ve altında) çıkış;
+          net %1.5'e ulaşınca %0.8 kâr kilitlenir; net %1.8'de fiyatın %1 gerisinden trailing. Önce son M1 patlama
+          sembolü (artıyorsa), değilse fırsat taramasının en hızlı artan sembolü. Paper ve gerçek otonom aynı ayarlarla
+          ve aynı kurallarla çalışır.
         </span>
       </label>
+      {draft.aggressive && (
+        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text)]">
+          {AGGRESSIVE_SLOTS.map((opt) => {
+            const selected = aggressivePct(draft.aggressive_alloc_pct) === opt.pct;
+            return (
+              <button
+                key={opt.pct}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => setDraft({ ...draft, aggressive_alloc_pct: opt.pct })}
+                className={`rounded border px-2 py-1 ${
+                  selected
+                    ? 'border-[var(--gold)] bg-[#F0B90B]/15 text-[var(--gold)]'
+                    : 'border-[var(--border)] text-[var(--muted)]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+          <span className="text-[10px] text-[var(--muted)]">
+            · giriş arası {AGGRESSIVE_SLOTS.find((o) => o.pct === aggressivePct(draft.aggressive_alloc_pct))?.stagger ?? 0} sn
+            {' '}· maks {AGGRESSIVE_SLOTS.find((o) => o.pct === aggressivePct(draft.aggressive_alloc_pct))?.slots ?? 1} açık işlem
+          </span>
+        </div>
+      )}
     </div>
   );
 }

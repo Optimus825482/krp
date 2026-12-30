@@ -353,8 +353,16 @@ pub async fn cycle(rt: &AppRuntime, entries: Vec<(Watch, Book)>) -> Result<(), S
     if let Some(e) = failure {
         return Err(e);
     }
+    let slot_limit = {
+        let paper = rt.paper.read().await;
+        if paper.entry_cfg.aggressive {
+            crate::paper::aggressive_slots(paper.entry_cfg.aggressive_alloc_pct)
+        } else {
+            3
+        }
+    };
     if positions.values().any(|p| p.pending.is_some())
-        || positions.values().filter(|p| p.qty > 0.).count() >= 3
+        || positions.values().filter(|p| p.qty > 0.).count() >= slot_limit
     {
         return Ok(());
     }
@@ -379,6 +387,17 @@ pub async fn cycle(rt: &AppRuntime, entries: Vec<(Watch, Book)>) -> Result<(), S
     };
     for (w, signal) in entries {
         let s = w.row.symbol.clone();
+        // Dilim sayimi mutable borctan once alinir (kapanis icine kopyalanir).
+        let open_aggressive = positions
+            .values()
+            .filter(|p| p.qty > 0. && p.aggressive)
+            .count();
+        let last_aggressive_opened = positions
+            .values()
+            .filter(|p| p.aggressive)
+            .map(|p| p.opened)
+            .max()
+            .unwrap_or(0);
         let p = positions.entry(s.clone()).or_insert_with(Position::default);
         if p.qty > 0. || p.until > signal.ts || crate::scanner::is_banned_symbol(&s) {
             continue;
@@ -414,18 +433,29 @@ pub async fn cycle(rt: &AppRuntime, entries: Vec<(Watch, Book)>) -> Result<(), S
                 };
                 let a = rt.real_auto.read().await;
                 let amount = if w.aggressive {
-                    acct.free_try
+                    crate::paper::aggressive_stake_try(
+                        acct.free_try,
+                        crate::paper::aggressive_pct(entry_cfg.aggressive_alloc_pct),
+                        open_aggressive,
+                    )
                 } else {
                     v4::allocation(acct.free_try, alloc_pct)
                 };
-                if !a.enabled
+                // Agresif dilimler arasi bekleme (Paper ile ayni): %50 -> 10 sn, %25 -> 5 sn.
+                let stagger = crate::paper::aggressive_stagger_sec(entry_cfg.aggressive_alloc_pct);
+                let stagger_wait = w.aggressive
+                    && stagger > 0
+                    && last_aggressive_opened > 0
+                    && (Utc::now().timestamp_millis() - last_aggressive_opened) / 1000 < stagger;
+                if stagger_wait
+                    || !a.enabled
                     || a.generation != w.generation
                     || !amount.is_finite()
                     || amount < 250.
                     || Utc::now().timestamp_millis() - oldest > 12000
                     || Utc::now().timestamp_millis() - signal.ts > 12000
                     || (!w.m1 && !w.aggressive && book.ask > signal.ask)
-                    || !book.liquid(amount, &cfg)
+                    || (!w.aggressive && !book.liquid(amount, &cfg))
                     || !w.trigger(book, &cfg)
                     || !w.valid(Utc::now().timestamp_millis())
                 {

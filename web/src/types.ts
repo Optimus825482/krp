@@ -49,6 +49,8 @@ export interface OpenOppPosition {
   size_reason: string;
   last_exit_score: number;
   last_exit_label: string;
+  /** Agresif geri sayımın başlangıcı; "Süre Uzat" ile şimdiki zamana çekilir. */
+  hold_ts?: number | null;
 }
 
 export interface ClosedOppTrade {
@@ -78,6 +80,8 @@ export interface EntryGateConfig {
   max_spread_pct: number;
   require_up_gt_dn: boolean;
   aggressive: boolean;
+  /** Agresif dilim: 100 = tek işlem, 50 = iki işlem, 25 = dört işlem. */
+  aggressive_alloc_pct?: number;
 }
 
 export interface PaperDiagnostics {

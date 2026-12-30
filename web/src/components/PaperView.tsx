@@ -1,15 +1,23 @@
 import { AllocationControl } from './AllocationControl';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Settings, X } from 'lucide-react';
 import { useAppStore } from '../store';
 import type { PaperDiagnostics } from '../types';
 import { EntryGateSettings } from './EntryGateSettings';
 
 const signed = (amount: number, digits = 2) => `${amount >= 0 ? '+' : ''}${amount.toFixed(digits)}`;
+/** Agresif mod geri sayım süresi (sn) — sunucudaki AGGRESSIVE_HOLD_SEC ile aynı. */
+const AGGRESSIVE_HOLD_SEC = 60;
+/** Agresif kalan saniye: "Süre Uzat" ile hold_ts sıfırlanır. */
+const aggressiveLeftSec = (entryTs: number, holdTs: number | null | undefined, nowSec: number) =>
+  Math.max(0, AGGRESSIVE_HOLD_SEC - (nowSec - (holdTs ?? entryTs)));
 const pnlColor = (amount: number) => amount >= 0 ? 'text-[var(--green)]' : 'text-[var(--red)]';
 
 const decisionLabels: Record<string, string> = {
   V4_WATCH: 'Fiyat ve derinlik bekleniyor',
+  AGRESIF_WATCH: 'Agresif aday · anlık fiyat bekleniyor (alıcı desteği aranmaz)',
+  AGRESIF_PASIF: 'Agresif modda seçilmedi',
+  AGRESIF_STAGGER: 'Agresif dilim · sıradaki giriş için kısa bekleme',
   QUOTE_WAIT: 'Güncel defter verisi bekleniyor',
   DEPTH_OR_EDGE_WAIT: 'Derinlik veya tahmin eşiği bekleniyor',
   V4_FILTER: 'Giriş filtresi',
@@ -58,7 +66,33 @@ export function PaperView() {
   const [scanMsg, setScanMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [error, setError] = useState<string | null>(null);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [menu, setMenu] = useState<{ id: number; x: number; y: number } | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const paper = snapshot?.paper;
+  const aggressiveOn = Boolean(paper?.entry_cfg?.aggressive);
+
+  // Agresif geri sayım sayacı saniyede bir yenilenir (açık pozisyon varken).
+  useEffect(() => {
+    if (!aggressiveOn || !paper?.open_positions.length) return;
+    setNowSec(Math.floor(Date.now() / 1000));
+    const t = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 500);
+    return () => window.clearInterval(t);
+  }, [aggressiveOn, paper?.open_positions.length]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const close = (e: Event) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) return;
+      setMenu(null);
+    };
+    window.addEventListener('pointerdown', close);
+    window.addEventListener('keydown', close);
+    return () => {
+      window.removeEventListener('pointerdown', close);
+      window.removeEventListener('keydown', close);
+    };
+  }, [menu]);
   if (!paper) {
     return (
       <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 text-xs text-[var(--muted)]">
@@ -278,6 +312,7 @@ export function PaperView() {
                   <th className="py-2 px-2 text-right">KÂR / ZARAR</th>
                   <th className="py-2 px-2">ÇIKIŞ SİNYALİ</th>
                   <th className="py-2 px-3 text-right">İŞLEM</th>
+                  {aggressiveOn && <th className="py-2 px-3 text-right">KALAN</th>}
                 </tr>
               </thead>
               <tbody>
@@ -286,7 +321,15 @@ export function PaperView() {
                   const pnl = valNet - pos.invested_try;
                   const pnlPct = pos.invested_try > 0 ? (pnl / pos.invested_try) * 100 : 0;
                   return (
-                    <tr key={pos.id} className="hover-row border-b border-[var(--border)]/60 last:border-0">
+                    <tr
+                      key={pos.id}
+                      className="hover-row border-b border-[var(--border)]/60 last:border-0"
+                      onContextMenu={(e) => {
+                        if (!aggressiveOn) return;
+                        e.preventDefault();
+                        setMenu({ id: pos.id, x: e.clientX, y: e.clientY });
+                      }}
+                    >
                       <td className="py-2 px-3">
                         <button className="touch-target font-medium" type="button" onClick={() => openChart(pos.symbol)}>
                           {pos.symbol.replace(/_?TRY$/, '')}
@@ -339,6 +382,29 @@ export function PaperView() {
                           SAT
                         </button>
                       </td>
+                      {aggressiveOn && (
+                        <td className="py-2.5 px-3 text-right">
+                          {pos.entry_reason?.startsWith('AGRESİF') ? (
+                            (() => {
+                              const left = aggressiveLeftSec(pos.entry_ts, pos.hold_ts, nowSec);
+                              return (
+                                <span
+                                  title={`Agresif 60 sn geri sayım · satıra sağ tıkla: Süre Uzat`}
+                                  className={`inline-block min-w-[46px] rounded px-2 py-0.5 text-right font-mono text-[11px] ${
+                                    left <= 10
+                                      ? 'bg-[#F6465D]/15 text-[var(--red)]'
+                                      : 'bg-[#F0B90B]/15 text-[var(--gold)]'
+                                  }`}
+                                >
+                                  {left}s
+                                </span>
+                              );
+                            })()
+                          ) : (
+                            <span className="font-mono text-[11px] text-[var(--muted)]">—</span>
+                          )}
+                        </td>
+                      )}
                     </tr>
                   );
                 })}
@@ -347,6 +413,56 @@ export function PaperView() {
           </div>
         )}
       </section>
+
+      {menu && (
+        <div
+          ref={menuRef}
+          role="menu"
+          aria-label="Açık pozisyon işlemleri"
+          style={{ position: 'fixed', left: menu.x, top: menu.y, zIndex: 60 }}
+          className="min-w-[190px] overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--surface)] py-1 text-xs shadow-lg"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            disabled={busy || scanning || offline}
+            className="block w-full px-3 py-2 text-left hover:bg-[var(--subbar)] disabled:opacity-50"
+            onClick={async () => {
+              const id = menu.id;
+              setMenu(null);
+              await postAction('/api/paper/extend', { id });
+            }}
+          >
+            ⏱ Süre Uzat (60 sn)
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={busy || scanning || offline}
+            className="block w-full px-3 py-2 text-left text-[var(--red)] hover:bg-[var(--subbar)] disabled:opacity-50"
+            onClick={async () => {
+              const id = menu.id;
+              setMenu(null);
+              await postAction('/api/paper/close', { id });
+            }}
+          >
+            SAT (elle kapat)
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="block w-full px-3 py-2 text-left hover:bg-[var(--subbar)]"
+            onClick={() => {
+              const id = menu.id;
+              const pos = paper.open_positions.find((x) => x.id === id);
+              setMenu(null);
+              if (pos) openChart(pos.symbol);
+            }}
+          >
+            Grafiği Aç
+          </button>
+        </div>
+      )}
 
       <section aria-labelledby="paper-closed-title" className="paper-table">
         <h2 id="paper-closed-title" className="px-3 pt-3 text-sm">
