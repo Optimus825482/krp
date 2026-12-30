@@ -53,8 +53,8 @@ pub fn exit_aggressive(
         Some("V4 stop")
     } else if peak >= 1.8 && peak_price > 0. && price <= peak_price * 0.99 {
         Some("Agresif iz süren")
-    } else if age >= 180 && peak < 1. {
-        Some("Agresif 3dk")
+    } else if age >= 60 && net <= 0. {
+        Some("Agresif 60s")
     } else {
         None
     }
@@ -404,12 +404,6 @@ impl PaperPortfolio {
             Some("OPEN_LIMIT")
         } else if self.open_positions.iter().any(|p| p.symbol == symbol) {
             Some("OPEN_POSITION")
-        } else if self
-            .cooldowns
-            .get(symbol)
-            .is_some_and(|t| now.saturating_sub(*t) < crate::paper::SYMBOL_COOLDOWN_SEC)
-        {
-            Some("COOLDOWN")
         } else if (if self.entry_cfg.aggressive {
             self.cash_try
         } else {
@@ -853,10 +847,11 @@ mod tests {
     }
     #[test]
     fn aggressive_exit_rules() {
+        assert_eq!(exit_aggressive(0.5, 0.8, 100., 101., 59), None);
         assert_eq!(exit_aggressive(0.5, 0.8, 100., 101., 60), None);
         assert_eq!(
-            exit_aggressive(0.5, 0.8, 100., 101., 180),
-            Some("Agresif 3dk")
+            exit_aggressive(-0.4, 0.8, 100., 101., 60),
+            Some("Agresif 60s")
         );
         assert_eq!(exit_aggressive(2.0, 2.0, 99.5, 100., 200), None);
         assert_eq!(
@@ -866,7 +861,7 @@ mod tests {
         assert_eq!(exit_aggressive(-2.1, 1.9, 99., 100., 200), Some("V4 stop"));
     }
     #[test]
-    fn sizing_profit_and_cooldown() {
+    fn sizing_profit_and_exit() {
         let mut pf = PaperPortfolio::default();
         let mut r = row();
         assert_eq!(allocation(1000.03, 50.), 500.01);
@@ -900,8 +895,6 @@ mod tests {
             "V4 iz süren çıkış"
         );
         assert_eq!(pf.summary().wins, 1);
-        assert!(!pf.open_v4(&r, &book(0, 100.), 1304, ""));
-        assert!(pf.open_v4(&r, &book(0, 100.), 1305, ""));
         assert_eq!(exit(1., 1.), None);
         assert_eq!(exit(-2., 1.), Some("V4 stop"));
         assert_eq!(exit(0.5, 2.1), Some("V4 iz süren stop"));

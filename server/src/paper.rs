@@ -932,9 +932,6 @@ impl PaperPortfolio {
         if self.open_positions.iter().any(|p| p.symbol.to_uppercase() == norm) {
             return false;
         }
-        if !is_exempt && self.cooldowns.contains_key(&norm) {
-            return false;
-        }
         let equity = self.total_equity();
         let (alloc_try, size_reason) =
             compute_position_size_in_regime_try(equity, self.cash_try, row, regime, regime_mult);
