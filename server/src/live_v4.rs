@@ -370,7 +370,7 @@ pub async fn cycle(rt: &AppRuntime, entries: Vec<(Watch, Book)>) -> Result<(), S
             pnl += net;
         }
     }
-    for (mut w, signal) in entries {
+    for (w, signal) in entries {
         let s = w.row.symbol.clone();
         let p = positions.entry(s.clone()).or_insert_with(Position::default);
         if p.qty > 0. || p.until > signal.ts || crate::scanner::is_banned_symbol(&s) {

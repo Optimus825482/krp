@@ -50,26 +50,20 @@ pub struct Watch {
     pub generation: u64,
     pub real: bool,
     start: i64,
-    anchor: Option<(i64, f64)>,
 }
 impl Watch {
     pub fn valid(&self, now: i64) -> bool {
-        (0..=if self.anchor.is_some() { 180000 } else { 30000 }).contains(&(now - self.start))
+        (0..=30000).contains(&(now - self.start))
     }
-    pub fn trigger(&mut self, b: Book, c: &EntryGateConfig) -> bool {
+    pub fn trigger(&self, b: Book, c: &EntryGateConfig) -> bool {
         if !self.valid(b.ts) || b.ts <= self.start {
             return false;
         }
-        let Some((t, a)) = self.anchor else {
-            self.anchor = Some((b.ts, b.ask));
-            return false;
-        };
-        let edge = ((1. + self.row.pred_15m_pct / 100.) * a / b.ask - 1.) * 100.;
-        b.ts > t
-            && b.ask <= a * 0.994
-            && b.liquid(500., c)
+        let edge = self.row.pred_15m_pct;
+        b.liquid(500., c)
             && edge >= c.min_ml15_pct
             && edge >= c.min_edge_cost_mult * (0.20 + 100. * (b.ask / b.bid - 1.))
+            && (edge >= 0.10 || b.bid * b.bid_qty >= 2. * b.ask * b.ask_qty)
     }
 }
 fn eligible(r: &OpportunityRow, c: &EntryGateConfig, panic: bool) -> bool {
@@ -81,11 +75,11 @@ fn eligible(r: &OpportunityRow, c: &EntryGateConfig, panic: bool) -> bool {
     r.v6_allow
         && r.last_price >= 0.02
         && r.final_score >= c.min_score + if panic { 8. } else { 0. }
-        && (0.0..=risk.min(0.10)).contains(&r.stop_risk_prob)
+        && (0.0..=risk.min(0.16)).contains(&r.stop_risk_prob)
         && (0.0..=c.max_climax_liq_usdt).contains(&r.short_liq_usdt)
         && r.spread_pct
             .is_some_and(|x| (0.0..=c.max_spread_pct).contains(&x))
-        && r.chg_1m.is_some_and(|x| x.is_finite() && x < 0.)
+        && r.pred_15m_pct >= c.min_ml15_pct.max(0.)
         && r.pred_15m_pct.is_finite()
         && (!c.require_up_gt_dn || r.pred_15m_up > r.pred_15m_dn)
         && r.symbol.ends_with("TRY")
@@ -118,7 +112,6 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) {
                     row: row.clone(),
                     generation,
                     start,
-                    anchor: None,
                 });
             }
         }
@@ -201,7 +194,7 @@ impl PaperPortfolio {
             hard_stop_pct: 2.,
             partial_tp_done: false,
             be_floor_price: 0.,
-            entry_reason: "V4 geri çekilme".into(),
+            entry_reason: "V4 tarama ve derinlik".into(),
             size_reason: format!("Serbest TRY %{}", self.alloc_pct),
             last_exit_score: 0.,
             last_exit_label: "V4".into(),
@@ -364,52 +357,57 @@ mod tests {
         }
     }
     #[test]
-    fn causal_quotes_and_filters() {
+    fn rising_first_quote_and_support_in_both_modes() {
         let c = EntryGateConfig::v4();
-        let mut fast = row();
-        fast.tier = "HIZLI".into();
-        assert!(!eligible(
-            &fast,
-            &EntryGateConfig {
-                max_stop_risk_fast: 0.09,
-                ..c.clone()
-            },
-            false
-        ));
-        let mut w = Watch {
-            row: row(),
-            generation: 0,
-            real: false,
-            start: 1000,
-            anchor: None,
-        };
-        assert!(eligible(&w.row, &c, false));
-        assert!(!eligible(&w.row, &c, true));
-        assert!(!w.trigger(book(1000, 110.), &c));
-        assert!(!w.trigger(book(1001, 100.), &c));
-        assert!(!w.trigger(book(1001, 99.), &c));
-        assert!(!w.trigger(book(1002, 99.5), &c));
-        assert!(!w.trigger(
-            Book {
-                bid_qty: 1.,
-                ..book(1003, 99.)
-            },
-            &c
-        ));
-        assert!(!w.trigger(
-            Book {
-                bid: 97.,
-                ..book(1004, 99.)
-            },
-            &c
-        ));
-        assert!(w.trigger(book(181000, 99.39), &c));
-        assert!(!w.trigger(book(181001, 99.), &c));
-        w.anchor = None;
-        assert!(!w.trigger(book(31001, 100.), &c));
-        assert!(w.anchor.is_none());
-        w.row.chg_1m = Some(0.);
-        assert!(!eligible(&w.row, &c, false));
+        for real in [false, true] {
+            let mut w = Watch {
+                row: row(),
+                generation: 0,
+                real,
+                start: 1000,
+            };
+            w.row.chg_1m = Some(0.8);
+            w.row.stop_risk_prob = 0.15;
+            assert!(eligible(&w.row, &c, false));
+            assert!(!eligible(&w.row, &c, true));
+            assert!(!w.trigger(book(1000, 100.), &c));
+            assert!(w.trigger(book(1001, 101.), &c));
+            assert!(!w.trigger(book(31001, 101.), &c));
+            assert!(!w.trigger(
+                Book {
+                    bid_qty: 1.,
+                    ..book(1002, 101.)
+                },
+                &c
+            ));
+            assert!(!w.trigger(
+                Book {
+                    bid: 97.,
+                    ..book(1003, 101.)
+                },
+                &c
+            ));
+            w.row.pred_15m_pct = 0.02;
+            assert!(!w.trigger(book(1002, 102.), &c));
+            assert!(w.trigger(
+                Book {
+                    bid_qty: 1100.,
+                    ..book(1002, 102.)
+                },
+                &c
+            ));
+            w.row.tier = "HIZLI".into();
+            assert!(!eligible(
+                &w.row,
+                &EntryGateConfig {
+                    max_stop_risk_fast: 0.09,
+                    ..c.clone()
+                },
+                false
+            ));
+            w.row.stop_risk_prob = 0.17;
+            assert!(!eligible(&w.row, &c, false));
+        }
     }
     #[test]
     fn sizing_profit_and_cooldown() {

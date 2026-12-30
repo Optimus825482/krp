@@ -40,7 +40,8 @@ export function AllocationControl({ mode, value, free, disabled, save }: Props) 
         </span>
       </div>
       <p className="mt-1 leading-relaxed">
-        Her alımda kalan bakiye esas alınır. En az 250 TL. İlk 3 dakikada %0,60 geri çekilme beklenir.
+        Her alımda kalan bakiye esas alınır. En az 250 TL.{' '}
+        Düşüş beklenmez. İlk 30 saniyede ML15 en az %0,10 olmalı veya alış derinliği satışın en az iki katına ulaşmalı.{' '}
         Net %1 kârda yarısı satılır. %2 kârdan sonra zirveden 0,90 puan düşüş, %2 zarar veya 60 dakika dolması çıkış sinyali verir.
         {mode === 'Gerçek' && ' Yeni alımları kapatsanız da açık V4 işlemlerinin satış takibi sürer.'}
       </p>

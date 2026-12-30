@@ -1026,7 +1026,7 @@ export function BinanceTrView() {
                   if (
                     nextEnabled &&
                     !window.confirm(
-                      `Gerçek hesapta V4 piyasa emirleri etkinleştirilsin mi? Her alım kalan TL’nin %${autoState?.alloc_pct ?? 50} kadarını kullanır. Açık V4 işlemlerinde otomatik satış, yeni alımlar kapatılsa da devam eder.`
+                      `Gerçek hesapta V4 piyasa emirleri etkinleştirilsin mi? Düşüş beklenmeden emir gönderilebilir. Her alım kalan TL’nin %${autoState?.alloc_pct ?? 50} kadarını kullanır. Açık V4 işlemlerinde otomatik satış, yeni alımlar kapatılsa da devam eder.`
                     )
                   ) {
                     return;

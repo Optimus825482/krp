@@ -397,7 +397,7 @@ async fn api_paper_scan(State(st): State<ServerState>) -> impl IntoResponse {
         .map(|p| p.symbol.clone())
         .collect();
     let message = if opened.is_empty() {
-        "V4 taraması tamamlandı. Uygun sinyallerde geri çekilme bekleniyor.".to_string()
+        "Paper tarandı. Uygun adaylar 30 saniye boyunca güncel fiyat ve derinlikle kontrol edilir.".to_string()
     } else {
         format!(
             "Tarama tamamlandı: {} yeni paper pozisyonu açıldı ({}).",
@@ -498,7 +498,7 @@ async fn api_tr_auto_scan(State(st): State<ServerState>) -> impl IntoResponse {
         )
             .into_response();
     }
-    Json(serde_json::json!({"ok":true, "opened":[], "message":"V4 tarandı. Uygun sinyallerde geri çekilme bekleniyor.",
+    Json(serde_json::json!({"ok":true, "opened":[], "message":"V4 tarandı. İlk 30 saniyede fiyat ve derinlik kontrol edilir.",
         "state":build_tr_auto_dto(&st.rt).await})).into_response()
 }
 
