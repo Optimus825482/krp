@@ -412,7 +412,7 @@ pub async fn cycle(rt: &AppRuntime, entries: Vec<(Watch, Book)>) -> Result<(), S
                     || amount < 250.
                     || Utc::now().timestamp_millis() - oldest > 12000
                     || Utc::now().timestamp_millis() - signal.ts > 12000
-                    || book.ask > signal.ask
+                    || (!w.m1 && book.ask > signal.ask)
                     || !book.liquid(amount, &a.entry_cfg)
                     || !w.trigger(book, &a.entry_cfg)
                     || !w.valid(Utc::now().timestamp_millis())

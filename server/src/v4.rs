@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+pub const M1_BURST_MIN_CHG_PCT: f64 = 2.5;
+
 pub type Books = HashMap<String, Book>;
 #[derive(Clone, Copy)]
 pub struct Book {
@@ -49,6 +51,7 @@ pub struct Watch {
     pub row: OpportunityRow,
     pub generation: u64,
     pub real: bool,
+    pub m1: bool,
     start: i64,
 }
 impl Watch {
@@ -59,12 +62,24 @@ impl Watch {
         if !self.valid(b.ts) || b.ts <= self.start {
             return false;
         }
+        if self.m1 {
+            return b.liquid(500., c);
+        }
         let edge = self.row.pred_15m_pct;
         b.liquid(500., c)
             && edge >= c.min_ml15_pct
             && edge >= c.min_edge_cost_mult * (0.20 + 100. * (b.ask / b.bid - 1.))
             && (edge >= 0.10 || b.bid * b.bid_qty >= 2. * b.ask * b.ask_qty)
     }
+}
+fn m1_burst(r: &OpportunityRow, c: &EntryGateConfig) -> bool {
+    r.symbol.ends_with("TRY")
+        && !crate::scanner::is_banned_symbol(&r.symbol)
+        && r.last_price >= 0.02
+        && r.chg_1m
+            .is_some_and(|x| x.is_finite() && x >= M1_BURST_MIN_CHG_PCT)
+        && r.spread_pct
+            .is_some_and(|x| (0.0..=c.max_spread_pct).contains(&x))
 }
 fn eligible(r: &OpportunityRow, c: &EntryGateConfig, panic: bool) -> bool {
     let risk = if r.tier == "HIZLI" || r.tier.eq_ignore_ascii_case("fast") {
@@ -121,10 +136,13 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
             .map(|ts| now - ts);
         let paper_fresh = snapshot_age.is_some_and(|age| (0..=180).contains(&age));
         let paper_rejected = paper_filter_reason(row, &pf.entry_cfg, panic);
+        let m1_paper = pf.enabled && paper_fresh && m1_burst(row, &pf.entry_cfg);
         let reason = if !pf.enabled {
             "DISABLED"
         } else if !paper_fresh {
             "STALE_SNAPSHOT"
+        } else if m1_paper && paper_rejected.is_some() {
+            "M1_WATCH"
         } else {
             paper_rejected
                 .or_else(|| pf.entry_block(&row.symbol, now))
@@ -134,24 +152,45 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
         if diagnostics.example.is_none() {
             diagnostics.example = Some((row.symbol.clone(), reason.to_owned()));
         }
-        if pf.enabled && paper_fresh && paper_rejected.is_none() {
-            watches.push(Watch {
-                real: false,
-                row: row.clone(),
-                generation: pf.generation,
-                start,
-            });
+        if pf.enabled && paper_fresh {
+            if paper_rejected.is_none() {
+                watches.push(Watch {
+                    real: false,
+                    m1: false,
+                    row: row.clone(),
+                    generation: pf.generation,
+                    start,
+                });
+            }
+            if m1_paper {
+                watches.push(Watch {
+                    real: false,
+                    m1: true,
+                    row: row.clone(),
+                    generation: pf.generation,
+                    start,
+                });
+            }
         }
-        if auto.enabled
-            && snapshot_age.is_some_and(|age| (0..=60).contains(&age))
-            && eligible(row, &auto.entry_cfg, real_panic)
-        {
-            real_watches.push(Watch {
-                real: true,
-                row: row.clone(),
-                generation: auto.generation,
-                start,
-            });
+        if auto.enabled && snapshot_age.is_some_and(|age| (0..=60).contains(&age)) {
+            if eligible(row, &auto.entry_cfg, real_panic) {
+                real_watches.push(Watch {
+                    real: true,
+                    m1: false,
+                    row: row.clone(),
+                    generation: auto.generation,
+                    start,
+                });
+            }
+            if m1_burst(row, &auto.entry_cfg) {
+                real_watches.push(Watch {
+                    real: true,
+                    m1: true,
+                    row: row.clone(),
+                    generation: auto.generation,
+                    start,
+                });
+            }
         }
     }
     diagnostics.pending_v4 = watches
@@ -198,7 +237,7 @@ impl PaperPortfolio {
         let mut closed = vec![];
         for i in (0..self.open_positions.len()).rev() {
             let p = &mut self.open_positions[i];
-            if !p.entry_reason.starts_with("V4 ") {
+            if !crate::paper::is_v4_managed(&p.entry_reason) {
                 continue;
             }
             let Some(b) = books.get(&p.symbol).filter(|b| b.bid_qty >= p.qty) else {
@@ -259,7 +298,14 @@ impl PaperPortfolio {
         }
     }
 
-    fn open_v4(&mut self, row: &OpportunityRow, b: &Book, now: i64, wall: &str) -> bool {
+    fn open_pos(
+        &mut self,
+        row: &OpportunityRow,
+        b: &Book,
+        now: i64,
+        wall: &str,
+        entry_reason: String,
+    ) -> bool {
         let amount = allocation(self.cash_try, self.alloc_pct);
         if self.entry_block(&row.symbol, now).is_some() || !b.liquid(amount, &self.entry_cfg) {
             return false;
@@ -284,10 +330,7 @@ impl PaperPortfolio {
             hard_stop_pct: 2.,
             partial_tp_done: false,
             be_floor_price: 0.,
-            entry_reason: format!(
-                "V4 tarama ve derinlik · Skor {:.0} · ML15 {:+.2}%",
-                row.final_score, row.pred_15m_pct
-            ),
+            entry_reason,
             size_reason: format!("Serbest TRY %{}", self.alloc_pct),
             last_exit_score: 0.,
             last_exit_label: format!(
@@ -299,6 +342,23 @@ impl PaperPortfolio {
         self.cash_try -= amount;
         self.open_positions.push(pos);
         true
+    }
+
+    fn open_v4(&mut self, row: &OpportunityRow, b: &Book, now: i64, wall: &str) -> bool {
+        let entry_reason = format!(
+            "V4 tarama ve derinlik · Skor {:.0} · ML15 {:+.2}%",
+            row.final_score, row.pred_15m_pct
+        );
+        self.open_pos(row, b, now, wall, entry_reason)
+    }
+
+    fn open_m1(&mut self, row: &OpportunityRow, b: &Book, now: i64, wall: &str) -> bool {
+        let entry_reason = format!(
+            "M1 PATLAMA · 1dk {:+.2}% · ML15 {:+.2}%",
+            row.chg_1m.unwrap_or(0.),
+            row.pred_15m_pct
+        );
+        self.open_pos(row, b, now, wall, entry_reason)
     }
 }
 
@@ -349,7 +409,7 @@ pub async fn run(rt: Arc<AppRuntime>) {
             .await
             .open_positions
             .iter()
-            .filter(|p| p.entry_reason.starts_with("V4 "))
+            .filter(|p| crate::paper::is_v4_managed(&p.entry_reason))
             .map(|p| p.symbol.clone())
             .collect();
         let mut watches = std::mem::take(&mut *rt.watches.lock().await);
@@ -430,8 +490,14 @@ pub async fn run(rt: Arc<AppRuntime>) {
                     entries.push((w.clone(), b));
                     return false;
                 }
-                changed |= next.shadow.observe(&w.row.symbol, &b, now.timestamp());
-                let opened = next.open_v4(&w.row, &b, now.timestamp(), &wall);
+                if !w.m1 {
+                    changed |= next.shadow.observe(&w.row.symbol, &b, now.timestamp());
+                }
+                let opened = if w.m1 {
+                    next.open_m1(&w.row, &b, now.timestamp(), &wall)
+                } else {
+                    next.open_v4(&w.row, &b, now.timestamp(), &wall)
+                };
                 changed |= opened;
                 opened_count += usize::from(opened);
                 let reason = if opened {
@@ -508,6 +574,7 @@ mod tests {
                 row: row(),
                 generation: 0,
                 real,
+                m1: false,
                 start: 1000,
             };
             w.row.chg_1m = Some(0.8);
@@ -552,6 +619,41 @@ mod tests {
             w.row.stop_risk_prob = 0.17;
             assert!(!eligible(&w.row, &c, false));
         }
+    }
+    #[test]
+    fn m1_burst_opens_paper_without_ml15_or_score() {
+        let c = EntryGateConfig::v4();
+        let mut r = row();
+        r.pred_15m_pct = -0.37;
+        r.chg_1m = Some(3.0);
+        r.final_score = 5.;
+        r.v6_allow = false;
+        r.stop_risk_prob = 0.30;
+        assert!(!eligible(&r, &c, false));
+        assert!(m1_burst(&r, &c));
+        let mut pf = PaperPortfolio::default();
+        assert!(pf.open_m1(&r, &book(0, 100.), 1000, ""));
+        assert!(pf.open_positions[0]
+            .entry_reason
+            .starts_with("M1 PATLAMA"));
+        let mut w = Watch {
+            row: r,
+            generation: 0,
+            real: false,
+            m1: true,
+            start: 1000,
+        };
+        assert!(w.trigger(book(1001, 101.), &c));
+        assert!(!w.trigger(book(1000, 101.), &c));
+        let mut thin = book(1002, 101.);
+        thin.bid_qty = 1.;
+        assert!(!w.trigger(thin, &c));
+        w.row.chg_1m = Some(M1_BURST_MIN_CHG_PCT - 0.1);
+        assert!(!m1_burst(&w.row, &c));
+        w.row.chg_1m = Some(M1_BURST_MIN_CHG_PCT);
+        assert!(m1_burst(&w.row, &c));
+        w.row.spread_pct = Some(2.0);
+        assert!(!m1_burst(&w.row, &c));
     }
     #[test]
     fn sizing_profit_and_cooldown() {

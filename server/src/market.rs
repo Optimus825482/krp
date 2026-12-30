@@ -1025,7 +1025,7 @@ pub fn spawn_live_price_ws(rt: Arc<AppRuntime>) {
                                     let paper_dto = {
                                         let mut pf = rt.paper.write().await;
                                         for pos in &mut pf.open_positions {
-                                            if pos.entry_reason.starts_with("V4 ") { continue; }
+                                            if crate::paper::is_v4_managed(&pos.entry_reason) { continue; }
                                             if let Some(&px) = try_updates.get(&pos.symbol) {
                                                 pos.live_price = px;
                                                 if px > pos.peak_price {

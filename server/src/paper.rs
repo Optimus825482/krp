@@ -363,6 +363,10 @@ pub struct OpenOppPosition {
     pub last_exit_label: String,
 }
 
+pub fn is_v4_managed(entry_reason: &str) -> bool {
+    entry_reason.starts_with("V4 ") || entry_reason.starts_with("M1 PATLAMA")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClosedOppTrade {
     pub id: i64,
@@ -821,7 +825,7 @@ impl PaperPortfolio {
         // 1) Açık pozisyonları güncelle ve çıkış kararlarını uygula
         let mut actions: Vec<(usize, ExitDecision)> = Vec::new();
         for (idx, pos) in self.open_positions.iter_mut().enumerate() {
-            if pos.entry_reason.starts_with("V4 ") { continue; }
+            if is_v4_managed(&pos.entry_reason) { continue; }
             let row = row_map.get(&pos.symbol.to_uppercase()).copied();
             if let Some(r) = row {
                 if r.last_price > 0.0 && r.last_price.is_finite() {
@@ -1137,7 +1141,7 @@ impl PaperPortfolio {
         };
         self.cash_try += net_proceeds;
         let norm = pos.symbol.to_uppercase();
-        let cd_ts = if pos.entry_reason.starts_with("V4 ") {
+        let cd_ts = if is_v4_managed(&pos.entry_reason) {
             let total = net_pnl_try + self.closed_trades.iter().filter(|t| t.id == pos.id && t.is_partial)
                 .map(|t| t.net_pnl_try).sum::<f64>();
             now_sec - SYMBOL_COOLDOWN_SEC + if total < 0. { 600 } else { 300 }

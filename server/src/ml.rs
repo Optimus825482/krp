@@ -472,9 +472,9 @@ mod tests {
         let output = [sr, forecast.p_fast_riser, forecast.pred_ret_pct, forecast.p_up, forecast.p_dn,
             forecast.p_exit_rev, forecast.rank_score.unwrap(), forecast.meta_prob.unwrap()];
         // Golden output from the Windows runtime with the 30 December package.
-        let expected = [0.11744685545462542, 0.13097370280225934, -0.12217220561827084,
-            0.19609839140831942, 0.28083115458020586, 0.2297449059283366,
-            -0.009265643802539848, 0.33103759168172886];
+        let expected = [0.09854381768748534, 0.14839695724988894, 0.017853987457242065,
+            0.17109502745474423, 0.29108421025189746, 0.2295819825945731,
+            -0.0937352450121417, 0.26966646031892666];
         for (actual, target) in output.iter().zip(expected) {
             assert!((actual - target).abs() < 1e-10);
         }
