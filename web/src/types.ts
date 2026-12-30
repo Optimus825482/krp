@@ -96,6 +96,7 @@ export interface PaperSummaryDto {
   profit_factor: number;
   open_positions: OpenOppPosition[];
   closed_trades: ClosedOppTrade[];
+  alloc_pct?: number;
   entry_cfg?: EntryGateConfig;
 }
 

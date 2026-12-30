@@ -8,9 +8,9 @@ export const DEFAULT_ENTRY_GATE: EntryGateConfig = {
   max_stop_risk_fast: 0.16,
   max_climax_liq_usdt: 7500,
   min_ml15_pct: 0,
-  max_spread_pct: 0.3,
-  min_edge_cost_mult: 0.85,
-  require_up_gt_dn: true,
+  max_spread_pct: 1.5,
+  min_edge_cost_mult: 0,
+  require_up_gt_dn: false,
 };
 
 const FIELD_BOUNDS = {
@@ -56,7 +56,7 @@ export function EntryGateSettings({
       ['max_climax_liq_usdt', 'Max Liq ($)', draft.max_climax_liq_usdt],
       ['min_ml15_pct', 'Min ML15 (%)', draft.min_ml15_pct],
       ['max_spread_pct', 'Max Spread (%)', draft.max_spread_pct],
-      ['min_edge_cost_mult', 'Min Edge/Maliyet', draft.min_edge_cost_mult ?? 0.85],
+      ['min_edge_cost_mult', 'Min Edge/Maliyet', draft.min_edge_cost_mult ?? 0],
     ];
     for (const [, label, val] of rawFields) {
       if (!Number.isFinite(val)) {
@@ -72,7 +72,7 @@ export function EntryGateSettings({
       max_climax_liq_usdt: clamp(draft.max_climax_liq_usdt, ...FIELD_BOUNDS.max_climax_liq_usdt),
       min_ml15_pct: clamp(draft.min_ml15_pct, ...FIELD_BOUNDS.min_ml15_pct),
       max_spread_pct: clamp(draft.max_spread_pct, ...FIELD_BOUNDS.max_spread_pct),
-      min_edge_cost_mult: clamp(draft.min_edge_cost_mult ?? 0.85, ...FIELD_BOUNDS.min_edge_cost_mult),
+      min_edge_cost_mult: clamp(draft.min_edge_cost_mult ?? 0, ...FIELD_BOUNDS.min_edge_cost_mult),
     };
     if (sanitized.max_stop_risk_fast > sanitized.max_stop_risk) {
       setDraft(sanitized);
@@ -204,7 +204,7 @@ export function EntryGateSettings({
             min={0}
             max={3}
             step={0.05}
-            value={draft.min_edge_cost_mult ?? 0.85}
+            value={draft.min_edge_cost_mult ?? 0}
             onChange={(e) => setDraft({ ...draft, min_edge_cost_mult: Number(e.target.value) })}
             className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 font-mono tabular-nums text-[var(--text)]"
           />

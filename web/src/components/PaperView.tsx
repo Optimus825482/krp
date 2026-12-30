@@ -1,3 +1,4 @@
+import { AllocationControl } from './AllocationControl';
 import { useState } from 'react';
 import { Power, RefreshCw, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 import { useAppStore } from '../store';
@@ -110,7 +111,7 @@ export function PaperView() {
           </div>
           <div className="mt-1 text-[11px] text-[var(--muted)]">
             Serbest: {paper.cash_try.toFixed(2)} TL · Açık: {paper.open_value_try.toFixed(2)} TL (
-            {paper.open_positions.length}/3)
+            {paper.open_positions.length}/5)
           </div>
         </div>
 
@@ -201,6 +202,11 @@ export function PaperView() {
         </div>
       </div>
 
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+        <AllocationControl mode="Paper" value={paper.alloc_pct ?? 50} free={paper.cash_try} disabled={busy}
+          save={alloc_pct => postAction('/api/paper/allocation', { alloc_pct })} />
+      </div>
+
       {showCfg && (
         <EntryGateSettings
           title="OTONOM PAPER GİRİŞ EŞİKLERİ"
@@ -220,11 +226,11 @@ export function PaperView() {
       {/* Açık Pozisyonlar (Binance TR Tablosu) */}
       <div className="overflow-x-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
         <div className="border-b border-[var(--border)] bg-[var(--subbar)] px-3 py-2 text-xs font-semibold text-[var(--text)]">
-          AÇIK POZİSYONLAR ({paper.open_positions.length}/3)
+          AÇIK POZİSYONLAR ({paper.open_positions.length}/5)
         </div>
         {paper.open_positions.length === 0 ? (
           <div className="p-4 text-xs text-[var(--muted)]">
-            Açık pozisyon yok. Pozitif ML15 + katalizör şartlarını sağlayan fırsat görüldüğünde otonom alım yapılır.
+            Açık pozisyon yok. V4, uygun fırsatlarda Binance TR alış ve satış kademelerini izler.
           </div>
         ) : (
           <table className="w-full text-left border-collapse text-xs">

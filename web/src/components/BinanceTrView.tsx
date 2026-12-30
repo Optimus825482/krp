@@ -1,3 +1,4 @@
+import { AllocationControl } from './AllocationControl';
 import { Suspense, lazy, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Bot, Plus, Power, RefreshCw, Search, ShieldAlert, SlidersHorizontal, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
@@ -187,7 +188,6 @@ export function BinanceTrView() {
   const [autoBusy, setAutoBusy] = useState(false);
   const [autoScanning, setAutoScanning] = useState(false);
   const [showAutoCfg, setShowAutoCfg] = useState(false);
-  const [allocInput, setAllocInput] = useState('25');
   const [subTab, setSubTab] = useState<'positions' | 'orders' | 'history' | 'smart_stop'>('positions');
   const [hideSmall, setHideSmall] = useState(true);
   const [showOrderPanel, setShowOrderPanel] = useState(false);
@@ -337,15 +337,18 @@ export function BinanceTrView() {
         if (d && Array.isArray(d.symbols)) setAllSymbols(d.symbols);
       })
       .catch(() => {});
-    fetch('/api/tr/auto')
+    const refreshAuto = () => fetch('/api/tr/auto', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((d: TrAutoState | null) => {
         if (d) {
           setAutoState(d);
-          setAllocInput(String(Math.round(d.alloc_pct ?? 25)));
         }
       })
       .catch(() => {});
+    void refreshAuto();
+    const autoTimer = window.setInterval(() => {
+      if (!document.hidden && navigator.onLine) void refreshAuto();
+    }, 10000);
     const onDeskRefresh = () => {
       setPendingRequest(loadPendingTradeRequest());
       if (!(typeof navigator !== 'undefined' && navigator.onLine === false)) {
@@ -356,6 +359,7 @@ export function BinanceTrView() {
     const t = window.setInterval(() => refreshAccount(false), 5000);
     return () => {
       window.clearInterval(t);
+      window.clearInterval(autoTimer);
       window.removeEventListener('desk-refresh', onDeskRefresh);
     };
   }, []);
@@ -1012,7 +1016,7 @@ export function BinanceTrView() {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={autoBusy || autoScanning || isOffline}
+                disabled={!autoState || autoBusy || autoScanning || isOffline || (!autoState.enabled && tradeBlocked)}
                 onClick={async () => {
                   if (isOffline) {
                     setMsg(OFFLINE_TRADE_ERROR);
@@ -1022,7 +1026,7 @@ export function BinanceTrView() {
                   if (
                     nextEnabled &&
                     !window.confirm(
-                      'Gerçek Binance TR hesabında otonom alım sistemi açılsın mı? Uygun fırsat bulunduğunda serbest TRY bakiyesiyle otomatik piyasa alımı yapılır.'
+                      `Gerçek hesapta V4 piyasa emirleri etkinleştirilsin mi? Her alım kalan TL’nin %${autoState?.alloc_pct ?? 50} kadarını kullanır. Açık V4 işlemlerinde otomatik satış, yeni alımlar kapatılsa da devam eder.`
                     )
                   ) {
                     return;
@@ -1037,11 +1041,10 @@ export function BinanceTrView() {
                     } else if (data) {
                       setAutoState(data as unknown as TrAutoState);
                       const next = data as unknown as TrAutoState;
-                      setAllocInput(String(Math.round(next.alloc_pct ?? 25)));
                       setMsg(
                         next.enabled
                           ? 'Gerçek hesap otonom sistemi DEVREYE ALINDI. "Tarama Yap" ile hemen fırsat arayabilirsiniz.'
-                          : 'Gerçek hesap otonom sistemi kapatıldı.'
+                          : 'Yeni alımlar kapatıldı. Açık V4 işlemlerinin satış takibi sürüyor.'
                       );
                     }
                   } catch (err) {
@@ -1057,54 +1060,27 @@ export function BinanceTrView() {
                 }`}
               >
                 <Power className="w-3.5 h-3.5" />
-                {autoState?.enabled ? 'Otonom İşlemi Kapat' : 'Otonom İşlemi Aç'}
+                {autoState?.enabled ? 'Yeni alımları kapat' : 'Otonom İşlemi Aç'}
               </button>
 
-              <label className="flex items-center gap-1.5 text-[var(--muted)]">
-                <span>Tahsis:</span>
-                <input
-                  type="number"
-                  min={5}
-                  max={90}
-                  step={5}
-                  disabled={isOffline}
-                  value={allocInput}
-                  onChange={(e) => setAllocInput(e.target.value)}
-                  onBlur={async () => {
-                    if (isOffline) {
-                      setMsg(OFFLINE_TRADE_ERROR);
-                      return;
+              <AllocationControl mode="Gerçek" value={autoState?.alloc_pct ?? 50} free={tr?.free_try ?? 0}
+                disabled={!autoState || tradeBlocked || autoBusy || autoScanning}
+                save={async alloc_pct => {
+                  setAutoBusy(true);
+                  try {
+                    const { response, result } = await postTrAction('/api/tr/auto/toggle', { alloc_pct });
+                    if (!response.ok || !result || result.ok === false) {
+                      setMsg(result?.error || 'Oran kaydedilemedi.');
+                      return false;
                     }
-                    const num = Number(allocInput);
-                    if (!Number.isFinite(num)) return;
-                    try {
-                      const { response: res, result: data } = await postTrAction('/api/tr/auto/toggle', {
-                        alloc_pct: num,
-                      });
-                      if (!res.ok || data?.ok === false) {
-                        setMsg(data?.error || `Tahsis oranı güncellenemedi (HTTP ${res.status}).`);
-                        return;
-                      }
-                      if (data) {
-                        const next = data as unknown as TrAutoState;
-                        setAutoState(next);
-                        setAllocInput(String(Math.round(next.alloc_pct ?? 25)));
-                      }
-                    } catch (err) {
-                      setMsg(
-                        err instanceof Error
-                          ? err.message
-                          : 'Tahsis oranı güncellenirken sunucuya ulaşılamadı.',
-                      );
-                    }
-                  }}
-                  className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-right font-mono text-[var(--text)] disabled:opacity-50"
-                />
-                <span>%</span>
-                <span className="font-mono text-[11px] text-[var(--text)]">
-                  (≈{(((tr?.free_try ?? 0) * Math.min(90, Math.max(5, Number(allocInput) || 25))) / 100).toFixed(0)} TL)
-                </span>
-              </label>
+                    setAutoState(result as unknown as TrAutoState);
+                    return true;
+                  } catch {
+                    return false;
+                  } finally {
+                    setAutoBusy(false);
+                  }
+                }} />
 
               {autoState?.enabled && (
                 <button

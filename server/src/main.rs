@@ -7,6 +7,8 @@ mod desktop;
 mod liquidation;
 mod m1_events;
 mod market;
+mod v4;
+mod live_v4;
 mod ml;
 mod opportunity;
 mod paper;
@@ -68,6 +70,7 @@ async fn main() {
     let liq_state = liquidation::spawn_liquidation_listener();
     let rt = AppRuntime::new(pool, db_error, liq_state, &cfg).await;
     market::spawn_scanner_loop(rt.clone());
+    tokio::spawn(v4::run(rt.clone()));
     market::spawn_live_price_ws(rt.clone());
     market::spawn_smart_stops(rt.clone());
 
@@ -99,6 +102,7 @@ async fn main() {
         .route("/api/paper/toggle", post(api_paper_toggle))
         .route("/api/paper/reset", post(api_paper_reset))
         .route("/api/paper/close", post(api_paper_close))
+        .route("/api/paper/allocation", post(api_paper_allocation))
         .route("/api/paper/config", post(api_paper_config))
         .route("/api/paper/scan", post(api_paper_scan))
         .route("/api/tr/auto", get(api_tr_auto_status))
@@ -296,6 +300,7 @@ async fn api_paper_toggle(State(st): State<ServerState>) -> PaperResponse {
     let mut pf = st.rt.paper.write().await;
     let mut next = pf.clone();
     next.enabled = !next.enabled;
+    next.generation += 1;
     pf.commit_candidate(st.rt.pool.as_ref(), next, &[], false).await.map_err(paper_error)?;
     Ok(Json(pf.summary()))
 }
@@ -338,7 +343,25 @@ async fn api_paper_config(
     Json(cfg): Json<paper::EntryGateConfig>,
 ) -> PaperResponse {
     let mut pf = st.rt.paper.write().await;
-    pf.entry_cfg = cfg.sanitized();
+    let mut next = pf.clone();
+    next.entry_cfg = cfg.sanitized();
+    next.generation += 1;
+    pf.commit_candidate(st.rt.pool.as_ref(), next, &[], false).await.map_err(paper_error)?;
+    Ok(Json(pf.summary()))
+}
+
+#[derive(Deserialize)]
+struct Allocation { alloc_pct: f64 }
+
+async fn api_paper_allocation(State(st): State<ServerState>, Json(req): Json<Allocation>) -> PaperResponse {
+    if !(5.0..=90.0).contains(&req.alloc_pct) {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"Oran %5–90 aralığında olmalı."}))));
+    }
+    let mut pf = st.rt.paper.write().await;
+    let mut next = pf.clone();
+    next.alloc_pct = req.alloc_pct;
+    next.generation += 1;
+    pf.commit_candidate(st.rt.pool.as_ref(), next, &[], false).await.map_err(paper_error)?;
     Ok(Json(pf.summary()))
 }
 
@@ -374,7 +397,7 @@ async fn api_paper_scan(State(st): State<ServerState>) -> impl IntoResponse {
         .map(|p| p.symbol.clone())
         .collect();
     let message = if opened.is_empty() {
-        "Tarama tamamlandı: giriş şartını sağlayan yeni fırsat bulunamadı.".to_string()
+        "V4 taraması tamamlandı. Uygun sinyallerde geri çekilme bekleniyor.".to_string()
     } else {
         format!(
             "Tarama tamamlandı: {} yeni paper pozisyonu açıldı ({}).",
@@ -435,16 +458,24 @@ async fn api_tr_auto_toggle(
         }
     }
     {
-        let mut auto = st.rt.real_auto.write().await;
-        if let Some(en) = req.enabled {
-            auto.set_enabled(en);
-        }
+        let mut state = st.rt.real_auto.write().await;
+        if req.enabled == Some(false) { state.set_enabled(false); }
+        let mut auto = state.clone();
+        if req.enabled == Some(true) { auto.set_enabled(true); }
         if let Some(pct) = req.alloc_pct {
+            if !(5.0..=90.0).contains(&pct) {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"Oran %5–90 aralığında olmalı."}))).into_response();
+            }
             auto.set_alloc_pct(pct);
         }
-        if let Some(cfg) = req.entry_cfg {
-            auto.entry_cfg = cfg.sanitized();
+        if let Some(cfg) = req.entry_cfg { auto.entry_cfg = cfg.sanitized(); }
+        auto.generation += 1;
+        if auto.enabled || req.enabled != Some(false) {
+            if let Err(e) = live_v4::save_preferences(&st.rt, &auto).await {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":e}))).into_response();
+            }
         }
+        *state = auto;
     }
     Json(build_tr_auto_dto(&st.rt).await).into_response()
 }
@@ -467,20 +498,8 @@ async fn api_tr_auto_scan(State(st): State<ServerState>) -> impl IntoResponse {
         )
             .into_response();
     }
-    match market::execute_real_auto_entries(&st.rt).await {
-        Ok((opened, message)) => Json(serde_json::json!({
-            "ok": true,
-            "opened": opened,
-            "message": message,
-            "state": build_tr_auto_dto(&st.rt).await,
-        }))
-        .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
-    }
+    Json(serde_json::json!({"ok":true, "opened":[], "message":"V4 tarandı. Uygun sinyallerde geri çekilme bekleniyor.",
+        "state":build_tr_auto_dto(&st.rt).await})).into_response()
 }
 
 #[derive(Serialize)]
@@ -1691,6 +1710,39 @@ async fn handle_ws(socket: WebSocket, st: ServerState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[sqlx::test]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn v4_independent_allocation_routes(pool: sqlx::PgPool) {
+        let cfg = config::AppConfig {
+            port: 0,
+            web_dist_dir: String::new(),
+            database_url: None,
+            app_pin: "v4-test".into(),
+            session_secret: "isolated-v4-test-secret".into(),
+            binance_tr_api_key: Some("v4-test-key".into()),
+            binance_tr_api_secret: Some("v4-test-secret".into()),
+            llm_api_url: None,
+            llm_api_key: None,
+            llm_model: String::new(),
+        };
+        let rt = AppRuntime::new(Some(pool.clone()), None, Default::default(), &cfg).await;
+        let auth = AuthState::new(cfg.app_pin.clone(), cfg.session_secret.clone());
+        let st = ServerState { cfg, auth, rt };
+        let save_real = |pct| api_tr_auto_toggle(State(st.clone()), Json(TrAutoToggleReq {
+            enabled: None, alloc_pct: Some(pct), entry_cfg: None,
+        }));
+        assert_eq!(save_real(91.).await.into_response().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(save_real(32.5).await.into_response().status(), StatusCode::OK);
+        assert_eq!(st.rt.paper.read().await.alloc_pct, 50.);
+        let paper = api_paper_allocation(State(st.clone()), Json(Allocation { alloc_pct: 47.5 })).await.unwrap();
+        assert_eq!(paper.alloc_pct, 47.5);
+        let restored = AppRuntime::new(Some(pool), None, Default::default(), &st.cfg).await;
+        assert_eq!(restored.paper.read().await.alloc_pct, 47.5);
+        let auto = restored.real_auto.read().await;
+        assert_eq!(auto.alloc_pct, 32.5);
+        assert!(!auto.enabled);
+    }
 
     #[sqlx::test]
     #[ignore = "requires disposable PostgreSQL"]

@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 pub const INITIAL_CAPITAL_TRY: f64 = 10_000.0;
 const COMMISSION_RATE: f64 = 0.0010;
-const MAX_OPEN_POSITIONS: usize = 3;
+pub(crate) const MAX_OPEN_POSITIONS: usize = 5;
 pub const SYMBOL_COOLDOWN_SEC: i64 = 900;
-const DAILY_DRAWDOWN_LIMIT_PCT: f64 = -4.0;
+pub(crate) const DAILY_DRAWDOWN_LIMIT_PCT: f64 = -4.0;
 const MIN_ORDER_TRY: f64 = 250.0;
 
 /// 3-state causal market regime classification (Faz 4.2 parity with desktop).
@@ -379,6 +379,9 @@ impl Default for EntryGateConfig {
 }
 
 impl EntryGateConfig {
+    pub fn v4() -> Self {
+        Self { max_spread_pct: 1.5, min_edge_cost_mult: 0., require_up_gt_dn: false, ..Self::default() }
+    }
     pub fn sanitized(&self) -> Self {
         let mut s = self.clone();
         if !s.min_score.is_finite() { s.min_score = 38.0; }
@@ -419,11 +422,13 @@ pub struct PaperSummaryDto {
     pub closed_trades: Vec<ClosedOppTrade>,
     #[serde(default)]
     pub closed_total: usize,
+    pub alloc_pct: f64,
     pub entry_cfg: EntryGateConfig,
 }
 
 #[derive(Clone)]
 pub struct PaperPortfolio {
+    pub generation: u64,
     pub(crate) load_failed: bool,
     pub enabled: bool,
     pub initial_capital_try: f64,
@@ -435,12 +440,15 @@ pub struct PaperPortfolio {
     pub closed_trades: Vec<ClosedOppTrade>,
     pub closed_total: usize,
     pub cooldowns: HashMap<String, i64>,
+    pub alloc_pct: f64,
     pub entry_cfg: EntryGateConfig,
 }
 
 impl Default for PaperPortfolio {
     fn default() -> Self {
         Self {
+            generation: 0,
+            alloc_pct: 50.,
             load_failed: false,
             enabled: true,
             initial_capital_try: INITIAL_CAPITAL_TRY,
@@ -452,7 +460,7 @@ impl Default for PaperPortfolio {
             closed_trades: Vec::new(),
             closed_total: 0,
             cooldowns: HashMap::new(),
-            entry_cfg: EntryGateConfig::default(),
+            entry_cfg: EntryGateConfig::v4(),
         }
     }
 }
@@ -472,13 +480,15 @@ impl PaperPortfolio {
         let mut tx = p.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx).await?;
-        let state_row = sqlx::query_as::<_, (bool, f64, f64, String, f64, i64, serde_json::Value)>(
-            "SELECT enabled, initial_capital_try, cash_try, day_str, day_start_equity_try, next_pos_id, cooldowns FROM paper_portfolio_state WHERE id = 1",
+        let state_row = sqlx::query_as::<_, (bool, f64, f64, String, f64, i64, serde_json::Value, f64, Option<sqlx::types::Json<EntryGateConfig>>)>(
+            "SELECT enabled, initial_capital_try, cash_try, day_str, day_start_equity_try, next_pos_id, cooldowns, alloc_pct, entry_cfg FROM paper_portfolio_state WHERE id = 1",
         )
         .fetch_optional(&mut *tx).await?;
 
         let mut pf = Self::default();
-        if let Some((en, init_cap, cash, day_str, day_eq, next_id, cds)) = state_row {
+        if let Some((en, init_cap, cash, day_str, day_eq, next_id, cds, pct, cfg)) = state_row {
+            pf.alloc_pct = pct;
+            if let Some(c) = cfg { pf.entry_cfg = c.sanitized(); }
             pf.enabled = en;
             pf.initial_capital_try = init_cap;
             pf.cash_try = cash;
@@ -553,8 +563,8 @@ impl PaperPortfolio {
         }
         let cds = serde_json::to_value(&self.cooldowns).unwrap_or_else(|_| serde_json::json!({}));
         sqlx::query(
-            "INSERT INTO paper_portfolio_state (id, enabled, initial_capital_try, cash_try, day_str, day_start_equity_try, next_pos_id, cooldowns, updated_at)
-             VALUES (1, $1, $2, $3, $4, $5, $6, $7, NOW())
+            "INSERT INTO paper_portfolio_state (id, enabled, initial_capital_try, cash_try, day_str, day_start_equity_try, next_pos_id, cooldowns, alloc_pct, entry_cfg, updated_at)
+             VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
              ON CONFLICT (id) DO UPDATE SET
                enabled = EXCLUDED.enabled,
                initial_capital_try = EXCLUDED.initial_capital_try,
@@ -563,6 +573,7 @@ impl PaperPortfolio {
                day_start_equity_try = EXCLUDED.day_start_equity_try,
                next_pos_id = EXCLUDED.next_pos_id,
                cooldowns = EXCLUDED.cooldowns,
+               alloc_pct = EXCLUDED.alloc_pct, entry_cfg = EXCLUDED.entry_cfg,
                updated_at = NOW()",
         )
         .bind(self.enabled)
@@ -572,6 +583,8 @@ impl PaperPortfolio {
         .bind(self.day_start_equity_try)
         .bind(self.next_id)
         .bind(cds)
+        .bind(self.alloc_pct)
+        .bind(sqlx::types::Json(&self.entry_cfg))
         .execute(&mut *tx)
         .await?;
 
@@ -662,29 +675,18 @@ impl PaperPortfolio {
         } else {
             0.0
         };
-        let wins = self
-            .closed_trades
-            .iter()
-            .filter(|t| t.net_pnl_try > 0.0)
-            .count();
-        let losses = self.closed_trades.len().saturating_sub(wins);
-        let win_rate_pct = if !self.closed_trades.is_empty() {
-            wins as f64 / self.closed_trades.len() as f64 * 100.0
-        } else {
-            0.0
-        };
-        let gw: f64 = self
-            .closed_trades
-            .iter()
-            .filter(|t| t.net_pnl_try > 0.0)
-            .map(|t| t.net_pnl_try)
-            .sum();
-        let gl: f64 = self
-            .closed_trades
-            .iter()
-            .filter(|t| t.net_pnl_try < 0.0)
-            .map(|t| t.net_pnl_try.abs())
-            .sum();
+        // A V4 partial fill contributes to the result only once the position closes.
+        let mut pnl = HashMap::<i64, f64>::new();
+        for t in &self.closed_trades {
+            *pnl.entry(t.id).or_default() += t.net_pnl_try;
+        }
+        let results: Vec<_> = self.closed_trades.iter().filter(|t| !t.is_partial)
+            .map(|t| pnl[&t.id]).collect();
+        let wins = results.iter().filter(|&&n| n > 0.).count();
+        let losses = results.len() - wins;
+        let win_rate_pct = wins as f64 / results.len().max(1) as f64 * 100.;
+        let gw: f64 = results.iter().map(|n| n.max(0.)).sum();
+        let gl: f64 = results.iter().map(|n| (-n).max(0.)).sum();
         let profit_factor = if gl > 1e-6 {
             gw / gl
         } else if gw > 0.0 {
@@ -708,6 +710,7 @@ impl PaperPortfolio {
             open_positions: self.open_positions.clone(),
             closed_trades: self.closed_trades.clone(),
             closed_total: self.closed_total.max(self.closed_trades.len()),
+            alloc_pct: self.alloc_pct,
             entry_cfg: self.entry_cfg.clone(),
         }
     }
@@ -719,7 +722,7 @@ impl PaperPortfolio {
             self.day_str = today;
             self.day_start_equity_try = self.total_equity();
         }
-        let (regime, _regime_conf, regime_mult) = infer_market_regime(opp_rows);
+        let (regime, _regime_conf, _) = infer_market_regime(opp_rows);
         let exit_prof = regime_exit_profile(regime);
 
         let row_map: HashMap<String, &OpportunityRow> = opp_rows
@@ -730,6 +733,7 @@ impl PaperPortfolio {
         // 1) Açık pozisyonları güncelle ve çıkış kararlarını uygula
         let mut actions: Vec<(usize, ExitDecision)> = Vec::new();
         for (idx, pos) in self.open_positions.iter_mut().enumerate() {
+            if pos.entry_reason.starts_with("V4 ") { continue; }
             let row = row_map.get(&pos.symbol.to_uppercase()).copied();
             if let Some(r) = row {
                 if r.last_price > 0.0 && r.last_price.is_finite() {
@@ -864,15 +868,6 @@ impl PaperPortfolio {
         // 2) Yeni fırsat girişleri
         self.cooldowns
             .retain(|_, ts| now_sec.saturating_sub(*ts) < SYMBOL_COOLDOWN_SEC);
-
-        if self.enabled && self.daily_pnl_pct() > DAILY_DRAWDOWN_LIMIT_PCT {
-            for row in opp_rows {
-                if self.open_positions.len() >= MAX_OPEN_POSITIONS {
-                    break;
-                }
-                self.try_open_from_row_in_regime(row, now_sec, wall, regime, regime_mult);
-            }
-        }
 
         newly_closed
     }
@@ -1054,7 +1049,11 @@ impl PaperPortfolio {
         };
         self.cash_try += net_proceeds;
         let norm = pos.symbol.to_uppercase();
-        let cd_ts = if net_pnl_try < 0.0 {
+        let cd_ts = if pos.entry_reason.starts_with("V4 ") {
+            let total = net_pnl_try + self.closed_trades.iter().filter(|t| t.id == pos.id && t.is_partial)
+                .map(|t| t.net_pnl_try).sum::<f64>();
+            now_sec - SYMBOL_COOLDOWN_SEC + if total < 0. { 600 } else { 300 }
+        } else if net_pnl_try < 0.0 {
             now_sec + SYMBOL_COOLDOWN_SEC
         } else {
             now_sec
@@ -1086,9 +1085,8 @@ impl PaperPortfolio {
     }
 
     pub fn reset_10k(&mut self) {
-        let enabled = self.enabled;
-        *self = Self::default();
-        self.enabled = enabled;
+        *self = Self { enabled: self.enabled, generation: self.generation.wrapping_add(1),
+            entry_cfg: self.entry_cfg.clone(), alloc_pct: self.alloc_pct, ..Self::default() };
     }
 }
 
@@ -1277,10 +1275,10 @@ pub fn compute_position_size_in_regime_try(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn sample_row(tier: &str, score: f64, liq: f64) -> OpportunityRow {
+    pub(crate) fn sample_row(tier: &str, score: f64, liq: f64) -> OpportunityRow {
         OpportunityRow {
             symbol: "HOMETRY".into(),
             base: "HOME".into(),

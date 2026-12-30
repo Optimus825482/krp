@@ -92,11 +92,11 @@ impl Default for RealAutoState {
         Self {
             enabled: false,
             generation: 0,
-            alloc_pct: 25.0,
+            alloc_pct: 50.0,
             prefer_maker: false,
             last_scan_msg: None,
             last_opened: Vec::new(),
-            entry_cfg: crate::paper::EntryGateConfig::default(),
+            entry_cfg: crate::paper::EntryGateConfig::v4(),
         }
     }
 }
@@ -119,6 +119,7 @@ impl RealAutoState {
 pub struct AppRuntime {
     pub latest: RwLock<MarketSnapshotDto>,
     pub paper: RwLock<PaperPortfolio>,
+    pub watches: Mutex<Vec<crate::v4::Watch>>,
     pub real_auto: RwLock<RealAutoState>,
     pub scan_exec_lock: Mutex<()>,
     pub settings: RwLock<RuntimeSettings>,
@@ -180,7 +181,8 @@ impl AppRuntime {
         Arc::new(Self {
             latest: RwLock::new(init_snap),
             paper: RwLock::new(paper),
-            real_auto: RwLock::new(RealAutoState::default()),
+            watches: Mutex::default(),
+            real_auto: RwLock::new(crate::live_v4::preferences(pool.as_ref()).await),
             scan_exec_lock: Mutex::new(()),
             settings: RwLock::new(settings),
             mem_cache: RwLock::new(mem_cache),
@@ -1002,6 +1004,7 @@ pub fn spawn_live_price_ws(rt: Arc<AppRuntime>) {
                                     let paper_dto = {
                                         let mut pf = rt.paper.write().await;
                                         for pos in &mut pf.open_positions {
+                                            if pos.entry_reason.starts_with("V4 ") { continue; }
                                             if let Some(&px) = try_updates.get(&pos.symbol) {
                                                 pos.live_price = px;
                                                 if px > pos.peak_price {
@@ -1165,6 +1168,7 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
     let mut rows = opportunity::evaluate_batch(&fresh_snaps, &mom_snapshot, &liq_summary.per_symbol_5m);
     opportunity::attach_m1_candles(&rt.client, &mut rows, &mom_snapshot, now_sec).await;
 
+    crate::v4::arm(rt, &rows).await;
     let paper_dto = {
         let mut pf = rt.paper.write().await;
         if pf.load_failed {
@@ -1271,15 +1275,9 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
         let _ = rt.tx.send(json);
     }
 
-    if rt.real_auto.read().await.enabled && rt.trade_lock.try_lock().is_ok() {
-        let _ = execute_real_auto_entries(rt).await;
-    }
-
     Ok(())
 }
 
-const REAL_AUTO_MIN_TRY: f64 = 250.0;
-const REAL_AUTO_MAX_POS: usize = 3;
 const HYBRID_MAKER_MAX_WAIT_MS: u64 = 4_000;
 
 /// Optional spot buy helper that routes through Binance TR post-only `LIMIT_MAKER`
@@ -1309,160 +1307,6 @@ pub async fn buy_spot_prefer_maker(
         crate::binance_tr::market_buy(client, api_key, api_secret, symbol, try_amount).await?;
         Ok("MARKET".to_string())
     }
-}
-
-pub async fn execute_real_auto_entries(
-    rt: &Arc<AppRuntime>,
-) -> Result<(Vec<String>, String), String> {
-    let settings = rt.settings.read().await.clone();
-    if settings.binance_tr_api_key.trim().is_empty()
-        || settings.binance_tr_api_secret.trim().is_empty()
-    {
-        return Err("Binance TR API anahtarı tanımlı değil.".to_string());
-    }
-    let client = rt.client.clone();
-    let api_key = settings.binance_tr_api_key.clone();
-    let api_secret = settings.binance_tr_api_secret.clone();
-    let rt_prices = rt.clone();
-    let buy_client = rt.client.clone();
-    let buy_key = settings.binance_tr_api_key.clone();
-    let buy_secret = settings.binance_tr_api_secret.clone();
-
-    run_real_auto_entries_with(
-        rt,
-        move || async move {
-            let prices = rt_prices.last_all_prices.read().await.clone();
-            crate::binance_tr::fetch_account_summary(&client, &api_key, &api_secret, &prices).await
-        },
-        move |norm, alloc, prefer_maker| {
-            let c = buy_client.clone();
-            let k = buy_key.clone();
-            let s = buy_secret.clone();
-            async move { buy_spot_prefer_maker(&c, &k, &s, &norm, alloc, prefer_maker).await }
-        },
-    )
-    .await
-}
-
-async fn is_real_auto_active(rt: &AppRuntime, start_gen: u64) -> bool {
-    let st = rt.real_auto.read().await;
-    st.enabled && st.generation == start_gen
-}
-
-async fn run_real_auto_entries_with<FA, FAFut, FB, FBFut>(
-    rt: &Arc<AppRuntime>,
-    fetch_account: FA,
-    mut place_buy: FB,
-) -> Result<(Vec<String>, String), String>
-where
-    FA: FnOnce() -> FAFut,
-    FAFut: std::future::Future<Output = crate::binance_tr::TrAccountSummary>,
-    FB: FnMut(String, f64, bool) -> FBFut,
-    FBFut: std::future::Future<Output = Result<String, String>>,
-{
-    let (enabled, start_gen, alloc_pct, prefer_maker, entry_cfg) = {
-        let st = rt.real_auto.read().await;
-        (
-            st.enabled,
-            st.generation,
-            st.alloc_pct,
-            st.prefer_maker,
-            st.entry_cfg.clone(),
-        )
-    };
-    if !enabled {
-        return Err("Gerçek hesap otonom sistemi kapalı.".to_string());
-    }
-
-    let _trade = rt.trade_lock.lock().await;
-    if !is_real_auto_active(rt, start_gen).await {
-        return Err("Gerçek hesap otonom sistemi kapatıldı.".to_string());
-    }
-
-    let acct = fetch_account().await;
-    if let Some(err) = acct.error {
-        return Err(format!("Hesap okunamadı: {err}"));
-    }
-    if !is_real_auto_active(rt, start_gen).await {
-        return Err("Gerçek hesap otonom sistemi kapatıldı.".to_string());
-    }
-
-    let mut held_symbols: HashSet<String> = acct
-        .balances
-        .iter()
-        .filter(|b| b.asset != "TRY" && b.try_value > 10.0)
-        .map(|b| format!("{}TRY", b.asset.to_uppercase()))
-        .collect();
-    if held_symbols.len() >= REAL_AUTO_MAX_POS {
-        let msg = format!(
-            "Gerçek otonom tarama: {}/{} pozisyon zaten açık.",
-            held_symbols.len(),
-            REAL_AUTO_MAX_POS
-        );
-        let mut st = rt.real_auto.write().await;
-        st.last_opened.clear();
-        st.last_scan_msg = Some(msg.clone());
-        return Ok((Vec::new(), msg));
-    }
-
-    let mut free_try = acct.free_try.max(0.0);
-    let rows = rt.latest.read().await.rows.clone();
-    let mut opened = Vec::new();
-    let mut errors = Vec::new();
-
-    for row in &rows {
-        if !is_real_auto_active(rt, start_gen).await {
-            break;
-        }
-        if held_symbols.len() >= REAL_AUTO_MAX_POS {
-            break;
-        }
-        if !crate::paper::qualifies_for_entry_with(row, &entry_cfg)
-            || scanner::is_banned_symbol(&row.symbol)
-        {
-            continue;
-        }
-        let norm = row.symbol.replace('_', "").to_uppercase();
-        if held_symbols.contains(&norm) {
-            continue;
-        }
-        let alloc = (free_try * (alloc_pct / 100.0)).min(free_try);
-        if alloc < REAL_AUTO_MIN_TRY {
-            break;
-        }
-        if !is_real_auto_active(rt, start_gen).await {
-            break;
-        }
-        match place_buy(norm.clone(), alloc, prefer_maker).await {
-            Ok(_mode) => {
-                held_symbols.insert(norm.clone());
-                free_try = (free_try - alloc).max(0.0);
-                opened.push(norm);
-            }
-            Err(e) => errors.push(format!("{norm}: {e}")),
-        }
-    }
-
-    let msg = if !opened.is_empty() {
-        format!(
-            "Gerçek otonom tarama: {} işlem açıldı ({}).",
-            opened.len(),
-            opened.join(", ")
-        )
-    } else if !errors.is_empty() {
-        format!("Gerçek otonom emir hatası: {}", errors.join(" | "))
-    } else if free_try < REAL_AUTO_MIN_TRY {
-        format!(
-            "Gerçek otonom tarama tamamlandı: serbest TRY ({free_try:.2}) < {REAL_AUTO_MIN_TRY:.0} TL."
-        )
-    } else {
-        "Gerçek otonom tarama tamamlandı: giriş şartını sağlayan yeni fırsat yok.".to_string()
-    };
-
-    let mut st = rt.real_auto.write().await;
-    st.last_opened = opened.clone();
-    st.last_scan_msg = Some(msg.clone());
-    Ok((opened, msg))
 }
 
 pub async fn evaluate_due_ml_forecasts(
@@ -1649,7 +1493,7 @@ mod tests {
         assert!(!st.enabled);
         assert_eq!(st.generation, 0);
         assert!(!st.prefer_maker);
-        assert_eq!(st.alloc_pct, 25.0);
+        assert_eq!(st.alloc_pct, 50.0);
         st.set_enabled(true);
         let gen_on = st.generation;
         st.set_enabled(false);
@@ -1684,8 +1528,9 @@ mod tests {
         let rt_toggle = rt.clone();
         let buy_calls_ref = buy_calls.clone();
 
-        let res = super::run_real_auto_entries_with(
-            &rt,
+        let generation = rt.real_auto.read().await.generation;
+        let res = crate::live_v4::with_account(
+            &rt, generation,
             move || async move {
                 // Simulate user disabling auto-trade while account summary is in flight.
                 rt_toggle.real_auto.write().await.set_enabled(false);
@@ -1701,7 +1546,7 @@ mod tests {
                     error: None,
                 }
             },
-            move |_sym, _alloc, _maker| {
+            move |_account| {
                 let c = buy_calls_ref.clone();
                 async move {
                     c.fetch_add(1, Ordering::SeqCst);

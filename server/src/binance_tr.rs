@@ -191,7 +191,7 @@ pub fn to_tr_symbol(sym: &str) -> String {
     format!("{up}_TRY")
 }
 
-async fn signed_request(
+pub(crate) async fn signed_request(
     client: &reqwest::Client,
     api_key: &str,
     api_secret: &str,
@@ -219,7 +219,7 @@ pub struct TrRequestError {
     pub rejected: bool,
 }
 
-async fn signed_request_with_outcome(
+pub(crate) async fn signed_request_with_outcome(
     client: &reqwest::Client,
     api_key: &str,
     api_secret: &str,
@@ -780,14 +780,14 @@ pub async fn market_sell_with_client_id(
     .await
 }
 
-fn number(value: &Value) -> Option<f64> {
+pub(crate) fn number(value: &Value) -> Option<f64> {
     value
         .as_f64()
         .or_else(|| value.as_str()?.parse().ok())
         .filter(|n| n.is_finite())
 }
 
-fn integer(value: &Value) -> Option<i64> {
+pub(crate) fn integer(value: &Value) -> Option<i64> {
     value.as_i64().or_else(|| value.as_str()?.parse().ok())
 }
 

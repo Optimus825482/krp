@@ -212,7 +212,7 @@ export const useAppStore = create<AppStore>((set) => ({
       const paper = state.snapshot.paper;
       let openValueTry = 0;
       const openPositions = paper.open_positions.map((pos) => {
-        const px = prices[pos.symbol] ?? pos.live_price;
+        const px = pos.entry_reason?.startsWith('V4 ') ? pos.live_price : prices[pos.symbol] ?? pos.live_price;
         const peak = px > pos.peak_price ? px : pos.peak_price;
         openValueTry += pos.qty * px * 0.999;
         return px !== pos.live_price ? { ...pos, live_price: px, peak_price: peak } : pos;
