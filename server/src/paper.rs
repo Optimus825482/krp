@@ -6,7 +6,6 @@ pub const INITIAL_CAPITAL_TRY: f64 = 10_000.0;
 pub(crate) const COMMISSION_RATE: f64 = 0.0010;
 pub(crate) const MAX_OPEN_POSITIONS: usize = 5;
 pub const SYMBOL_COOLDOWN_SEC: i64 = 900;
-pub(crate) const DAILY_DRAWDOWN_LIMIT_PCT: f64 = -4.0;
 const MIN_ORDER_TRY: f64 = 250.0;
 
 /// 3-state causal market regime classification (Faz 4.2 parity with desktop).

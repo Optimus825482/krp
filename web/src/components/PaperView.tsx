@@ -13,7 +13,6 @@ const decisionLabels: Record<string, string> = {
   QUOTE_WAIT: 'Güncel defter verisi bekleniyor',
   DEPTH_OR_EDGE_WAIT: 'Derinlik veya tahmin eşiği bekleniyor',
   V4_FILTER: 'Giriş filtresi',
-  DAILY_LIMIT: 'Günlük zarar sınırı',
   OPEN_LIMIT: 'Pozisyon sınırı',
   OPEN_POSITION: 'Pozisyon zaten açık',
   COOLDOWN: 'Bekleme süresi',

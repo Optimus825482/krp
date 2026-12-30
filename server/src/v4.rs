@@ -400,8 +400,6 @@ impl PaperPortfolio {
             Some("DISABLED")
         } else if crate::scanner::is_banned_symbol(symbol) {
             Some("BANNED_SYMBOL")
-        } else if self.daily_pnl_pct() <= crate::paper::DAILY_DRAWDOWN_LIMIT_PCT {
-            Some("DAILY_LIMIT")
         } else if self.open_positions.len() >= crate::paper::MAX_OPEN_POSITIONS {
             Some("OPEN_LIMIT")
         } else if self.open_positions.iter().any(|p| p.symbol == symbol) {
