@@ -33,15 +33,11 @@ impl Book {
 pub fn allocation(free: f64, pct: f64) -> f64 {
     (free * pct).floor() / 100.
 }
-pub fn exit(net: f64, peak: f64, age: i64, partial: bool) -> Option<(bool, &'static str)> {
+pub fn exit(net: f64, peak: f64) -> Option<&'static str> {
     if net <= -2. {
-        Some((false, "V4 stop"))
+        Some("V4 stop")
     } else if peak >= 2. && peak - net >= 0.90 {
-        Some((false, "V4 iz süren stop"))
-    } else if age >= 3600 {
-        Some((false, "V4 süre"))
-    } else if !partial && net >= 1. {
-        Some((true, "V4 yarım satış"))
+        Some("V4 iz süren stop")
     } else {
         None
     }
@@ -248,22 +244,15 @@ impl PaperPortfolio {
             let net = |price: f64| (price * p.qty * 0.999 / p.invested_try - 1.) * 100.;
             let pnl = net(b.bid);
             p.last_exit_label = format!("V4 net {pnl:+.2}%");
-            let Some((half, reason)) =
-                exit(pnl, net(p.peak_price), now - p.entry_ts, p.partial_tp_done)
-            else {
+            let Some(reason) = exit(pnl, net(p.peak_price)) else {
                 continue;
             };
             let reason = match reason {
                 "V4 stop" => "V4 net stop",
                 "V4 iz süren stop" => "V4 iz süren çıkış",
-                "V4 yarım satış" => "V4 net %1 · yarım satış",
                 _ => reason,
             };
-            let trade = if half {
-                self.partial_close_half_idx(i, now, wall, reason, 0., 0.)
-            } else {
-                self.close_position_idx(i, now, wall, reason, 0., 0.)
-            };
+            let trade = self.close_position_idx(i, now, wall, reason, 0., 0.);
             if let Some(t) = trade {
                 closed.push(t);
             }
@@ -679,15 +668,18 @@ mod tests {
         );
         assert!(pf.mark_v4(&mark(101.), 1002, "").is_empty());
         assert!(pf.open_positions[1].last_exit_label.starts_with("V4 net +"));
-        assert!(pf.mark_v4(&mark(101.5), 1003, "")[0].is_partial);
-        assert_eq!(pf.summary().wins, 1);
+        assert!(pf.mark_v4(&mark(101.5), 1003, "").is_empty());
         assert!(pf.mark_v4(&mark(102.5), 1004, "").is_empty());
-        assert!(!pf.mark_v4(&mark(101.4), 1005, "")[0].is_partial);
-        assert_eq!(pf.summary().wins, 2);
+        assert_eq!(
+            pf.mark_v4(&mark(101.4), 1005, "")[0].exit_reason,
+            "V4 iz süren çıkış"
+        );
+        assert_eq!(pf.summary().wins, 1);
         assert!(!pf.open_v4(&r, &book(0, 100.), 1304, ""));
         assert!(pf.open_v4(&r, &book(0, 100.), 1305, ""));
-        assert_eq!(exit(1., 1., 3600, false), Some((false, "V4 süre")));
-        assert_eq!(exit(-2., 1., 1, false), Some((false, "V4 stop")));
+        assert_eq!(exit(1., 1.), None);
+        assert_eq!(exit(-2., 1.), Some("V4 stop"));
+        assert_eq!(exit(0.5, 2.1), Some("V4 iz süren stop"));
     }
 
     #[test]

@@ -253,16 +253,6 @@ impl Session<'_> {
         Ok(())
     }
     async fn available(&self, s: &str) -> Result<bool, String> {
-        if self
-            .rt
-            .smart_stops
-            .read()
-            .await
-            .get(s)
-            .is_some_and(|p| p.is_any_armed_or_active() || p.has_unresolved_sale())
-        {
-            return Ok(false);
-        }
         Ok(
             tr::list_open_orders(&self.rt.client, self.key, self.secret, Some(s))
                 .await?
@@ -288,11 +278,11 @@ impl Session<'_> {
             p.peak = net;
             p.save(self.pool, &self.tag, s).await?;
         }
-        let Some((half, _)) = v4::exit(net, p.peak, (b.ts - p.opened) / 1000, p.partial) else {
+        if v4::exit(net, p.peak).is_none() {
             return Ok(());
-        };
+        }
         if !self.available(s).await? {
-            return Err(format!("{s} açık emir veya akıllı stop var."));
+            return Err(format!("{s} açık emir var."));
         }
         let sold =
             tr::sold_quantity_since(&self.rt.client, self.key, self.secret, s, p.opened).await?;
@@ -300,11 +290,11 @@ impl Session<'_> {
         if (sold - p.sold).abs() > 1e-8 || held.locked > 0. || held.free < p.qty * 0.995 {
             return Err(format!("{s} V4 miktar değişti, satış bekliyor."));
         }
-        let amount = held.free.min(p.qty) * if half { 0.5 } else { 1. };
+        let amount = held.free.min(p.qty);
         if amount * b.bid < 15. || Utc::now().timestamp_millis() - b.ts > 12000 {
             return Ok(());
         }
-        self.submit(p, s, true, amount, half).await
+        self.submit(p, s, true, amount, false).await
     }
 }
 

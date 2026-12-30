@@ -104,21 +104,14 @@ impl ShadowBook {
             let leg_pnl = proceeds(book.bid) - probe.cost;
             let net = 100. * leg_pnl / probe.cost;
             let peak = 100. * (proceeds(probe.peak_bid) / probe.cost - 1.);
-            if let Some((half, _)) = v4::exit(net, peak, age, probe.partial) {
+            if v4::exit(net, peak).is_some() {
                 changed = true;
-                if half {
-                    probe.realized += leg_pnl / 2.;
-                    probe.qty /= 2.;
-                    probe.cost /= 2.;
-                    probe.partial = true;
-                } else {
-                    self.labels
-                        .push_back(100. * (probe.realized + leg_pnl) / STAKE_TRY);
-                    if self.labels.len() > MAX_LABELS {
-                        self.labels.pop_front();
-                    }
-                    return false;
+                self.labels
+                    .push_back(100. * (probe.realized + leg_pnl) / STAKE_TRY);
+                if self.labels.len() > MAX_LABELS {
+                    self.labels.pop_front();
                 }
+                return false;
             }
             true
         });

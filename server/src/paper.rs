@@ -815,7 +815,7 @@ impl PaperPortfolio {
     ) -> Vec<ClosedOppTrade> {
         let mut newly_closed = Vec::new();
         self.roll_day(now_sec);
-        let exit_prof = regime_exit_profile(regime);
+        let _ = regime;
 
         let row_map: HashMap<String, &OpportunityRow> = opp_rows
             .iter()
@@ -841,94 +841,30 @@ impl PaperPortfolio {
             } else {
                 0.0
             };
-            let net_pnl_pct = gross_pnl_pct - 0.20;
             let peak_pnl_pct = if pos.entry_price > 0.0 {
                 (pos.peak_price - pos.entry_price) / pos.entry_price * 100.0
             } else {
                 0.0
             };
-            let pullback_pct = peak_pnl_pct - gross_pnl_pct;
-            let hold_sec = now_sec.saturating_sub(pos.entry_ts);
-            let chg_5m = row.and_then(|r| r.chg_5m).unwrap_or(0.0);
-            let rev_prob = row.map(|r| r.pred_15m_rev).unwrap_or(0.25);
-            let spread = row.and_then(|r| r.spread_pct).unwrap_or(0.12);
-
-            let exit_score = (rev_prob * 60.0
-                + (pullback_pct.max(0.0) * 18.0)
-                + if chg_5m < -0.20 { 16.0 } else { 0.0 })
-            .clamp(0.0, 100.0);
-            pos.last_exit_score = exit_score;
-            pos.last_exit_label = if exit_score >= 64.0 {
-                format!("🔥 DÖNÜŞ {:.0}", exit_score)
-            } else if exit_score >= 45.0 {
-                format!("⚠ SIKILAŞTIR {:.0}", exit_score)
-            } else {
-                format!("● TUT {:.0}", exit_score)
-            };
-
+            let spread = row
+                .and_then(|r| r.spread_pct)
+                .unwrap_or(0.12)
+                .clamp(0.0, 1.0);
+            pos.last_exit_score = 0.0;
+            pos.last_exit_label = format!("net {:+.2}%", gross_pnl_pct - 0.20);
             if gross_pnl_pct <= -pos.hard_stop_pct {
                 actions.push((
                     idx,
-                    ExitDecision::Full(format!("Sert Stop (-{:.2}%)", pos.hard_stop_pct), exit_score, spread),
-                ));
-            } else if pos.partial_tp_done && pos.live_price <= pos.be_floor_price {
-                actions.push((
-                    idx,
-                    ExitDecision::Full("Başabaş Kâr Kilidi".to_string(), exit_score, spread),
-                ));
-            } else if exit_score >= 64.0 {
-                actions.push((
-                    idx,
-                    ExitDecision::Full(format!("Çıkış Radarı 🔥 DÖNÜŞ ({exit_score:.0})"), exit_score, spread),
-                ));
-            } else if !pos.partial_tp_done
-                && exit_score >= 45.0
-                && net_pnl_pct >= exit_prof.partial_tp_min_net_pct
-            {
-                actions.push((
-                    idx,
-                    ExitDecision::PartialHalf(
-                        format!(
-                            "Kısmi Kâr Kilidi %50 [{}] ({exit_score:.0})",
-                            regime.label_tr()
-                        ),
-                        exit_score,
+                    ExitDecision::Full(
+                        format!("Sert Stop (-{:.2}%)", pos.hard_stop_pct),
+                        0.0,
                         spread,
                     ),
                 ));
-            } else if !pos.partial_tp_done
-                && peak_pnl_pct >= exit_prof.peak_lock_min_pct
-                && pullback_pct >= exit_prof.peak_lock_pullback_pct
-                && exit_score >= exit_prof.peak_lock_min_exit_score
-                && net_pnl_pct >= 0.25
-            {
+            } else if peak_pnl_pct >= 2.0 && peak_pnl_pct - gross_pnl_pct >= 0.90 {
                 actions.push((
                     idx,
-                    ExitDecision::PartialHalf(
-                        format!(
-                            "Tepe Kâr Koruma %50 [{}] ({exit_score:.0})",
-                            regime.label_tr()
-                        ),
-                        exit_score,
-                        spread,
-                    ),
-                ));
-            } else if peak_pnl_pct < pos.hard_stop_pct * 0.75
-                && hold_sec >= 900
-                && gross_pnl_pct <= -0.80
-                && chg_5m <= -0.10
-            {
-                actions.push((
-                    idx,
-                    ExitDecision::Full("Erken Zayıf Çıkış (15dk)".to_string(), exit_score, spread),
-                ));
-            } else if peak_pnl_pct < pos.hard_stop_pct * 0.75
-                && ((hold_sec >= 1500 && gross_pnl_pct < 0.40 && chg_5m < 0.20)
-                    || (hold_sec >= 2400 && gross_pnl_pct < 0.50))
-            {
-                actions.push((
-                    idx,
-                    ExitDecision::Full("Zaman Çıkışı (yatay)".to_string(), exit_score, spread),
+                    ExitDecision::Full("İz süren stop".to_string(), 0.0, spread),
                 ));
             }
         }
@@ -949,7 +885,7 @@ impl PaperPortfolio {
                         &reason,
                         sc,
                         spread,
-                        exit_prof.be_floor_mult,
+                        0.5,
                     ) {
                         newly_closed.push(t);
                     }
@@ -1503,57 +1439,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn conditional_time_stop_respects_peak_gain() {
-        // 1) peak_pnl_pct >= hard_stop_pct * 0.75 => skip both early weak and flat time-stops
-        let mut pf = PaperPortfolio::default();
+    fn exit_rules_are_stop_and_trailing_only() {
         let entry = sample_row("ELİT", 64.0, 1_500.0);
+        let mut pf = PaperPortfolio::default();
         assert!(pf.try_open_from_row(&entry, 10_000, "10:00:00"));
         pf.enabled = false;
         let entry_price = pf.open_positions[0].entry_price;
-        pf.open_positions[0].hard_stop_pct = 2.0; // threshold = 1.5%
-        pf.open_positions[0].peak_price = entry_price * 1.016; // peak_pnl_pct = 1.6% >= 1.5%
+        pf.open_positions[0].hard_stop_pct = 2.0;
 
+        // Eski erken/zaman çıkış kuralları artık kapalı.
         let mut weak = entry.clone();
-        weak.last_price = entry_price * (1.0 - 0.0085); // gross = -0.85%
+        weak.last_price = entry_price * (1.0 - 0.0085);
         weak.chg_5m = Some(-0.15);
-        weak.pred_15m_rev = 0.0;
-        let closed_early = pf.tick(&[weak], 10_950, "10:15:50");
-        assert!(closed_early.is_empty(), "early weak time-stop must be skipped after strong peak");
+        assert!(pf.tick(&[weak.clone()], 10_950, "10:15:50").is_empty());
+        assert_eq!(pf.open_positions.len(), 1);
+        assert!(pf.tick(&[weak], 12_500, "10:41:40").is_empty());
         assert_eq!(pf.open_positions.len(), 1);
 
-        let mut flat = entry.clone();
-        flat.last_price = entry_price * 1.001; // gross = +0.10%
-        flat.chg_5m = Some(0.0);
-        flat.pred_15m_rev = 0.0;
-        let closed_flat = pf.tick(&[flat], 12_500, "10:41:40");
-        assert!(closed_flat.is_empty(), "flat time-stop must be skipped after strong peak");
-        assert_eq!(pf.open_positions.len(), 1);
-
-        // 2) peak_pnl_pct < hard_stop_pct * 0.75 => early weak time-stop fires
-        let mut pf_weak = PaperPortfolio::default();
-        assert!(pf_weak.try_open_from_row(&entry, 10_000, "10:00:00"));
-        pf_weak.enabled = false;
-        pf_weak.open_positions[0].hard_stop_pct = 2.0;
-        let mut weak_trigger = entry.clone();
-        weak_trigger.last_price = entry_price * (1.0 - 0.0085);
-        weak_trigger.chg_5m = Some(-0.15);
-        weak_trigger.pred_15m_rev = 0.0;
-        let closed = pf_weak.tick(&[weak_trigger], 10_950, "10:15:50");
+        // Sert stop çalışır.
+        let mut stop = entry.clone();
+        stop.last_price = entry_price * 0.975;
+        let closed = pf.tick(&[stop], 12_600, "10:43:20");
         assert_eq!(closed.len(), 1);
-        assert_eq!(closed[0].exit_reason, "Erken Zayıf Çıkış (15dk)");
+        assert!(closed[0].exit_reason.starts_with("Sert Stop"));
 
-        // 3) peak_pnl_pct < hard_stop_pct * 0.75 => flat time-stop fires
-        let mut pf_flat = PaperPortfolio::default();
-        assert!(pf_flat.try_open_from_row(&entry, 10_000, "10:00:00"));
-        pf_flat.enabled = false;
-        pf_flat.open_positions[0].hard_stop_pct = 2.0;
-        let mut flat_trigger = entry.clone();
-        flat_trigger.last_price = entry_price * 1.001;
-        flat_trigger.chg_5m = Some(0.0);
-        flat_trigger.pred_15m_rev = 0.0;
-        let closed = pf_flat.tick(&[flat_trigger], 12_500, "10:41:40");
+        // Tepe +%2 üzeri ve %0.90 geri çekilmede iz süren stop çalışır.
+        let mut pf2 = PaperPortfolio::default();
+        assert!(pf2.try_open_from_row(&entry, 10_000, "10:00:00"));
+        pf2.enabled = false;
+        let entry_price = pf2.open_positions[0].entry_price;
+        let mut high = entry.clone();
+        high.last_price = entry_price * 1.03;
+        assert!(pf2.tick(&[high], 10_100, "10:01:40").is_empty());
+        let mut fade = entry.clone();
+        fade.last_price = entry_price * 1.015;
+        let closed = pf2.tick(&[fade], 10_130, "10:02:10");
         assert_eq!(closed.len(), 1);
-        assert_eq!(closed[0].exit_reason, "Zaman Çıkışı (yatay)");
+        assert_eq!(closed[0].exit_reason, "İz süren stop");
     }
 
     #[test]

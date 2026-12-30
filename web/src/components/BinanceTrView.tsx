@@ -21,7 +21,6 @@ import {
 } from '../tradeRequests';
 import type { EntryGateConfig } from '../types';
 import { EntryGateSettings } from './EntryGateSettings';
-import { ExitRadarPanel } from './ExitRadarPanel';
 import { ScannerAiView } from './ScannerAiView';
 
 const ChartView = lazy(() => import('./ChartView').then((m) => ({ default: m.ChartView })));
@@ -1596,21 +1595,6 @@ export function BinanceTrView() {
                 </table>
               )}
             </div>
-          )}
-
-          {/* Gerçek Hesap Çıkış Radarı (paper pozisyonları içermez) */}
-          {subTab === 'positions' && (
-            <ExitRadarPanel
-              positions={visiblePositions}
-              livePrices={livePrices}
-              marketRows={rowMap}
-              stops={stopMap}
-              updatedAtWall={tr.updated_at_wall}
-              onInspectSymbol={(sym) => {
-                setSplitSymbol(sym);
-                setSplitMode('ai');
-              }}
-            />
           )}
 
           {/* Split Panel Mod Seçici: Grafik + Scanner AI | Çift Grafik */}
