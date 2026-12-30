@@ -14,6 +14,37 @@ use std::{
 };
 
 pub const M1_BURST_MIN_CHG_PCT: f64 = 2.5;
+/// Agresif piramit: bir islem kapandiginda acik islem bu net karin uzerindeyse
+/// tum serbest bakiye ile ayni sembole ekleme yapilir (%50 / %25 dilimleri).
+pub const AGGRESSIVE_PYRAMID_MIN_PCT: f64 = 1.5;
+
+/// Piramit adayi: acik agresif pozisyonlardan net kari %1.5 ve uzeri olan
+/// **en karli** olani dondurur -> (indeks, net %, ask). Tarama kullanilmaz.
+pub fn pyramid_pick(
+    positions: &[OpenOppPosition],
+    quote: impl Fn(&str) -> Option<(f64, f64)>,
+) -> Option<(usize, f64, f64)> {
+    let mut best: Option<(usize, f64, f64)> = None;
+    for (idx, p) in positions.iter().enumerate() {
+        if !p.is_aggressive() || p.invested_try <= 0. {
+            continue;
+        }
+        let Some((bid, ask)) = quote(&p.symbol) else {
+            continue;
+        };
+        if !bid.is_finite() || !ask.is_finite() || bid <= 0. || ask <= 0. {
+            continue;
+        }
+        let net = (bid * p.qty * 0.999 / p.invested_try - 1.) * 100.;
+        if !net.is_finite() || net < AGGRESSIVE_PYRAMID_MIN_PCT {
+            continue;
+        }
+        if best.is_none_or(|b| net > b.1) {
+            best = Some((idx, net, ask));
+        }
+    }
+    best
+}
 
 pub type Books = HashMap<String, Book>;
 #[derive(Clone, Copy)]
@@ -542,6 +573,65 @@ impl PaperPortfolio {
         self.open_pos(row, b, now, wall, entry_reason, amount, size)
     }
 
+    /// %50/%25 dilimlerde bir islem kapandiktan sonra: acik islemlerden net %1.5+
+    /// karli olan varsa tarama beklemeden tum serbest bakiyeyle ayni sembole ekleme.
+    fn pyramid(&mut self, books: &Books, now: i64, wall: &str) -> bool {
+        if !self.entry_cfg.aggressive || !self.enabled {
+            return false;
+        }
+        let pct = crate::paper::aggressive_pct(self.entry_cfg.aggressive_alloc_pct);
+        if crate::paper::aggressive_slots(pct) < 2 {
+            return false;
+        }
+        let amount = self.cash_try;
+        if !amount.is_finite() || amount < 250. {
+            return false;
+        }
+        if self.open_positions.len() >= crate::paper::MAX_OPEN_POSITIONS {
+            return false;
+        }
+        let best = pyramid_pick(&self.open_positions, |sym| {
+            books.get(sym).map(|b| (b.bid, b.ask))
+        });
+        let Some((idx, net, ask)) = best else {
+            return false;
+        };
+        let fee = amount * crate::paper::COMMISSION_RATE;
+        let qty = (amount - fee) / ask;
+        if qty <= 0. || !qty.is_finite() {
+            return false;
+        }
+        let src = self.open_positions[idx].clone();
+        self.cash_try -= amount;
+        self.open_positions.push(OpenOppPosition {
+            id: self.next_id,
+            symbol: src.symbol.clone(),
+            entry_ts: now,
+            entry_wall: wall.into(),
+            entry_price: ask,
+            live_price: ask,
+            peak_price: ask,
+            peak_ts: now,
+            qty,
+            invested_try: amount,
+            entry_fee_try: fee,
+            initial_equity_pct: amount / self.total_equity() * 100.,
+            entry_score: src.entry_score,
+            entry_tier: src.entry_tier.clone(),
+            short_liq_usdt: src.short_liq_usdt,
+            hard_stop_pct: 2.,
+            partial_tp_done: false,
+            be_floor_price: 0.,
+            entry_reason: format!("AGRESİF PİRAMİT · {net:+.2}% kârlı ekleme"),
+            size_reason: "Agresif piramit · tüm serbest bakiye".to_string(),
+            last_exit_score: 0.,
+            last_exit_label: "V4 net 0.00%".to_string(),
+            hold_ts: None,
+        });
+        self.next_id += 1;
+        true
+    }
+
     fn open_aggressive(
         &mut self,
         row: &OpportunityRow,
@@ -663,6 +753,10 @@ pub async fn run(rt: Arc<AppRuntime>) {
             let mut next = pf.clone();
             let mut changed = next.roll_day(now.timestamp());
             let closed = next.mark_v4(&books, now.timestamp(), &wall);
+            // Bir islem kapandiysa: %50/%25 dilimlerde karli acik isleme piramit.
+            if !closed.is_empty() {
+                changed |= next.pyramid(&books, now.timestamp(), &wall);
+            }
             changed |= !closed.is_empty()
                 || next
                     .open_positions
@@ -906,6 +1000,64 @@ mod tests {
         assert_eq!(pf.open_positions.len(), 2);
         assert_eq!(pf.open_positions[1].invested_try, 5_000.);
         assert_eq!(pf.entry_block("THIRDTRY", 1_100), Some("OPEN_LIMIT"));
+    }
+
+    #[test]
+    fn pyramid_picks_most_profitable_above_1_5() {
+        let mut c = EntryGateConfig::v4();
+        c.aggressive = true;
+        c.aggressive_alloc_pct = 50.;
+        let mut pf = PaperPortfolio::default();
+        pf.entry_cfg = c;
+        pf.alloc_pct = 50.;
+        let mut a = row();
+        a.symbol = "AAATRY".into();
+        let mut b = row();
+        b.symbol = "BBTTRY".into();
+        // %50 dilim: 5.000 TL ile iki pozisyon.
+        assert!(pf.open_aggressive(&a, &book(0, 100.), 1_000, "", "FIRSAT"));
+        assert!(pf.open_aggressive(&b, &book(0, 100.), 1_010, "", "FIRSAT"));
+        assert_eq!(pf.open_positions.len(), 2);
+        pf.cash_try = 500.; // kapanan islemden gelen serbest bakiye
+        // AAATRY +%2, BBTTRY +%0.5 -> yalnizca AAA piramit adayi.
+        let books: Books = Books::from([
+            ("AAATRY".to_string(), book(1_020, 102.)),
+            ("BBTTRY".to_string(), Book { bid: 100.4, ..book(1_020, 100.4) }),
+        ]);
+        let (idx, net, ask) = pyramid_pick(&pf.open_positions, |s| books.get(s).map(|b| (b.bid, b.ask))).unwrap();
+        assert_eq!(idx, 0);
+        assert!(net >= AGGRESSIVE_PYRAMID_MIN_PCT);
+        assert_eq!(ask, 102.);
+        // Piramit: tum serbest bakiye ayni sembole eklenir.
+        pf.cash_try = 5_000.;
+        assert!(pf.pyramid(&books, 1_020, ""));
+        assert_eq!(pf.open_positions.len(), 3);
+        assert_eq!(pf.open_positions[2].symbol, "AAATRY");
+        assert_eq!(pf.open_positions[2].invested_try, 5_000.);
+        assert!(pf.open_positions[2].entry_reason.starts_with("AGRESİF PİRAMİT"));
+        assert!(pf.cash_try < 1.);
+        // %100 dilimde (tek islem) piramit yok.
+        let mut pf2 = PaperPortfolio::default();
+        pf2.entry_cfg = paper_cfg(100.);
+        pf2.alloc_pct = 50.;
+        assert!(pf2.open_aggressive(&a, &book(0, 100.), 1_000, "", "FIRSAT"));
+        pf2.cash_try = 5_000.;
+        assert!(!pf2.pyramid(&books, 1_020, ""));
+        // %1.5'in altindaki acik islem piramit tetiklemez.
+        let mut pf3 = PaperPortfolio::default();
+        pf3.entry_cfg = paper_cfg(50.);
+        pf3.alloc_pct = 50.;
+        assert!(pf3.open_aggressive(&b, &book(0, 100.), 1_000, "", "FIRSAT"));
+        pf3.cash_try = 5_000.;
+        let flat: Books = Books::from([("BBTTRY".to_string(), book(1_020, 100.5))]);
+        assert!(!pf3.pyramid(&flat, 1_020, ""));
+    }
+
+    fn paper_cfg(pct: f64) -> EntryGateConfig {
+        let mut c = EntryGateConfig::v4();
+        c.aggressive = true;
+        c.aggressive_alloc_pct = pct;
+        c
     }
 
     #[test]
