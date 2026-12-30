@@ -9,6 +9,7 @@ export const DEFAULT_ENTRY_GATE: EntryGateConfig = {
   min_ml15_pct: 0,
   max_spread_pct: 1.5,
   require_up_gt_dn: false,
+  aggressive: false,
 };
 
 const FIELD_BOUNDS = {
@@ -186,6 +187,19 @@ export function EntryGateSettings({
           onChange={(e) => setDraft({ ...draft, require_up_gt_dn: e.target.checked })}
         />
         p_up &gt; p_dn (15dk yukarı olasılığı aşağıdan büyük) zorunlu
+      </label>
+      <label className="flex items-start gap-2 text-[11px] text-[var(--text)] cursor-pointer">
+        <input
+          type="checkbox"
+          className="mt-0.5"
+          checked={draft.aggressive}
+          onChange={(e) => setDraft({ ...draft, aggressive: e.target.checked })}
+        />
+        <span>
+          Agresif mod · serbest bakiyenin %100'ü ile alım; 3 dk içinde net %1 olmazsa çıkış; net %1.8'de fiyatın %1
+          gerisinden trailing. Önce son M1 patlama sembolü (artıyorsa), değilse fırsat taramasının en hızlı artan
+          sembolü. Paper ve gerçek otonom aynı ayarlarla çalışır.
+        </span>
       </label>
     </div>
   );

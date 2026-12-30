@@ -59,6 +59,10 @@ struct Position {
     peak: f64,
     partial: bool,
     until: i64,
+    #[serde(default)]
+    aggressive: bool,
+    #[serde(default)]
+    peak_price: f64,
 }
 fn tr_day(ms: i64) -> i64 {
     (ms + 10_800_000).div_euclid(86_400_000)
@@ -278,7 +282,16 @@ impl Session<'_> {
             p.peak = net;
             p.save(self.pool, &self.tag, s).await?;
         }
-        if v4::exit(net, p.peak).is_none() {
+        if b.bid > p.peak_price {
+            p.peak_price = b.bid;
+            p.save(self.pool, &self.tag, s).await?;
+        }
+        let exit_reason = if p.aggressive {
+            v4::exit_aggressive(net, p.peak, b.bid, p.peak_price, (b.ts - p.opened) / 1000)
+        } else {
+            v4::exit(net, p.peak)
+        };
+        if exit_reason.is_none() {
             return Ok(());
         }
         if !self.available(s).await? {
@@ -360,6 +373,10 @@ pub async fn cycle(rt: &AppRuntime, entries: Vec<(Watch, Book)>) -> Result<(), S
             pnl += net;
         }
     }
+    let (entry_cfg, alloc_pct) = {
+        let paper = rt.paper.read().await;
+        (paper.entry_cfg.sanitized(), paper.alloc_pct)
+    };
     for (w, signal) in entries {
         let s = w.row.symbol.clone();
         let p = positions.entry(s.clone()).or_insert_with(Position::default);
@@ -369,6 +386,7 @@ pub async fn cycle(rt: &AppRuntime, entries: Vec<(Watch, Book)>) -> Result<(), S
         let _lock = rt.trade_lock.lock().await;
         let prices = rt.last_all_prices.read().await.clone();
         let ctx = &ctx;
+        let cfg = entry_cfg.clone();
         let placed = with_account(
             rt,
             w.generation,
@@ -395,16 +413,20 @@ pub async fn cycle(rt: &AppRuntime, entries: Vec<(Watch, Book)>) -> Result<(), S
                     return Ok(false);
                 };
                 let a = rt.real_auto.read().await;
-                let amount = v4::allocation(acct.free_try, a.alloc_pct);
+                let amount = if w.aggressive {
+                    acct.free_try
+                } else {
+                    v4::allocation(acct.free_try, alloc_pct)
+                };
                 if !a.enabled
                     || a.generation != w.generation
                     || !amount.is_finite()
                     || amount < 250.
                     || Utc::now().timestamp_millis() - oldest > 12000
                     || Utc::now().timestamp_millis() - signal.ts > 12000
-                    || (!w.m1 && book.ask > signal.ask)
-                    || !book.liquid(amount, &a.entry_cfg)
-                    || !w.trigger(book, &a.entry_cfg)
+                    || (!w.m1 && !w.aggressive && book.ask > signal.ask)
+                    || !book.liquid(amount, &cfg)
+                    || !w.trigger(book, &cfg)
                     || !w.valid(Utc::now().timestamp_millis())
                 {
                     return Ok(false);
@@ -414,6 +436,8 @@ pub async fn cycle(rt: &AppRuntime, entries: Vec<(Watch, Book)>) -> Result<(), S
                     day: p.day,
                     daily: p.daily,
                     opened: Utc::now().timestamp_millis(),
+                    aggressive: w.aggressive,
+                    peak_price: book.ask,
                     ..Position::default()
                 };
                 ctx.submit(p, &s, false, amount, false).await?;

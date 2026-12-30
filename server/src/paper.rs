@@ -364,7 +364,9 @@ pub struct OpenOppPosition {
 }
 
 pub fn is_v4_managed(entry_reason: &str) -> bool {
-    entry_reason.starts_with("V4 ") || entry_reason.starts_with("M1 PATLAMA")
+    entry_reason.starts_with("V4 ")
+        || entry_reason.starts_with("M1 PATLAMA")
+        || entry_reason.starts_with("AGRESİF")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -398,6 +400,7 @@ pub struct EntryGateConfig {
     pub max_spread_pct: f64,
     pub min_edge_cost_mult: f64,
     pub require_up_gt_dn: bool,
+    pub aggressive: bool,
 }
 
 impl Default for EntryGateConfig {
@@ -411,6 +414,7 @@ impl Default for EntryGateConfig {
             max_spread_pct: 0.30,
             min_edge_cost_mult: 0.85,
             require_up_gt_dn: true,
+            aggressive: false,
         }
     }
 }

@@ -77,6 +77,7 @@ export interface EntryGateConfig {
   min_ml15_pct: number;
   max_spread_pct: number;
   require_up_gt_dn: boolean;
+  aggressive: boolean;
 }
 
 export interface PaperDiagnostics {

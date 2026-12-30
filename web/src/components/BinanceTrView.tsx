@@ -1,6 +1,5 @@
-import { AllocationControl } from './AllocationControl';
 import { Suspense, lazy, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Bot, Plus, Power, RefreshCw, Search, ShieldAlert, SlidersHorizontal, X, Zap } from 'lucide-react';
+import { Bot, Plus, Power, RefreshCw, Search, ShieldAlert, X, Zap } from 'lucide-react';
 import { useAppStore } from '../store';
 import {
   ACCOUNT_UNVERIFIED_TRADE_ERROR,
@@ -20,7 +19,6 @@ import {
   type TradeResult,
 } from '../tradeRequests';
 import type { EntryGateConfig } from '../types';
-import { EntryGateSettings } from './EntryGateSettings';
 import { ScannerAiView } from './ScannerAiView';
 
 const ChartView = lazy(() => import('./ChartView').then((m) => ({ default: m.ChartView })));
@@ -186,7 +184,6 @@ export function BinanceTrView() {
   const [autoState, setAutoState] = useState<TrAutoState | null>(null);
   const [autoBusy, setAutoBusy] = useState(false);
   const [autoScanning, setAutoScanning] = useState(false);
-  const [showAutoCfg, setShowAutoCfg] = useState(false);
   const [subTab, setSubTab] = useState<'positions' | 'orders' | 'history' | 'smart_stop'>('positions');
   const [hideSmall, setHideSmall] = useState(true);
   const [showOrderPanel, setShowOrderPanel] = useState(false);
@@ -1025,7 +1022,7 @@ export function BinanceTrView() {
                   if (
                     nextEnabled &&
                     !window.confirm(
-                      `Gerçek hesapta V4 piyasa emirleri etkinleştirilsin mi? Düşüş beklenmeden emir gönderilebilir. Her alım kalan TL’nin %${autoState?.alloc_pct ?? 50} kadarını kullanır. Açık V4 işlemlerinde otomatik satış, yeni alımlar kapatılsa da devam eder.`
+                      'Gerçek hesapta V4 piyasa emirleri etkinleştirilsin mi? Düşüş beklenmeden emir gönderilebilir. Otonom Paper eşikleri, tahsis oranı ve agresif mod ayarları geçerlidir (agresif modda serbest bakiye %100). Açık V4 işlemlerinde otomatik satış, yeni alımlar kapatılsa da devam eder.'
                     )
                   ) {
                     return;
@@ -1062,24 +1059,9 @@ export function BinanceTrView() {
                 {autoState?.enabled ? 'Yeni alımları kapat' : 'Otonom İşlemi Aç'}
               </button>
 
-              <AllocationControl mode="Gerçek" value={autoState?.alloc_pct ?? 50} free={tr?.free_try ?? 0}
-                disabled={!autoState || tradeBlocked || autoBusy || autoScanning}
-                save={async alloc_pct => {
-                  setAutoBusy(true);
-                  try {
-                    const { response, result } = await postTrAction('/api/tr/auto/toggle', { alloc_pct });
-                    if (!response.ok || !result || result.ok === false) {
-                      setMsg(result?.error || 'Oran kaydedilemedi.');
-                      return false;
-                    }
-                    setAutoState(result as unknown as TrAutoState);
-                    return true;
-                  } catch {
-                    return false;
-                  } finally {
-                    setAutoBusy(false);
-                  }
-                }} />
+              <span className="text-[11px] text-[var(--muted)]">
+                Eşikler, tahsis ve agresif mod Paper ayarlarından gelir.
+              </span>
 
               {autoState?.enabled && (
                 <button
@@ -1121,19 +1103,6 @@ export function BinanceTrView() {
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={() => setShowAutoCfg((v) => !v)}
-                aria-expanded={showAutoCfg}
-                className={`touch-target rounded-md border px-2.5 py-1.5 font-medium flex items-center gap-1 ${
-                  showAutoCfg
-                    ? 'border-[#F0B90B] bg-[#F0B90B]/15 text-[var(--gold)]'
-                    : 'border-[var(--border)] bg-[var(--subbar)] text-[var(--text)]'
-                }`}
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-                Eşikler
-              </button>
             </div>
 
             {autoState?.last_scan_msg && (
@@ -1141,35 +1110,6 @@ export function BinanceTrView() {
             )}
           </div>
 
-          {showAutoCfg && (
-            <EntryGateSettings
-              title="GERÇEK HESAP OTONOM GİRİŞ EŞİKLERİ"
-              value={autoState?.entry_cfg}
-              saving={autoBusy}
-              onSave={async (cfg: EntryGateConfig) => {
-                if (isOffline) {
-                  setMsg(OFFLINE_TRADE_ERROR);
-                  return;
-                }
-                setAutoBusy(true);
-                try {
-                  const { response: res, result: data } = await postTrAction('/api/tr/auto/toggle', {
-                    entry_cfg: cfg,
-                  });
-                  if (res.ok && data) {
-                    setAutoState(data as unknown as TrAutoState);
-                    setMsg('Gerçek hesap otonom giriş eşikleri güncellendi.');
-                  } else {
-                    setMsg(data?.error || 'Eşikler kaydedilemedi.');
-                  }
-                } catch (err) {
-                  setMsg(err instanceof Error ? err.message : 'Eşikler kaydedilemedi.');
-                } finally {
-                  setAutoBusy(false);
-                }
-              }}
-            />
-          )}
           {tr.error && (
             <div className="rounded-lg border border-[#F6465D]/40 bg-[#F6465D]/10 px-3 py-2 text-xs text-[var(--red)]">
               {tr.error}

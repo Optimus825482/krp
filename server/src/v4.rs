@@ -42,12 +42,36 @@ pub fn exit(net: f64, peak: f64) -> Option<&'static str> {
         None
     }
 }
+pub fn exit_aggressive(
+    net: f64,
+    peak: f64,
+    price: f64,
+    peak_price: f64,
+    age: i64,
+) -> Option<&'static str> {
+    if net <= -2. {
+        Some("V4 stop")
+    } else if peak >= 1.8 && peak_price > 0. && price <= peak_price * 0.99 {
+        Some("Agresif iz süren")
+    } else if age >= 180 && peak < 1. {
+        Some("Agresif 3dk")
+    } else {
+        None
+    }
+}
+#[derive(Clone)]
+pub struct LastM1Burst {
+    pub symbol: String,
+    pub price: f64,
+}
 #[derive(Clone)]
 pub struct Watch {
     pub row: OpportunityRow,
     pub generation: u64,
     pub real: bool,
     pub m1: bool,
+    pub aggressive: bool,
+    pub source: &'static str,
     start: i64,
 }
 impl Watch {
@@ -58,7 +82,7 @@ impl Watch {
         if !self.valid(b.ts) || b.ts <= self.start {
             return false;
         }
-        if self.m1 {
+        if self.m1 || self.aggressive {
             return b.liquid(500., c);
         }
         let edge = self.row.pred_15m_pct;
@@ -75,6 +99,35 @@ fn m1_burst(r: &OpportunityRow, c: &EntryGateConfig) -> bool {
             .is_some_and(|x| x.is_finite() && x >= M1_BURST_MIN_CHG_PCT)
         && r.spread_pct
             .is_some_and(|x| (0.0..=c.max_spread_pct).contains(&x))
+}
+fn aggressive_pick(
+    rows: &[OpportunityRow],
+    last_m1: Option<&LastM1Burst>,
+    c: &EntryGateConfig,
+) -> Option<(OpportunityRow, &'static str)> {
+    let tradable = |r: &OpportunityRow| {
+        r.symbol.ends_with("TRY")
+            && !crate::scanner::is_banned_symbol(&r.symbol)
+            && r.last_price >= 0.02
+            && r.spread_pct
+                .is_some_and(|x| (0.0..=c.max_spread_pct).contains(&x))
+    };
+    if let Some(last) = last_m1 {
+        if let Some(r) = rows.iter().find(|r| r.symbol == last.symbol) {
+            if tradable(r) && m1_burst(r, c) && r.last_price > last.price {
+                return Some((r.clone(), "M1 PATLAMA"));
+            }
+        }
+    }
+    rows.iter()
+        .filter(|r| tradable(r) && r.chg_1m.is_some_and(|x| x.is_finite() && x > 0.))
+        .max_by(|a, b| {
+            a.chg_1m
+                .unwrap_or(f64::NEG_INFINITY)
+                .partial_cmp(&b.chg_1m.unwrap_or(f64::NEG_INFINITY))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|r| (r.clone(), "FIRSAT"))
 }
 fn eligible(r: &OpportunityRow, c: &EntryGateConfig, panic: bool) -> bool {
     let risk = if r.tier == "HIZLI" || r.tier.eq_ignore_ascii_case("fast") {
@@ -122,6 +175,29 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
     if rows.is_empty() {
         diagnostics.count("EMPTY_SCAN");
     }
+    let last_m1 = {
+        let mut slot = rt.last_m1_burst.write().await;
+        let current: Vec<&OpportunityRow> = rows
+            .iter()
+            .filter(|r| m1_burst(r, &pf.entry_cfg))
+            .collect();
+        let keep = slot
+            .as_ref()
+            .is_some_and(|last| current.iter().any(|r| r.symbol == last.symbol));
+        if !keep {
+            *slot = current.first().map(|r| LastM1Burst {
+                symbol: r.symbol.clone(),
+                price: r.last_price,
+            });
+        }
+        slot.clone()
+    };
+    let aggressive = pf.entry_cfg.aggressive;
+    let pick = if aggressive {
+        aggressive_pick(rows, last_m1.as_ref(), &pf.entry_cfg)
+    } else {
+        None
+    };
     let mut real_watches = Vec::new();
     for row in rows {
         let snapshot_age = times
@@ -129,6 +205,48 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
             .or_else(|| times.get(&crate::binance_tr::to_tr_symbol(&row.symbol)))
             .map(|ts| now - ts);
         let paper_fresh = snapshot_age.is_some_and(|age| (0..=180).contains(&age));
+        if aggressive {
+            let picked = pick.as_ref().is_some_and(|(p, _)| p.symbol == row.symbol);
+            let source = pick.as_ref().map(|(_, s)| *s).unwrap_or("");
+            let reason = if !pf.enabled {
+                "DISABLED"
+            } else if !paper_fresh {
+                "STALE_SNAPSHOT"
+            } else if picked {
+                "AGRESIF_WATCH"
+            } else {
+                "AGRESIF_PASIF"
+            };
+            diagnostics.count(reason);
+            if diagnostics.example.is_none() {
+                diagnostics.example = Some((row.symbol.clone(), reason.to_owned()));
+            }
+            if picked {
+                if pf.enabled && paper_fresh {
+                    watches.push(Watch {
+                        real: false,
+                        m1: false,
+                        aggressive: true,
+                        source,
+                        row: row.clone(),
+                        generation: pf.generation,
+                        start,
+                    });
+                }
+                if auto.enabled && snapshot_age.is_some_and(|age| (0..=60).contains(&age)) {
+                    real_watches.push(Watch {
+                        real: true,
+                        m1: false,
+                        aggressive: true,
+                        source,
+                        row: row.clone(),
+                        generation: auto.generation,
+                        start,
+                    });
+                }
+            }
+            continue;
+        }
         let paper_rejected = paper_filter_reason(row, &pf.entry_cfg, panic);
         let m1_paper = pf.enabled && paper_fresh && m1_burst(row, &pf.entry_cfg);
         let reason = if !pf.enabled {
@@ -151,6 +269,8 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
                 watches.push(Watch {
                     real: false,
                     m1: false,
+                    aggressive: false,
+                    source: "",
                     row: row.clone(),
                     generation: pf.generation,
                     start,
@@ -160,6 +280,8 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
                 watches.push(Watch {
                     real: false,
                     m1: true,
+                    aggressive: false,
+                    source: "",
                     row: row.clone(),
                     generation: pf.generation,
                     start,
@@ -167,19 +289,23 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
             }
         }
         if auto.enabled && snapshot_age.is_some_and(|age| (0..=60).contains(&age)) {
-            if eligible(row, &auto.entry_cfg, real_panic) {
+            if eligible(row, &pf.entry_cfg, real_panic) {
                 real_watches.push(Watch {
                     real: true,
                     m1: false,
+                    aggressive: false,
+                    source: "",
                     row: row.clone(),
                     generation: auto.generation,
                     start,
                 });
             }
-            if m1_burst(row, &auto.entry_cfg) {
+            if m1_burst(row, &pf.entry_cfg) {
                 real_watches.push(Watch {
                     real: true,
                     m1: true,
+                    aggressive: false,
+                    source: "",
                     row: row.clone(),
                     generation: auto.generation,
                     start,
@@ -244,7 +370,13 @@ impl PaperPortfolio {
             let net = |price: f64| (price * p.qty * 0.999 / p.invested_try - 1.) * 100.;
             let pnl = net(b.bid);
             p.last_exit_label = format!("V4 net {pnl:+.2}%");
-            let Some(reason) = exit(pnl, net(p.peak_price)) else {
+            let peak_net = net(p.peak_price);
+            let reason_opt = if p.entry_reason.starts_with("AGRESİF") {
+                exit_aggressive(pnl, peak_net, b.bid, p.peak_price, now - p.entry_ts)
+            } else {
+                exit(pnl, peak_net)
+            };
+            let Some(reason) = reason_opt else {
                 continue;
             };
             let reason = match reason {
@@ -276,7 +408,12 @@ impl PaperPortfolio {
             .is_some_and(|t| now.saturating_sub(*t) < crate::paper::SYMBOL_COOLDOWN_SEC)
         {
             Some("COOLDOWN")
-        } else if allocation(self.cash_try, self.alloc_pct) < 250. {
+        } else if (if self.entry_cfg.aggressive {
+            self.cash_try
+        } else {
+            allocation(self.cash_try, self.alloc_pct)
+        }) < 250.
+        {
             Some("BELOW_MIN_SIZE")
         } else {
             None
@@ -290,8 +427,9 @@ impl PaperPortfolio {
         now: i64,
         wall: &str,
         entry_reason: String,
+        amount: f64,
+        size_reason: String,
     ) -> bool {
-        let amount = allocation(self.cash_try, self.alloc_pct);
         if self.entry_block(&row.symbol, now).is_some() || !b.liquid(amount, &self.entry_cfg) {
             return false;
         }
@@ -316,7 +454,7 @@ impl PaperPortfolio {
             partial_tp_done: false,
             be_floor_price: 0.,
             entry_reason,
-            size_reason: format!("Serbest TRY %{}", self.alloc_pct),
+            size_reason,
             last_exit_score: 0.,
             last_exit_label: format!(
                 "V4 net {:+.2}%",
@@ -334,7 +472,9 @@ impl PaperPortfolio {
             "V4 tarama ve derinlik · Skor {:.0} · ML15 {:+.2}%",
             row.final_score, row.pred_15m_pct
         );
-        self.open_pos(row, b, now, wall, entry_reason)
+        let amount = allocation(self.cash_try, self.alloc_pct);
+        let size = format!("Serbest TRY %{}", self.alloc_pct);
+        self.open_pos(row, b, now, wall, entry_reason, amount, size)
     }
 
     fn open_m1(&mut self, row: &OpportunityRow, b: &Book, now: i64, wall: &str) -> bool {
@@ -343,7 +483,34 @@ impl PaperPortfolio {
             row.chg_1m.unwrap_or(0.),
             row.pred_15m_pct
         );
-        self.open_pos(row, b, now, wall, entry_reason)
+        let amount = allocation(self.cash_try, self.alloc_pct);
+        let size = format!("Serbest TRY %{}", self.alloc_pct);
+        self.open_pos(row, b, now, wall, entry_reason, amount, size)
+    }
+
+    fn open_aggressive(
+        &mut self,
+        row: &OpportunityRow,
+        b: &Book,
+        now: i64,
+        wall: &str,
+        source: &str,
+    ) -> bool {
+        let entry_reason = format!(
+            "AGRESİF {} · 1dk {:+.2}%",
+            source,
+            row.chg_1m.unwrap_or(0.)
+        );
+        let amount = self.cash_try;
+        self.open_pos(
+            row,
+            b,
+            now,
+            wall,
+            entry_reason,
+            amount,
+            "Agresif mod · serbest TRY %100".to_string(),
+        )
     }
 }
 
@@ -451,11 +618,12 @@ pub async fn run(rt: Arc<AppRuntime>) {
             let mut opened_count = 0;
             let mut paper_reasons = std::collections::BTreeMap::new();
             watches.retain_mut(|w| {
-                let (enabled, g, c) = if w.real {
-                    (auto.enabled, auto.generation, &auto.entry_cfg)
+                let (enabled, g) = if w.real {
+                    (auto.enabled, auto.generation)
                 } else {
-                    (next.enabled, next.generation, &next.entry_cfg)
+                    (next.enabled, next.generation)
                 };
+                let c = &next.entry_cfg;
                 if !enabled || g != w.generation || !w.valid(now.timestamp_millis()) {
                     return false;
                 }
@@ -475,10 +643,12 @@ pub async fn run(rt: Arc<AppRuntime>) {
                     entries.push((w.clone(), b));
                     return false;
                 }
-                if !w.m1 {
+                if !w.m1 && !w.aggressive {
                     changed |= next.shadow.observe(&w.row.symbol, &b, now.timestamp());
                 }
-                let opened = if w.m1 {
+                let opened = if w.aggressive {
+                    next.open_aggressive(&w.row, &b, now.timestamp(), &wall, w.source)
+                } else if w.m1 {
                     next.open_m1(&w.row, &b, now.timestamp(), &wall)
                 } else {
                     next.open_v4(&w.row, &b, now.timestamp(), &wall)
@@ -560,6 +730,8 @@ mod tests {
                 generation: 0,
                 real,
                 m1: false,
+                aggressive: false,
+                source: "",
                 start: 1000,
             };
             w.row.chg_1m = Some(0.8);
@@ -626,6 +798,8 @@ mod tests {
             generation: 0,
             real: false,
             m1: true,
+            aggressive: false,
+            source: "",
             start: 1000,
         };
         assert!(w.trigger(book(1001, 101.), &c));
@@ -639,6 +813,55 @@ mod tests {
         assert!(m1_burst(&w.row, &c));
         w.row.spread_pct = Some(2.0);
         assert!(!m1_burst(&w.row, &c));
+    }
+    #[test]
+    fn aggressive_mode_picks_m1_or_fastest_and_uses_full_cash() {
+        let mut c = EntryGateConfig::v4();
+        c.aggressive = true;
+        let mut rising = row();
+        rising.symbol = "BANTTRY".into();
+        rising.chg_1m = Some(3.0);
+        rising.last_price = 5.0;
+        let mut fastest = row();
+        fastest.symbol = "FASTTRY".into();
+        fastest.chg_1m = Some(1.2);
+        fastest.last_price = 2.0;
+        let rows = vec![rising.clone(), fastest.clone()];
+        let last = LastM1Burst {
+            symbol: "BANTTRY".into(),
+            price: 4.8,
+        };
+        let (pick, source) = aggressive_pick(&rows, Some(&last), &c).unwrap();
+        assert_eq!(pick.symbol, "BANTTRY");
+        assert_eq!(source, "M1 PATLAMA");
+        let mut faded = rows.clone();
+        faded[0].chg_1m = Some(0.3);
+        let (pick, source) = aggressive_pick(&faded, Some(&last), &c).unwrap();
+        assert_eq!(pick.symbol, "FASTTRY");
+        assert_eq!(source, "FIRSAT");
+        let mut pf = PaperPortfolio::default();
+        pf.entry_cfg = c;
+        pf.alloc_pct = 50.;
+        assert!(pf.open_aggressive(&fastest, &book(0, 100.), 1000, "", "FIRSAT"));
+        assert_eq!(pf.open_positions[0].invested_try, 10_000.);
+        assert!(pf.open_positions[0]
+            .entry_reason
+            .starts_with("AGRESİF FIRSAT"));
+        assert!(pf.cash_try < 1.);
+    }
+    #[test]
+    fn aggressive_exit_rules() {
+        assert_eq!(exit_aggressive(0.5, 0.8, 100., 101., 60), None);
+        assert_eq!(
+            exit_aggressive(0.5, 0.8, 100., 101., 180),
+            Some("Agresif 3dk")
+        );
+        assert_eq!(exit_aggressive(2.0, 2.0, 99.5, 100., 200), None);
+        assert_eq!(
+            exit_aggressive(1.9, 1.9, 99., 100., 200),
+            Some("Agresif iz süren")
+        );
+        assert_eq!(exit_aggressive(-2.1, 1.9, 99., 100., 200), Some("V4 stop"));
     }
     #[test]
     fn sizing_profit_and_cooldown() {
