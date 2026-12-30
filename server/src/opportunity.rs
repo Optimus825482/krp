@@ -1,12 +1,9 @@
 use crate::m1_events;
-use crate::market::{self, KlineCandleDto};
 use crate::ml;
 use crate::paper::OpportunityRow;
 use crate::scanner::TechSnapshot;
 use crate::v6_gate::{self, LobRegime};
-use futures_util::{stream, StreamExt};
 use std::collections::HashMap;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy)]
 pub struct OppWeights {
@@ -268,48 +265,23 @@ pub fn evaluate_batch(
 }
 
 pub async fn attach_m1_candles(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     rows: &mut [OpportunityRow],
     price_history: &HashMap<String, Vec<(i64, f64)>>,
     scan_sample_sec: i64,
 ) {
-    let candidates: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(index, row)| {
-            if !row.chg_1m.is_some_and(m1_events::triggers) {
-                return None;
-            }
-            let symbol = m1_events::canonical_symbol(&row.symbol)?;
-            let &(sample_sec, _) = price_history.get(&row.symbol)?.last()?;
-            (sample_sec == scan_sample_sec).then_some((index, symbol))
-        })
-        .collect();
-    let mut lookups = stream::iter(candidates)
-        .map(|(index, symbol)| async move {
-            let open_ms = market::fetch_klines(client, &symbol, "1m", 20)
-                .await
-                .ok()
-                .and_then(|candles| source_candle_open_ms(&candles, scan_sample_sec));
-            (index, open_ms)
-        })
-        .buffer_unordered(8);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while let Ok(Some((index, open_ms))) = tokio::time::timeout_at(deadline, lookups.next()).await {
-        rows[index].candle_ts = open_ms;
+    for row in rows.iter_mut() {
+        if !row.chg_1m.is_some_and(m1_events::triggers) {
+            row.candle_ts = None;
+            continue;
+        }
+        let Some(&(sample_sec, _)) = price_history.get(&row.symbol).and_then(|v| v.last()) else {
+            row.candle_ts = None;
+            continue;
+        };
+        let fresh = sample_sec.abs_diff(scan_sample_sec) <= 60;
+        row.candle_ts = fresh.then(|| (sample_sec - sample_sec.rem_euclid(60)) * 1000);
     }
-}
-
-fn source_candle_open_ms(candles: &[KlineCandleDto], sample_sec: i64) -> Option<i64> {
-    let expected_open_sec = sample_sec - sample_sec.rem_euclid(60);
-    candles
-        .iter()
-        .find(|candle| {
-            candle.time == expected_open_sec && candle.close.is_finite() && candle.close > 0.0
-        })?
-        .time
-        .checked_mul(1000)
-        .filter(|&open_ms| open_ms > 0)
 }
 
 fn sort_opportunities(rows: &mut [OpportunityRow]) {
@@ -451,22 +423,25 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn m1_source_candle_is_the_one_containing_the_sample_even_at_the_boundary() {
-        let candle = |time| KlineCandleDto {
-            time,
-            open: 1.0,
-            high: 1.0,
-            low: 1.0,
-            close: 1.0,
-            volume: 0.0,
-        };
-        let open = 1_700_000_040;
-        let source = [candle(open), candle(open + 60)];
-        assert_eq!(source_candle_open_ms(&source, open + 59), Some(open * 1000));
-        assert_eq!(source_candle_open_ms(&source, open + 60), Some((open + 60) * 1000));
-        assert_eq!(source_candle_open_ms(&source[..1], open + 60), None);
-        assert_eq!(source_candle_open_ms(&source[1..], open + 59), None);
+    #[tokio::test]
+    async fn m1_candle_open_is_derived_from_the_local_sample_and_must_be_fresh() {
+        let client = reqwest::Client::new();
+        let sample_sec = 1_700_000_075;
+        let history = HashMap::from([("ETH_TRY".to_string(), vec![(sample_sec, 1.0)])]);
+        let mut rows = vec![sample_row("ETH_TRY", true, 60.0)];
+        rows[0].chg_1m = Some(m1_events::MIN_CHANGE_PCT);
+        attach_m1_candles(&client, &mut rows, &history, 1_700_000_080).await;
+        assert_eq!(rows[0].candle_ts, Some(1_700_000_040_000));
+
+        let mut stale = vec![sample_row("ETH_TRY", true, 60.0)];
+        stale[0].chg_1m = Some(m1_events::MIN_CHANGE_PCT);
+        attach_m1_candles(&client, &mut stale, &history, 1_700_000_200).await;
+        assert_eq!(stale[0].candle_ts, None);
+
+        let mut calm = vec![sample_row("ETH_TRY", true, 60.0)];
+        calm[0].chg_1m = Some(m1_events::MIN_CHANGE_PCT - 0.01);
+        attach_m1_candles(&client, &mut calm, &history, 1_700_000_080).await;
+        assert_eq!(calm[0].candle_ts, None);
     }
 
     #[test]
