@@ -1212,14 +1212,6 @@ pub fn qualifies_for_entry_with(row: &OpportunityRow, raw_cfg: &EntryGateConfig)
     {
         return false;
     }
-    if row.short_liq_usdt > cfg.max_climax_liq_usdt {
-        return false;
-    }
-    let round_trip_cost_pct = 0.20 + row.spread_pct.unwrap_or(0.15);
-    let expected_edge_pct = row.pred_15m_pct.max(row.pred_15m_fast * 1.20 * row.pred_15m_up);
-    if cfg.min_edge_cost_mult > 0.0 && expected_edge_pct < cfg.min_edge_cost_mult * round_trip_cost_pct {
-        return false;
-    }
     let dir_ok = !cfg.require_up_gt_dn || row.pred_15m_up > row.pred_15m_dn;
     let c1 = row.chg_1m.unwrap_or(0.0);
     let c5 = row.chg_5m.unwrap_or(0.0);
@@ -1230,7 +1222,6 @@ pub fn qualifies_for_entry_with(row: &OpportunityRow, raw_cfg: &EntryGateConfig)
         && (row.short_liq_usdt >= 250.0
             || (c5 >= 0.50 && c1 > 0.0 && row.pred_15m_fast >= 0.10));
     let is_liq_catalyst = row.short_liq_usdt >= 2_500.0
-        && row.short_liq_usdt <= cfg.max_climax_liq_usdt
         && row.final_score >= cfg.min_score
         && c5 >= 0.20
         && row.pred_15m_pct >= (cfg.min_ml15_pct - 0.05)
@@ -1441,7 +1432,7 @@ pub(crate) mod tests {
 
         let mut climax = sample_row("ELİT", 64.0, 8_500.0);
         climax.chg_1m = Some(0.45);
-        assert!(!qualifies_for_entry(&climax));
+        assert!(qualifies_for_entry(&climax));
 
         let mut high_sr = sample_row("ELİT", 64.0, 1_500.0);
         high_sr.stop_risk_prob = 0.19;
@@ -1471,28 +1462,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn expected_net_edge_gate_blocks_low_edge() {
+    fn edge_cost_gate_no_longer_blocks_low_edge() {
         let mut low_edge = sample_row("ELİT", 64.0, 1_500.0);
-        low_edge.spread_pct = Some(0.20); // round_trip = 0.40, default min = 0.85 * 0.40 = 0.34
+        low_edge.spread_pct = Some(0.20);
         low_edge.pred_15m_pct = 0.10;
         low_edge.pred_15m_fast = 0.20;
-        low_edge.pred_15m_up = 0.55; // 0.20 * 1.20 * 0.55 = 0.132 < 0.34
-        assert!(!qualifies_for_entry(&low_edge));
-
-        let disabled = EntryGateConfig {
-            min_edge_cost_mult: 0.0,
-            ..EntryGateConfig::default()
-        };
-        assert!(qualifies_for_entry_with(&low_edge, &disabled));
+        low_edge.pred_15m_up = 0.55;
+        assert!(qualifies_for_entry(&low_edge));
 
         let strict = EntryGateConfig {
-            min_edge_cost_mult: 1.5,
+            min_edge_cost_mult: 3.0,
             ..EntryGateConfig::default()
         };
-        let mut ok_default = sample_row("ELİT", 64.0, 1_500.0);
-        ok_default.spread_pct = Some(0.12); // round_trip = 0.32 -> default 0.272, strict 0.48
-        assert!(qualifies_for_entry(&ok_default));
-        assert!(!qualifies_for_entry_with(&ok_default, &strict));
+        assert!(qualifies_for_entry_with(&low_edge, &strict));
 
         let nan_cfg = EntryGateConfig {
             min_edge_cost_mult: f64::NAN,

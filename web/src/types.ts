@@ -74,10 +74,8 @@ export interface EntryGateConfig {
   min_score: number;
   max_stop_risk: number;
   max_stop_risk_fast: number;
-  max_climax_liq_usdt: number;
   min_ml15_pct: number;
   max_spread_pct: number;
-  min_edge_cost_mult?: number;
   require_up_gt_dn: boolean;
 }
 

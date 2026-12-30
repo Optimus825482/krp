@@ -6,10 +6,8 @@ export const DEFAULT_ENTRY_GATE: EntryGateConfig = {
   min_score: 38,
   max_stop_risk: 0.18,
   max_stop_risk_fast: 0.16,
-  max_climax_liq_usdt: 7500,
   min_ml15_pct: 0,
   max_spread_pct: 1.5,
-  min_edge_cost_mult: 0,
   require_up_gt_dn: false,
 };
 
@@ -17,10 +15,8 @@ const FIELD_BOUNDS = {
   min_score: [15, 85],
   max_stop_risk: [0.05, 0.5],
   max_stop_risk_fast: [0.05, 0.45],
-  max_climax_liq_usdt: [1000, 50000],
   min_ml15_pct: [-0.5, 1],
   max_spread_pct: [0.05, 1.5],
-  min_edge_cost_mult: [0, 3],
 } as const;
 
 function clamp(val: number, min: number, max: number): number {
@@ -53,10 +49,8 @@ export function EntryGateSettings({
       ['min_score', 'Min Skor', draft.min_score],
       ['max_stop_risk', 'Max StopRisk', draft.max_stop_risk],
       ['max_stop_risk_fast', 'Hızlı StopRisk', draft.max_stop_risk_fast],
-      ['max_climax_liq_usdt', 'Max Liq ($)', draft.max_climax_liq_usdt],
       ['min_ml15_pct', 'Min ML15 (%)', draft.min_ml15_pct],
       ['max_spread_pct', 'Max Spread (%)', draft.max_spread_pct],
-      ['min_edge_cost_mult', 'Min Edge/Maliyet', draft.min_edge_cost_mult ?? 0],
     ];
     for (const [, label, val] of rawFields) {
       if (!Number.isFinite(val)) {
@@ -69,10 +63,8 @@ export function EntryGateSettings({
       min_score: Math.round(clamp(draft.min_score, ...FIELD_BOUNDS.min_score)),
       max_stop_risk: clamp(draft.max_stop_risk, ...FIELD_BOUNDS.max_stop_risk),
       max_stop_risk_fast: clamp(draft.max_stop_risk_fast, ...FIELD_BOUNDS.max_stop_risk_fast),
-      max_climax_liq_usdt: clamp(draft.max_climax_liq_usdt, ...FIELD_BOUNDS.max_climax_liq_usdt),
       min_ml15_pct: clamp(draft.min_ml15_pct, ...FIELD_BOUNDS.min_ml15_pct),
       max_spread_pct: clamp(draft.max_spread_pct, ...FIELD_BOUNDS.max_spread_pct),
-      min_edge_cost_mult: clamp(draft.min_edge_cost_mult ?? 0, ...FIELD_BOUNDS.min_edge_cost_mult),
     };
     if (sanitized.max_stop_risk_fast > sanitized.max_stop_risk) {
       setDraft(sanitized);
@@ -162,18 +154,6 @@ export function EntryGateSettings({
           />
         </label>
         <label className="space-y-1">
-          <span className="block text-[10px] text-[var(--muted)]">Max Liq ($)</span>
-          <input
-            type="number"
-            min={1000}
-            max={50000}
-            step={250}
-            value={draft.max_climax_liq_usdt}
-            onChange={(e) => setDraft({ ...draft, max_climax_liq_usdt: Number(e.target.value) })}
-            className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 font-mono text-[var(--text)]"
-          />
-        </label>
-        <label className="space-y-1">
           <span className="block text-[10px] text-[var(--muted)]">Min ML15 (%)</span>
           <input
             type="number"
@@ -195,18 +175,6 @@ export function EntryGateSettings({
             value={draft.max_spread_pct}
             onChange={(e) => setDraft({ ...draft, max_spread_pct: Number(e.target.value) })}
             className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 font-mono text-[var(--text)]"
-          />
-        </label>
-        <label className="space-y-1">
-          <span className="block text-[10px] text-[var(--muted)]">Min Edge/Maliyet (0-3x)</span>
-          <input
-            type="number"
-            min={0}
-            max={3}
-            step={0.05}
-            value={draft.min_edge_cost_mult ?? 0}
-            onChange={(e) => setDraft({ ...draft, min_edge_cost_mult: Number(e.target.value) })}
-            className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 font-mono tabular-nums text-[var(--text)]"
           />
         </label>
       </div>

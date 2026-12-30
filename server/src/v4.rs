@@ -68,7 +68,6 @@ impl Watch {
         let edge = self.row.pred_15m_pct;
         b.liquid(500., c)
             && edge >= c.min_ml15_pct
-            && edge >= c.min_edge_cost_mult * (0.20 + 100. * (b.ask / b.bid - 1.))
             && (edge >= 0.10 || b.bid * b.bid_qty >= 2. * b.ask * b.ask_qty)
     }
 }
@@ -91,7 +90,6 @@ fn eligible(r: &OpportunityRow, c: &EntryGateConfig, panic: bool) -> bool {
         && r.last_price >= 0.02
         && r.final_score >= c.min_score + if panic { 8. } else { 0. }
         && (0.0..=risk.min(0.16)).contains(&r.stop_risk_prob)
-        && (0.0..=c.max_climax_liq_usdt).contains(&r.short_liq_usdt)
         && r.spread_pct
             .is_some_and(|x| (0.0..=c.max_spread_pct).contains(&x))
         && r.pred_15m_pct >= c.min_ml15_pct.max(0.)
@@ -220,8 +218,6 @@ fn paper_filter_reason(
         Some("PANIC_SCORE_MARGIN")
     } else if row.stop_risk_prob > 0.16 || row.stop_risk_prob > config.max_stop_risk {
         Some("STOP_RISK")
-    } else if row.short_liq_usdt > config.max_climax_liq_usdt {
-        Some("CLIMAX_LIQ")
     } else if row
         .spread_pct
         .is_none_or(|spread| !(0.0..=config.max_spread_pct).contains(&spread))
