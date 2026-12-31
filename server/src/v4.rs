@@ -204,13 +204,17 @@ fn aggressive_combined_pick<'a>(
     open: &[String],
     fresh: impl Fn(&OpportunityRow) -> bool,
 ) -> Option<&'a OpportunityRow> {
-    let mut best: Option<(&OpportunityRow, f64)> = None;
+    let mut best: Option<(&OpportunityRow, bool, f64)> = None;
     for (index, raw) in scored {
         let ml30 = 100.0 / (1.0 + (-raw).exp());
         if ml30 < config.aggressive_min_score {
             continue;
         }
         let Some(row) = rows.get(*index) else { continue };
+        // Fırsat Taraması panosu mantığı: VETO/RİSKLİ ("UZAK DUR") satırlar elenir.
+        if !row.v6_allow {
+            continue;
+        }
         if !aggressive_tradable(row, config, open) {
             continue;
         }
@@ -231,11 +235,20 @@ fn aggressive_combined_pick<'a>(
             .and_then(crate::pump_model::predict_pump)
             .unwrap_or(0.0);
         let combined = ml30 + pump;
-        if best.as_ref().is_none_or(|(_, score)| combined > *score) {
-            best = Some((row, combined));
+        let elite = row.tier == "ELİT";
+        let better = match &best {
+            None => true,
+            Some((_, best_elite, best_score)) => match (elite, *best_elite) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => combined > *best_score,
+            },
+        };
+        if better {
+            best = Some((row, elite, combined));
         }
     }
-    best.map(|(row, _)| row)
+    best.map(|(row, _, _)| row)
 }
 
 fn aggressive_pick(
