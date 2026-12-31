@@ -98,7 +98,13 @@ pub fn exit_aggressive(
 pub struct LastM1Burst {
     pub symbol: String,
     pub price: f64,
+    /// Sinyalin görüldüğü an (UTC saniye). Kayıt bu süreden sonra düşer.
+    pub ts: i64,
 }
+
+/// Son M1 PATLAMA kaydının yaşam süresi (saniye): koşul düşse bile kayıt bu
+/// süre boyunca tutulur, fiyat sinyalin üstüne çıkarsa giriş öncelik kazanır.
+pub const M1_BURST_RECORD_TTL_SEC: i64 = 60;
 #[derive(Clone)]
 pub struct Watch {
     pub row: OpportunityRow,
@@ -305,18 +311,23 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
     }
     let last_m1 = {
         let mut slot = rt.last_m1_burst.write().await;
-        let current: Vec<&OpportunityRow> = rows
-            .iter()
-            .filter(|r| m1_burst(r, &pf.entry_cfg))
-            .collect();
-        let keep = slot
+        // Kayıt süresi dolduysa düşür.
+        if slot
             .as_ref()
-            .is_some_and(|last| current.iter().any(|r| r.symbol == last.symbol));
-        if !keep {
-            *slot = current.first().map(|r| LastM1Burst {
-                symbol: r.symbol.clone(),
-                price: r.last_price,
-            });
+            .is_some_and(|last| now.saturating_sub(last.ts) > M1_BURST_RECORD_TTL_SEC)
+        {
+            *slot = None;
+        }
+        // Yeni bir M1 PATLAMA satırı geldiyse kaydı tazele (fiyat sinyal anıdır).
+        if let Some(row) = rows.iter().find(|r| m1_burst(r, &pf.entry_cfg)) {
+            let same = slot.as_ref().is_some_and(|last| last.symbol == row.symbol);
+            if !same {
+                *slot = Some(LastM1Burst {
+                    symbol: row.symbol.clone(),
+                    price: row.last_price,
+                    ts: now,
+                });
+            }
         }
         slot.clone()
     };
@@ -1255,6 +1266,7 @@ mod tests {
         let last = LastM1Burst {
             symbol: "BANTTRY".into(),
             price: 4.8,
+            ts: 0,
         };
         let (pick, source) = aggressive_pick(&rows, Some(&last), &c, &[]).unwrap();
         assert_eq!(pick.symbol, "BANTTRY");
