@@ -236,6 +236,7 @@ pub fn evaluate_batch(
             base,
             last_price: snap.last_close,
             chg_1m,
+            chg_3m,
             chg_5m,
             ch24: snap.ch24,
             final_score,
@@ -419,6 +420,7 @@ pub(crate) mod tests {
             pred_15m_rev: 0.0,
             dna_hit1_rate: 0.0,
             dna_samples: 0,
+            chg_3m: None,
             candle_ts: None,
         }
     }

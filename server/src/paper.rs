@@ -312,6 +312,8 @@ pub struct OpportunityRow {
     pub base: String,
     pub last_price: f64,
     pub chg_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chg_3m: Option<f64>,
     pub chg_5m: Option<f64>,
     pub ch24: f64,
     pub final_score: f64,
@@ -1361,6 +1363,7 @@ pub(crate) mod tests {
             pred_15m_rev: 0.18,
             dna_hit1_rate: 0.35,
             dna_samples: 120,
+            chg_3m: None,
             candle_ts: None,
         }
     }

@@ -150,6 +150,19 @@ fn aggressive_tradable(r: &OpportunityRow, c: &EntryGateConfig, open: &[String])
         && r.spread_pct.is_some_and(|x| (0.0..=c.max_spread_pct).contains(&x))
 }
 
+fn aggressive_paper_pick<'a>(
+    rows: &'a [OpportunityRow],
+    config: &EntryGateConfig,
+    open: &[String],
+    fresh: impl Fn(&OpportunityRow) -> bool,
+) -> Option<&'a OpportunityRow> {
+    crate::aggressive_paper_ml::rank(rows).into_iter().map(|i| &rows[i]).find(|row| {
+        aggressive_tradable(row, config, open)
+            && row.spread_pct.is_some_and(|spread| spread <= 0.25)
+            && fresh(row)
+    })
+}
+
 fn aggressive_pick(
     rows: &[OpportunityRow],
     last_m1: Option<&LastM1Burst>,
@@ -244,46 +257,33 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
         .iter()
         .map(|p| p.symbol.clone())
         .collect();
-    let pick = if aggressive {
+    let real_pick = if aggressive && auto.enabled {
         aggressive_pick(rows, last_m1.as_ref(), &pf.entry_cfg, &open_symbols)
     } else {
         None
     };
+    let snapshot_age = |row: &OpportunityRow| {
+        times.get(&row.symbol)
+            .or_else(|| times.get(&crate::binance_tr::to_tr_symbol(&row.symbol)))
+            .map(|ts| now - ts)
+    };
+    let paper_pick = if aggressive && pf.enabled {
+        aggressive_paper_pick(rows, &pf.entry_cfg, &open_symbols, |row| {
+            snapshot_age(row).is_some_and(|age| (0..=180).contains(&age))
+        })
+    } else {
+        None
+    };
     if aggressive {
-        if pf.enabled {
-            let shadow = rows.iter().filter(|row| {
-                aggressive_tradable(row, &pf.entry_cfg, &open_symbols)
-                    && row.spread_pct.is_some_and(|spread| spread <= 0.25)
-                    && times.get(&row.symbol)
-                        .or_else(|| times.get(&crate::binance_tr::to_tr_symbol(&row.symbol)))
-                        .is_some_and(|ts| (0..=180).contains(&(now - ts)))
-            }).filter_map(|row| {
-                crate::aggressive_paper_ml::score(
-                    row.chg_1m, row.chg_5m, row.quote_vol_try,
-                    row.pred_15m_up, row.pred_15m_dn, row.final_score,
-                ).map(|score| (row.symbol.as_str(), score))
-            }).max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0)));
-            if let Some((symbol, score)) = shadow {
-                tracing::info!(target: "aggressive_paper_shadow", decision_ms = start,
-                    horizon_sec = 60, configured_hold_sec = pf.entry_cfg.aggressive_hold_sec,
-                    baseline_symbol = pick.as_ref().map_or("", |(row, _)| row.symbol.as_str()),
-                    baseline_source = pick.as_ref().map_or("", |(_, source)| *source),
-                    model_symbol = symbol, model_score = score);
-            }
-        }
-        let keep = pick.as_ref().map(|(r, _)| r.symbol.clone());
-        watches.retain(|w| w.aggressive && keep.as_deref() == Some(w.row.symbol.as_str()));
+        let keep = paper_pick.map(|r| r.symbol.as_str());
+        watches.retain(|w| w.aggressive && keep == Some(w.row.symbol.as_str()));
     }
     let mut real_watches = Vec::new();
     for row in rows {
-        let snapshot_age = times
-            .get(&row.symbol)
-            .or_else(|| times.get(&crate::binance_tr::to_tr_symbol(&row.symbol)))
-            .map(|ts| now - ts);
+        let snapshot_age = snapshot_age(row);
         let paper_fresh = snapshot_age.is_some_and(|age| (0..=180).contains(&age));
         if aggressive {
-            let picked = pick.as_ref().is_some_and(|(p, _)| p.symbol == row.symbol);
-            let source = pick.as_ref().map(|(_, s)| *s).unwrap_or("");
+            let picked = paper_pick.is_some_and(|p| p.symbol == row.symbol);
             let reason = if !pf.enabled {
                 "DISABLED"
             } else if !paper_fresh {
@@ -297,19 +297,19 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
             if diagnostics.example.is_none() {
                 diagnostics.example = Some((row.symbol.clone(), reason.to_owned()));
             }
-            if picked {
-                if pf.enabled && paper_fresh {
-                    watches.push(Watch {
-                        real: false,
-                        m1: false,
-                        aggressive: true,
-                        source,
-                        row: row.clone(),
-                        generation: pf.generation,
-                        start,
-                    });
-                }
-                if auto.enabled && snapshot_age.is_some_and(|age| (0..=60).contains(&age)) {
+            if picked && pf.enabled && paper_fresh {
+                watches.push(Watch {
+                    real: false,
+                    m1: false,
+                    aggressive: true,
+                    source: crate::aggressive_paper_ml::SOURCE,
+                    row: row.clone(),
+                    generation: pf.generation,
+                    start,
+                });
+            }
+            if let Some((pick, source)) = &real_pick {
+                if pick.symbol == row.symbol && snapshot_age.is_some_and(|age| (0..=60).contains(&age)) {
                     real_watches.push(Watch {
                         real: true,
                         m1: false,
@@ -884,6 +884,34 @@ mod tests {
         r.chg_1m = Some(-0.2);
         r
     }
+
+    #[test]
+    fn aggressive_paper_uses_model_top_pick_without_changing_real_pick() {
+        let rows: Vec<_> = [
+            ("AAATRY", -0.35, -0.75, -0.8, 0.6, 0.15, 80.0),
+            ("BBBTRY", 0.7, 0.2, 0.1, 0.12, 0.45, 60.0),
+            ("CCCTRY", 0.1, 0.35, 0.7, 0.35, 0.2, 55.0),
+        ].into_iter().map(|(symbol, m1, m3, m5, up, down, score)| {
+            let mut r = row();
+            r.symbol = symbol.into();
+            r.last_price = 1.0;
+            r.spread_pct = Some(0.12);
+            r.chg_1m = Some(m1);
+            r.chg_3m = Some(m3);
+            r.chg_5m = Some(m5);
+            r.quote_vol_try = 1_000_000.0;
+            r.pred_15m_up = up;
+            r.pred_15m_dn = down;
+            r.final_score = score;
+            r
+        }).collect();
+        let cfg = EntryGateConfig::v4();
+        assert_eq!(aggressive_paper_pick(&rows, &cfg, &[], |_| true).unwrap().symbol, "AAATRY");
+        assert_eq!(aggressive_pick(&rows, None, &cfg, &[]).unwrap().0.symbol, "BBBTRY");
+        assert_eq!(aggressive_paper_pick(&rows, &cfg, &["AAATRY".into()], |_| true).unwrap().symbol, "BBBTRY");
+        assert!(aggressive_paper_pick(&rows, &cfg, &[], |_| false).is_none());
+    }
+
     fn book(ts: i64, ask: f64) -> Book {
         Book {
             ts,
