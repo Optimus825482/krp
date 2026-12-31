@@ -165,6 +165,28 @@ fn aggressive_paper_pick<'a>(
     })
 }
 
+/// En son M1 PATLAMA kaydindan sonra fiyat yukseldiyse o sembolu dogrudan secer.
+fn aggressive_m1_first_pick<'a>(
+    rows: &'a [OpportunityRow],
+    last_m1: Option<&LastM1Burst>,
+    config: &EntryGateConfig,
+    open: &[String],
+    fresh: impl Fn(&OpportunityRow) -> bool,
+) -> Option<&'a OpportunityRow> {
+    let last = last_m1?;
+    let row = rows.iter().find(|r| r.symbol == last.symbol)?;
+    if !(row.last_price.is_finite() && row.last_price > last.price && row.last_price > 0.0) {
+        return None;
+    }
+    if !aggressive_tradable(row, config, open) {
+        return None;
+    }
+    if !row.spread_pct.is_some_and(|spread| spread <= 0.25) {
+        return None;
+    }
+    fresh(row).then_some(row)
+}
+
 /// Agresif Paper birlesik secimi: adaylar once 1 dakikalik degisimi (chg_1m)
 /// esigin uzerinde olanlardir; 30 sn modeli normalize skoru (0-100) + M1
 /// PATLAMA (pump) skoru (0-99) toplanir; en yuksek toplam kazanir.
@@ -315,11 +337,15 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
             .map(|ts| now - ts)
     };
     let paper_pick = if aggressive && pf.enabled {
-        let scored = crate::aggressive_paper_ml::scored(rows, start);
-        let snapshots_map = rt.last_all_snapshots.read().await;
-        aggressive_combined_pick(rows, &scored, &snapshots_map, &pf.entry_cfg, &open_symbols, |row| {
-            snapshot_age(row).is_some_and(|age| (0..=180).contains(&age))
-        })
+        let fresh = |row: &OpportunityRow| snapshot_age(row).is_some_and(|age| (0..=180).contains(&age));
+        match aggressive_m1_first_pick(rows, last_m1.as_ref(), &pf.entry_cfg, &open_symbols, &fresh) {
+            Some(row) => Some(row),
+            None => {
+                let scored = crate::aggressive_paper_ml::scored(rows, start);
+                let snapshots_map = rt.last_all_snapshots.read().await;
+                aggressive_combined_pick(rows, &scored, &snapshots_map, &pf.entry_cfg, &open_symbols, &fresh)
+            }
+        }
     } else {
         None
     };
