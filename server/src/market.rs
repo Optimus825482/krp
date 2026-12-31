@@ -1198,6 +1198,7 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
 
     let mut rows = opportunity::evaluate_batch(&fresh_snaps, &mom_snapshot, &liq_summary.per_symbol_5m);
     opportunity::attach_m1_candles(&rt.client, &mut rows, &mom_snapshot, now_sec).await;
+    attach_ml30_scores(&mut rows, now_sec * 1000);
 
     let paper_regime = crate::v4::arm(rt, &rows).await;
     let paper_dto = {
@@ -1315,6 +1316,17 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// 30 saniyelik modelin normalize skorunu (0-100) satirlara yazar; modeli
+/// calistiramadigi (taze defter kotasyonu olmayan) satirlar None kalir.
+fn attach_ml30_scores(rows: &mut [crate::paper::OpportunityRow], now_ms: i64) {
+    let scored = crate::aggressive_paper_ml::scored(rows, now_ms);
+    for (index, raw) in scored {
+        if let Some(row) = rows.get_mut(index) {
+            row.ml30_score = Some(100.0 / (1.0 + (-raw).exp()));
+        }
+    }
 }
 
 const HYBRID_MAKER_MAX_WAIT_MS: u64 = 4_000;

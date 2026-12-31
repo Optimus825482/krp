@@ -24,6 +24,8 @@ export interface OpportunityRow {
   pred_15m_rev: number;
   dna_hit1_rate: number;
   dna_samples: number;
+  /** 30 saniyelik modelin normalize skoru (0-100); model karar veremediyse null. */
+  ml30_score?: number | null;
 }
 
 export interface OpenOppPosition {
@@ -84,6 +86,8 @@ export interface EntryGateConfig {
   aggressive_alloc_pct?: number;
   /** Agresif modda kâra geçme süresi (sn): 15/30/45/60/90/120. */
   aggressive_hold_sec?: number;
+  /** 30 saniye modelinin normalize skoru (0-100) için giriş alt sınırı. */
+  aggressive_min_score?: number;
 }
 
 export interface PaperDiagnostics {

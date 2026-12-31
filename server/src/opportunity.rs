@@ -258,6 +258,7 @@ pub fn evaluate_batch(
             dna_hit1_rate: fc15.dna.hit1_rate,
             dna_samples: fc15.dna.sample_count,
             candle_ts: None,
+            ml30_score: None,
         });
     }
 
@@ -422,6 +423,7 @@ pub(crate) mod tests {
             dna_samples: 0,
             chg_3m: None,
             candle_ts: None,
+            ml30_score: None,
         }
     }
 

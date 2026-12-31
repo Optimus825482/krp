@@ -12,6 +12,7 @@ export const DEFAULT_ENTRY_GATE: EntryGateConfig = {
   aggressive: false,
   aggressive_alloc_pct: 100,
   aggressive_hold_sec: 60,
+  aggressive_min_score: 30,
 };
 
 /** Agresif kâra geçme süresi seçenekleri (sn). */
@@ -270,6 +271,27 @@ export function EntryGateSettings({
               );
             })}
             <span className="text-[10px] text-[var(--muted)]">içinde net kâra geçmezse çıkış</span>
+          </div>
+          <div className="flex w-full flex-wrap items-center gap-2 pt-1">
+            <span className="text-[10px] text-[var(--muted)]">30 SN min skor:</span>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              step={1}
+              value={Number.isFinite(draft.aggressive_min_score) ? draft.aggressive_min_score : 30}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  aggressive_min_score: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                })
+              }
+              aria-label="30 SN modeli minimum skoru"
+              className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-right font-mono text-[11px]"
+            />
+            <span className="text-[10px] text-[var(--muted)]">
+              /100 altındaki adaylara agresif giriş açılmaz (0 = kapalı)
+            </span>
           </div>
         </div>
       )}

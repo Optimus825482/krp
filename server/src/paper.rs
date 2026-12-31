@@ -336,6 +336,9 @@ pub struct OpportunityRow {
     pub dna_samples: usize,
     #[serde(default)]
     pub candle_ts: Option<i64>,
+    /// 30 saniyelik modelin normalize skoru (0-100); model adayi secemedIYSE None.
+    #[serde(default)]
+    pub ml30_score: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -472,6 +475,8 @@ pub struct EntryGateConfig {
     pub aggressive_alloc_pct: f64,
     /// Agresif modda kara gecme suresi (sn): 15/30/45/60/90/120.
     pub aggressive_hold_sec: i64,
+    /// 30 saniye modelinin normalize skoru (0-100) icin giris alt siniri.
+    pub aggressive_min_score: f64,
 }
 
 impl Default for EntryGateConfig {
@@ -488,6 +493,7 @@ impl Default for EntryGateConfig {
             aggressive: false,
             aggressive_alloc_pct: 100.0,
             aggressive_hold_sec: AGGRESSIVE_HOLD_SEC,
+            aggressive_min_score: 30.0,
         }
     }
 }
@@ -514,6 +520,8 @@ impl EntryGateConfig {
         s.min_edge_cost_mult = s.min_edge_cost_mult.clamp(0.0, 3.0);
         s.aggressive_alloc_pct = aggressive_pct(s.aggressive_alloc_pct);
         s.aggressive_hold_sec = aggressive_hold_sec(s.aggressive_hold_sec);
+        if !s.aggressive_min_score.is_finite() { s.aggressive_min_score = 30.0; }
+        s.aggressive_min_score = s.aggressive_min_score.clamp(0.0, 100.0);
         s
     }
 }
@@ -1365,6 +1373,7 @@ pub(crate) mod tests {
             dna_samples: 120,
             chg_3m: None,
             candle_ts: None,
+            ml30_score: None,
         }
     }
 

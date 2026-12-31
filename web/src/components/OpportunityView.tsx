@@ -13,7 +13,7 @@ import {
 import { useAppStore } from '../store';
 import type { OpportunityRow } from '../types';
 
-type FilterKind = 'best' | 'liq' | 'all';
+type FilterKind = 'best' | 'liq' | 'ml30' | 'all';
 
 function formatPrice(p: number): string {
   if (p >= 100) return p.toFixed(2);
@@ -92,9 +92,14 @@ export function OpportunityView() {
         ? bestRows
         : filter === 'liq'
           ? rows.filter((r) => (r.short_liq_usdt ?? 0) >= 100)
-          : rows;
+          : filter === 'ml30'
+            ? rows.filter((r) => typeof r.ml30_score === 'number')
+            : rows;
     const list = base.filter((r) => !q || r.symbol.includes(q));
     list.sort((a, b) => {
+      if (filter === 'ml30') {
+        return (b.ml30_score ?? -1) - (a.ml30_score ?? -1);
+      }
       if (filter === 'liq') {
         const liqDiff = (b.short_liq_usdt ?? 0) - (a.short_liq_usdt ?? 0);
         if (liqDiff !== 0) return liqDiff;
@@ -160,6 +165,7 @@ export function OpportunityView() {
             [
               ['best', `En İyiler (${bestRows.length})`],
               ['liq', 'Short Liq Olanlar'],
+              ['ml30', '30 SN MODEL'],
               ['all', `Tümü (${snapshot?.total_symbols ?? 0})`],
             ] as const
           ).map(([key, label]) => (
@@ -171,7 +177,9 @@ export function OpportunityView() {
               }}
               className={`touch-target rounded-md px-2.5 py-1.5 text-xs font-medium ${
                 filter === key
-                  ? 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
+                  ? key === 'ml30'
+                    ? 'bg-[#8B5CF6] text-white font-semibold'
+                    : 'bg-[#F0B90B] text-[#0B0E11] font-semibold'
                   : 'bg-[var(--subbar)] text-[var(--muted)] border border-[var(--border)]'
               }`}
             >
@@ -196,6 +204,13 @@ export function OpportunityView() {
         </div>
       </div>
 
+      {filter === 'ml30' && (
+        <div className="rounded-lg border border-[#8B5CF6]/30 bg-[#8B5CF6]/10 px-3 py-1.5 text-[11px] text-[#A78BFA]">
+          30 SN MODEL · 37 özellik (defter derinliği + kitap akışı + short likidasyon + bağlam) · sıra: 30 saniye
+          içinde giriş fiyatını aşma olasılığı
+        </div>
+      )}
+
       {filter === 'best' && usingBestFallback && (
         <div className="rounded-lg border border-[#F0B90B]/30 bg-[#F0B90B]/10 px-3 py-1.5 text-[11px] text-[var(--gold)]">
           Sıkı kriterlerde 5&apos;ten az sonuç bulundu — v6 onaylı ilk 8 fırsat gösteriliyor.
@@ -212,6 +227,7 @@ export function OpportunityView() {
               <th className="py-2.5 px-2 text-right font-medium">Fiyat</th>
               <th className="py-2.5 px-2 text-right font-medium">1dk / 5dk</th>
               <th className="py-2.5 px-2 text-right font-medium">Skor</th>
+              <th className="py-2.5 px-2 text-right font-medium">30 SN</th>
               <th className="py-2.5 px-2 text-right font-medium">ML 15dk</th>
               <th className="py-2.5 px-2 text-right font-medium">Short Liq</th>
               <th className="py-2.5 px-2 text-right font-medium">Durum</th>
@@ -221,7 +237,7 @@ export function OpportunityView() {
           <tbody>
             {filtered.length === 0 ? (
               <tr>
-                <td colSpan={9} className="py-8 px-4 text-center text-xs text-[var(--muted)]">
+                <td colSpan={10} className="py-8 px-4 text-center text-xs text-[var(--muted)]">
                   {rows.length === 0
                     ? 'Tarama verisi bekleniyor...'
                     : 'Seçili filtre veya aramayla eşleşen fırsat bulunamadı.'}
@@ -278,6 +294,14 @@ export function OpportunityView() {
                     </td>
                     <td className="py-2.5 px-2 text-right font-mono font-semibold text-[var(--gold)]">
                       {r.final_score.toFixed(0)}
+                    </td>
+                    <td
+                      className={`py-2.5 px-2 text-right font-mono ${
+                        filter === 'ml30' ? 'font-semibold text-[#A78BFA]' : 'text-[var(--muted)]'
+                      }`}
+                      title="30 saniyelik model skoru (0-100)"
+                    >
+                      {typeof r.ml30_score === 'number' ? `${r.ml30_score.toFixed(0)}/100` : '—'}
                     </td>
                     <td
                       className={`py-2.5 px-2 text-right font-mono ${

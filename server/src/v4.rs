@@ -160,6 +160,7 @@ fn aggressive_paper_pick<'a>(
     ranking.iter().filter_map(|i| rows.get(*i)).find(|row| {
         aggressive_tradable(row, config, open)
             && row.spread_pct.is_some_and(|spread| spread <= 0.25)
+            && row.ml30_score.is_none_or(|score| score >= config.aggressive_min_score)
             && fresh(row)
     })
 }

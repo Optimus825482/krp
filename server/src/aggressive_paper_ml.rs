@@ -212,6 +212,15 @@ fn model() -> Option<&'static V6CompactModel> {
 }
 
 pub(crate) fn rank(rows: &[OpportunityRow], decision_ms: i64) -> Vec<usize> {
+    scored(rows, decision_ms)
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Sort rows by the 30-second model and keep each raw margin score so callers
+/// can display a normalized probability-like value alongside the order.
+pub(crate) fn scored(rows: &[OpportunityRow], decision_ms: i64) -> Vec<(usize, f64)> {
     let Some(cache) = QUOTES.get().and_then(|books| books.lock().ok()) else {
         return Vec::new();
     };
@@ -225,13 +234,23 @@ pub(crate) fn rank(rows: &[OpportunityRow], decision_ms: i64) -> Vec<usize> {
         })
         .collect();
     drop(cache);
-    rank_with_quotes(rows, &inputs)
+    rank_with_quotes_scored(rows, &inputs)
 }
 
 pub(crate) fn rank_with_quotes(
     rows: &[OpportunityRow],
     inputs: &[Option<[f64; 13]>],
 ) -> Vec<usize> {
+    rank_with_quotes_scored(rows, inputs)
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect()
+}
+
+pub(crate) fn rank_with_quotes_scored(
+    rows: &[OpportunityRow],
+    inputs: &[Option<[f64; 13]>],
+) -> Vec<(usize, f64)> {
     if rows.is_empty() {
         return Vec::new();
     }
@@ -314,7 +333,7 @@ pub(crate) fn rank_with_quotes(
             .total_cmp(a_score)
             .then_with(|| rows[*a].symbol.cmp(&rows[*b].symbol))
     });
-    scores.into_iter().map(|(index, _)| index).collect()
+    scores
 }
 
 #[cfg(test)]
