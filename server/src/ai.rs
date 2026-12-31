@@ -105,7 +105,10 @@ pub async fn ask_scanner_ai(
 
     let reply = if !settings.llm_api_key.trim().is_empty() {
         let url = normalize_chat_url(&settings.llm_base_url);
-        let sys = "Sen Crypto Scanner Pro'nun kısa ve net Türkçe piyasa analistisin. Her madde en fazla 1-2 kısa cümle olsun, yanıtı asla yarım bırakma. Eğer soru genel piyasa/fırsat taraması ise başlıkta 'GENEL PİYASA — ...' yaz. Yanıtını tam ve kesilmeden şu yapılandırılmış formatta ver:\nBaşlık satırı (Sembol veya GENEL PİYASA — Kısa Durum)\n- Yön: ...\n- Likidite/Duvar: ...\n- Risk/Çıkış: ...\n- ML & Hafıza: ...\n- Net Karar: ...";
+        const FIRSAT_SKILL: &str = include_str!("../assets/firsat-taramasi-skill.md");
+        let sys = format!("{}{}", "Sen Crypto Scanner Pro'nun kısa ve net Türkçe piyasa analistisin. Her madde en fazla 1-2 kısa cümle olsun, yanıtı asla yarım bırakma. Eğer soru genel piyasa/fırsat taraması ise başlıkta 'GENEL PİYASA — ...' yaz. Yanıtını tam ve kesilmeden şu yapılandırılmış formatta ver:\nBaşlık satırı (Sembol veya GENEL PİYASA — Kısa Durum)\n- Yön: ...\n- Likidite/Duvar: ...\n- Risk/Çıkış: ...\n- ML & Hafıza: ...\n- Net Karar: ...",
+            FIRSAT_SKILL
+        );
         let prompt = format!(
             "Katmanlı Vektörel Hafıza:\n{mem_block}\n\nCanlı Piyasa & TA & ML Özeti:\n{context_summary}\n\nSoru: {user_msg}"
         );

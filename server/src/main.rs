@@ -1598,19 +1598,50 @@ async fn api_ai_ask(
             ));
         }
     } else {
-        for r in snap.rows.iter().take(8) {
+        let snapshots = st.rt.last_all_snapshots.read().await;
+        let mut board: Vec<(f64, &crate::paper::OpportunityRow, Option<f64>, Option<f64>)> = snap
+            .rows
+            .iter()
+            .map(|r| {
+                let ml30 = r.ml30_score;
+                let pump = snapshots
+                    .get(&r.symbol)
+                    .and_then(crate::pump_model::predict_pump);
+                (ml30.unwrap_or(0.0) + pump.unwrap_or(0.0), r, ml30, pump)
+            })
+            .collect();
+        board.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        ctx_parts.push(
+            "FIRSAT PANOSU (30SN + M1 PATLAMA pump toplamina gore sirali; V6=false olanlar UZAK DUR/RISKLI sayilir ve elenir):"
+                .to_string(),
+        );
+        for (i, (combined, r, ml30, pump)) in board.iter().take(12).enumerate() {
             ctx_parts.push(format!(
-                "{} ({}) Fiyat:{:.4} Skor:{:.0} 1dk:{:+.2}% 5dk:{:+.2}% ML15:{:+.2}% Liq:${:.0}",
+                "{}. {} | {} {} | fiyat {:.4} | 1dk {:+.2}% 5dk {:+.2}% | 30SN {} | M1pump {} | TOPLAM {:.0} | final {:.0} | stopRisk {:.0}% | ml15 {:+.2}% | fast {:.0}% | liq ${:.0} | spread {} | V6={}",
+                i + 1,
                 r.symbol,
                 r.tier,
+                r.eta_label,
                 r.last_price,
-                r.final_score,
                 r.chg_1m.unwrap_or(0.0),
                 r.chg_5m.unwrap_or(0.0),
+                ml30.map(|v| format!("{v:.0}"))
+                    .unwrap_or_else(|| "-".into()),
+                pump.map(|v| format!("{v:.0}"))
+                    .unwrap_or_else(|| "-".into()),
+                combined,
+                r.final_score,
+                r.stop_risk_prob * 100.0,
                 r.pred_15m_pct,
-                r.short_liq_usdt
+                r.pred_15m_fast * 100.0,
+                r.short_liq_usdt,
+                r.spread_pct
+                    .map(|v| format!("{v:.2}%"))
+                    .unwrap_or_else(|| "-".into()),
+                r.v6_allow
             ));
         }
+        drop(snapshots);
         ctx_parts.push(format!(
             "Paper 10K: Nakit:{:.0}TL Açık:{} Bakiye:{:.0}TL K/Z:{:+.2}TL",
             snap.paper.cash_try,

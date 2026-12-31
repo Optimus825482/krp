@@ -509,10 +509,10 @@ export function ScannerAiView({
                     ['🎯 Tahmin Motoru', `${activeSymbol} için ML 15dk tahmin, olasılıklar ve yön beklentisi nedir?`, activeSymbol],
                     ['🧱 Likidite & Duvar', `${activeSymbol} emir defteri duvarları, spread ve alıcı/satıcı dengesi nasıl?`, activeSymbol],
                     ['🛡️ Risk & Çıkış', `${activeSymbol} için kritik destek, stop seviyesi ve çıkış riski nedir?`, activeSymbol],
-                    ['🔎 Fırsat Tara', 'Şu an en hızlı yükselme potansiyeli taşıyan top fırsatları kısaca özetle.', null],
+                    ['🔎 Fırsat Tara', 'Fırsat panosundan en kısa sürede en hızlı ve en çok yükselecek ilk 3 sembolü 30SN + M1 PATLAMA skoruna göre sırala; her biri için gerekçe, risk ve geçersizleşme seviyesi yaz.', null],
                   ] as const)
                 : ([
-                    ['🔎 Fırsat Tara', 'Şu an en hızlı yükselme potansiyeli taşıyan top fırsatları kısaca özetle.', null],
+                    ['🔎 Fırsat Tara', 'Fırsat panosundan en kısa sürede en hızlı ve en çok yükselecek ilk 3 sembolü 30SN + M1 PATLAMA skoruna göre sırala; her biri için gerekçe, risk ve geçersizleşme seviyesi yaz.', null],
                     ['📈 Piyasa Özeti', 'Genel TRY piyasası momentumu, likidasyon akışı ve öne çıkan pariteler neler?', null],
                     ['💥 Short Liq Taraması', 'Short likidasyonu biriken ve kırılıma yakın pariteleri özetle.', null],
                     ['💼 10K Paper Durumu', '10K otonom paper portföyü ve piyasa risk iştahı şu an nasıl?', null],

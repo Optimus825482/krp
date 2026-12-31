@@ -749,7 +749,7 @@ main .rounded-lg {
 }
 
 .paper-table-scroll td:last-child {
-  white-space: normal;
+  white-space: nowrap;
 }
 
 .paper-table-scroll button {
@@ -758,6 +758,9 @@ main .rounded-lg {
 
 .paper-open-table {
   width: 100%;
+  /* Mobilde sütunlar sıkışıp harfler alt alta kırılmasın: tablo en az bu
+     genişlikte kalır, sarmalayıcı yatay kaydırır. */
+  min-width: 760px;
 }
 
 .paper-open-table thead {
@@ -766,6 +769,10 @@ main .rounded-lg {
 
 .paper-open-table td {
   height: 50px;
+}
+
+.paper-closed-table {
+  min-width: 720px;
 }
 
 .paper-closed-table th:first-child,
