@@ -121,7 +121,10 @@ pub fn evaluate_batch(
         let bm_norm = ((v6.big_move_prob - 0.08) / 0.18).clamp(0.0, 1.0);
         let fc15 = ml_bundle.predict_15m_from_snapshot(snap, h60_up, h60_prob);
         let fr_norm = ((fc15.p_fast_riser - 0.06) / 0.18).clamp(0.0, 1.0);
-        let ml_power = (tb_norm * 0.42 + bm_norm * 0.28 + fr_norm * 0.30) * 100.0;
+        let rise15_prob = crate::fast_rise_live::predict(snap);
+        let rise_norm = ((rise15_prob - 0.20) / 0.45).clamp(0.0, 1.0);
+        let ml_power =
+            (tb_norm * 0.30 + bm_norm * 0.20 + fr_norm * 0.20 + rise_norm * 0.30) * 100.0;
 
         let c3 = chg_3m.unwrap_or(0.0);
         let vel_score = (c1.max(0.0) * 35.0 * qh_vol_mult
@@ -184,7 +187,8 @@ pub fn evaluate_batch(
         };
         let has_ml_upside = (v6.big_move_prob >= 0.14 && v6.triple_barrier_prob >= 0.22)
             || v6.triple_barrier_prob >= 0.26
-            || fc15.p_fast_riser >= 0.16;
+            || fc15.p_fast_riser >= 0.16
+            || rise15_prob >= 0.40;
         let elite_by_score = final_score >= w.elite_min_score
             && (has_live_move || short_liq_usdt >= 400.0)
             && has_ml_upside;
@@ -255,6 +259,7 @@ pub fn evaluate_batch(
             pred_15m_dn: fc15.p_dn,
             pred_15m_fast: fc15.p_fast_riser,
             pred_15m_rev: fc15.p_exit_rev,
+            pred_rise15: rise15_prob,
             dna_hit1_rate: fc15.dna.hit1_rate,
             dna_samples: fc15.dna.sample_count,
             candle_ts: None,
@@ -419,6 +424,7 @@ pub(crate) mod tests {
             pred_15m_dn: 0.0,
             pred_15m_fast: 0.0,
             pred_15m_rev: 0.0,
+            pred_rise15: 0.0,
             dna_hit1_rate: 0.0,
             dna_samples: 0,
             chg_3m: None,

@@ -268,14 +268,16 @@ export function PaperView() {
       )}
 
       <div className="paper-context space-y-2">
-        {paper.shadow && (
+        {paper.shadow && !aggressiveOn && (
           <p className="text-sm">
             Gölge · {paper.shadow.open} açık gözlem · {paper.shadow.closed} kapanmış etiket · {paper.shadow.censored} takip süresi aşımı
             {paper.shadow.last_net_pct != null && ` · son net %${signed(paper.shadow.last_net_pct, 3)}`}
           </p>
         )}
         <details>
-          <summary className="touch-target cursor-pointer content-center px-2 py-1">Son Paper kararı ve gölge deney</summary>
+          <summary className="touch-target cursor-pointer content-center px-2 py-1">
+            {aggressiveOn ? 'Son Paper kararı' : 'Son Paper kararı ve gölge deney'}
+          </summary>
           {paper.diagnostics ? <DecisionSummary details={paper.diagnostics} /> : (
             <p className="p-2 text-sm text-[var(--muted)]">Tanılama verisi tarama sonrası görünür.</p>
           )}

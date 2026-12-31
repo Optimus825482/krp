@@ -336,6 +336,9 @@ pub struct OpportunityRow {
     pub pred_15m_dn: f64,
     pub pred_15m_fast: f64,
     pub pred_15m_rev: f64,
+    /// Canlı 15 dk "+%1'e ulaşma" modeli (fast_rise_live, 148 özellik).
+    #[serde(default)]
+    pub pred_rise15: f64,
     pub dna_hit1_rate: f64,
     pub dna_samples: usize,
     #[serde(default)]
@@ -471,6 +474,8 @@ pub struct EntryGateConfig {
     pub max_stop_risk_fast: f64,
     pub max_climax_liq_usdt: f64,
     pub min_ml15_pct: f64,
+    /// Canlı 15 dk +%1 modeli için alt sınır; 0 = kapalı.
+    pub min_rise15_prob: f64,
     pub max_spread_pct: f64,
     pub min_edge_cost_mult: f64,
     pub require_up_gt_dn: bool,
@@ -501,6 +506,7 @@ impl Default for EntryGateConfig {
             max_stop_risk_fast: 0.16,
             max_climax_liq_usdt: 7_500.0,
             min_ml15_pct: 0.0,
+            min_rise15_prob: 0.0,
             max_spread_pct: 0.30,
             min_edge_cost_mult: 0.85,
             require_up_gt_dn: true,
@@ -533,6 +539,8 @@ impl EntryGateConfig {
         s.max_climax_liq_usdt = s.max_climax_liq_usdt.clamp(1_000.0, 50_000.0);
         if !s.min_ml15_pct.is_finite() { s.min_ml15_pct = 0.0; }
         s.min_ml15_pct = s.min_ml15_pct.clamp(-0.50, 1.00);
+        if !s.min_rise15_prob.is_finite() { s.min_rise15_prob = 0.0; }
+        s.min_rise15_prob = s.min_rise15_prob.clamp(0.0, 1.0);
         if !s.max_spread_pct.is_finite() { s.max_spread_pct = 0.30; }
         s.max_spread_pct = s.max_spread_pct.clamp(0.05, 1.50);
         if !s.min_edge_cost_mult.is_finite() { s.min_edge_cost_mult = 0.85; }
@@ -1280,6 +1288,9 @@ pub fn qualifies_for_entry_with(row: &OpportunityRow, raw_cfg: &EntryGateConfig)
     {
         return false;
     }
+    if cfg.min_rise15_prob > 0.0 && row.pred_rise15 < cfg.min_rise15_prob {
+        return false;
+    }
     let dir_ok = !cfg.require_up_gt_dn || row.pred_15m_up > row.pred_15m_dn;
     let c1 = row.chg_1m.unwrap_or(0.0);
     let c5 = row.chg_5m.unwrap_or(0.0);
@@ -1301,7 +1312,13 @@ pub fn qualifies_for_entry_with(row: &OpportunityRow, raw_cfg: &EntryGateConfig)
         && c1 >= 0.20
         && row.pred_15m_pct >= cfg.min_ml15_pct
         && dir_ok;
-    is_elite || is_liq_catalyst || is_fast_clean
+    let is_rise15_ml = row.pred_rise15 >= 0.55
+        && row.final_score >= cfg.min_score
+        && row.stop_risk_prob <= cfg.max_stop_risk_fast
+        && row.pred_15m_pct >= cfg.min_ml15_pct
+        && dir_ok
+        && c1 > 0.0;
+    is_elite || is_liq_catalyst || is_fast_clean || is_rise15_ml
 }
 
 pub fn compute_position_size_try(
@@ -1415,6 +1432,7 @@ pub(crate) mod tests {
             pred_15m_dn: 0.18,
             pred_15m_fast: 0.54,
             pred_15m_rev: 0.18,
+            pred_rise15: 0.54,
             dna_hit1_rate: 0.35,
             dna_samples: 120,
             chg_3m: None,
@@ -1453,6 +1471,49 @@ pub(crate) mod tests {
         let mut offline = PaperPortfolio::load_from_db(Some(&pool)).await;
         assert!(offline.load_failed && !offline.enabled);
         assert!(offline.commit_candidate(Some(&pool), pf, &[], true).await.is_err());
+    }
+
+    #[test]
+    fn rise15_floor_and_ml_path_block_or_allow_entries() {
+        let row = sample_row("ELİT", 64.0, 2_500.0);
+        // Varsayılan: kapı kapalı (0.0) → davranış değişmez.
+        assert!(qualifies_for_entry(&row));
+        let strict = EntryGateConfig {
+            min_rise15_prob: 0.45,
+            ..EntryGateConfig::default()
+        };
+        assert!(qualifies_for_entry_with(&row, &strict));
+        let mut weak = row.clone();
+        weak.pred_rise15 = 0.30;
+        assert!(!qualifies_for_entry_with(&weak, &strict));
+
+        // Yeni giriş yolu: yüksek rise15, katalizör olmadan da girişe izin verir.
+        let mut ml_row = sample_row("HIZLI", 64.0, 0.0);
+        ml_row.chg_5m = Some(0.10);
+        ml_row.chg_1m = Some(0.40);
+        ml_row.pred_rise15 = 0.60;
+        assert!(qualifies_for_entry(&ml_row));
+        ml_row.pred_rise15 = 0.50;
+        assert!(!qualifies_for_entry(&ml_row));
+
+        assert_eq!(
+            EntryGateConfig {
+                min_rise15_prob: 9.0,
+                ..EntryGateConfig::default()
+            }
+            .sanitized()
+            .min_rise15_prob,
+            1.0
+        );
+        assert_eq!(
+            EntryGateConfig {
+                min_rise15_prob: f64::NAN,
+                ..EntryGateConfig::default()
+            }
+            .sanitized()
+            .min_rise15_prob,
+            0.0
+        );
     }
 
     #[test]

@@ -193,9 +193,10 @@ fn aggressive_m1_first_pick<'a>(
     fresh(row).then_some(row)
 }
 
-/// Agresif Paper birlesik secimi: adaylar once 1 dakikalik degisimi (chg_1m)
-/// esigin uzerinde olanlardir; 30 sn modeli normalize skoru (0-100) + M1
-/// PATLAMA (pump) skoru (0-99) toplanir; en yuksek toplam kazanir.
+/// Agresif Paper birlesik secimi: aday seti tum taranmis satirlardir; 30 sn
+/// modeli derinlik kotasyonu olmayan satirlar icin skor uretmez, bu yuzden
+/// 60 sn kar modeli (0-100) + M1 PATLAMA (pump) skoru (0-99) + varsa 30 sn
+/// normalize skoru toplanir; en yuksek toplam kazanir.
 fn aggressive_combined_pick<'a>(
     rows: &'a [OpportunityRow],
     scored: &[(usize, f64)],
@@ -204,13 +205,14 @@ fn aggressive_combined_pick<'a>(
     open: &[String],
     fresh: impl Fn(&OpportunityRow) -> bool,
 ) -> Option<&'a OpportunityRow> {
-    let mut best: Option<(&OpportunityRow, bool, f64)> = None;
-    for (index, raw) in scored {
-        let ml30 = 100.0 / (1.0 + (-raw).exp());
-        if ml30 < config.aggressive_min_score {
-            continue;
-        }
-        let Some(row) = rows.get(*index) else { continue };
+    let ml: std::collections::HashMap<usize, f64> = scored
+        .iter()
+        .map(|(index, raw)| (*index, 100.0 / (1.0 + (-raw).exp())))
+        .collect();
+    let sixty: std::collections::HashMap<usize, f64> =
+        crate::opportunity_60s::scored(rows).into_iter().collect();
+    let mut best: Option<(&OpportunityRow, f64)> = None;
+    for (index, row) in rows.iter().enumerate() {
         // Fırsat Taraması panosu mantığı: VETO/RİSKLİ ("UZAK DUR") satırlar elenir.
         if !row.v6_allow {
             continue;
@@ -234,21 +236,17 @@ fn aggressive_combined_pick<'a>(
             .get(&row.symbol)
             .and_then(crate::pump_model::predict_pump)
             .unwrap_or(0.0);
-        let combined = ml30 + pump;
-        let elite = row.tier == "ELİT";
-        let better = match &best {
-            None => true,
-            Some((_, best_elite, best_score)) => match (elite, *best_elite) {
-                (true, false) => true,
-                (false, true) => false,
-                _ => combined > *best_score,
-            },
-        };
-        if better {
-            best = Some((row, elite, combined));
+        let combined = ml.get(&index).copied().unwrap_or(0.0)
+            + pump
+            + sixty.get(&index).copied().unwrap_or(0.0) * 100.0;
+        if combined <= 0.0 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(_, score)| combined > *score) {
+            best = Some((row, combined));
         }
     }
-    best.map(|(row, _, _)| row)
+    best.map(|(row, _)| row)
 }
 
 fn aggressive_pick(
@@ -901,7 +899,25 @@ pub async fn run(rt: Arc<AppRuntime>) {
                 if !enabled || g != w.generation || !w.valid(now.timestamp_millis()) {
                     return false;
                 }
-                let Some(&b) = books.get(&w.row.symbol) else {
+                // Agresif modda derinlik kotasyonu beklenmez: tarama fiyatindan
+                // hemen giris yapilir, kotasyon varsa ondan alinir.
+                let quote = books.get(&w.row.symbol).copied().or_else(|| {
+                    if !w.aggressive || w.real {
+                        return None;
+                    }
+                    let px = w.row.last_price;
+                    (px.is_finite() && px > 0.0).then(|| {
+                        let spread = w.row.spread_pct.unwrap_or(0.12).clamp(0.0, 1.0);
+                        Book {
+                            ts: now.timestamp_millis(),
+                            bid: px,
+                            ask: px * (1.0 + (spread * 0.5) / 100.0),
+                            bid_qty: f64::INFINITY,
+                            ask_qty: f64::INFINITY,
+                        }
+                    })
+                });
+                let Some(b) = quote else {
                     if !w.real {
                         paper_reasons.insert(w.row.symbol.clone(), "QUOTE_WAIT");
                     }

@@ -22,6 +22,8 @@ export interface OpportunityRow {
   pred_15m_dn: number;
   pred_15m_fast: number;
   pred_15m_rev: number;
+  /** Canlı 15 dk "+%1'e ulaşma" modeli (fast_rise_live, 148 özellik). */
+  pred_rise15?: number;
   dna_hit1_rate: number;
   dna_samples: number;
   /** 30 saniyelik modelin normalize skoru (0-100); model karar veremediyse null. */
@@ -79,6 +81,8 @@ export interface EntryGateConfig {
   max_stop_risk: number;
   max_stop_risk_fast: number;
   min_ml15_pct: number;
+  /** Canlı 15 dk +%1 modeli için alt sınır; 0 = kapalı. */
+  min_rise15_prob?: number;
   max_spread_pct: number;
   require_up_gt_dn: boolean;
   aggressive: boolean;

@@ -1247,7 +1247,7 @@ export function ChartView({
       )}
 
       {!embedded && !fullscreen && row && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 min-w-0 max-w-full">
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-2 min-w-0 max-w-full">
           <MiniStat
             label="Master ML 15dk"
             val={fmtSignedPctOrDash(row.pred_15m_pct)}
@@ -1267,6 +1267,11 @@ export function ChartView({
             label="Sembol DNA (+%1 İsabet)"
             val={`%${(row.dna_hit1_rate * 100).toFixed(1)} (${row.dna_samples})`}
             tone="neutral"
+          />
+          <MiniStat
+            label="Rise15 (+%1 olasılığı)"
+            val={`%${Math.round((row.pred_rise15 ?? 0) * 100)}`}
+            tone="gold"
           />
         </div>
       )}

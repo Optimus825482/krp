@@ -1220,8 +1220,8 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
     if let Some(pool) = &rt.pool {
         for r in rows.iter().take(25) {
             let _ = sqlx::query(
-                "INSERT INTO opportunity_scans (symbol, last_price, chg_1m, chg_5m, final_score, tier, short_liq_usdt, spread_pct, pred_15m_pct, pred_15m_up, pred_15m_dn, pred_15m_fast, pred_15m_rev)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                "INSERT INTO opportunity_scans (symbol, last_price, chg_1m, chg_5m, final_score, tier, short_liq_usdt, spread_pct, pred_15m_pct, pred_15m_up, pred_15m_dn, pred_15m_fast, pred_15m_rev, pred_rise15)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
             )
             .bind(&r.symbol)
             .bind(r.last_price)
@@ -1236,6 +1236,7 @@ async fn scan_once(rt: &Arc<AppRuntime>) -> Result<(), String> {
             .bind(r.pred_15m_dn)
             .bind(r.pred_15m_fast)
             .bind(r.pred_15m_rev)
+            .bind(r.pred_rise15)
             .execute(pool)
             .await;
         }

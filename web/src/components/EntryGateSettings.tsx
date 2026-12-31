@@ -7,6 +7,7 @@ export const DEFAULT_ENTRY_GATE: EntryGateConfig = {
   max_stop_risk: 0.18,
   max_stop_risk_fast: 0.16,
   min_ml15_pct: 0,
+  min_rise15_prob: 0,
   max_spread_pct: 1.5,
   require_up_gt_dn: false,
   aggressive: false,
@@ -44,6 +45,7 @@ const FIELD_BOUNDS = {
   max_stop_risk: [0.05, 0.5],
   max_stop_risk_fast: [0.05, 0.45],
   min_ml15_pct: [-0.5, 1],
+  min_rise15_prob: [0, 1],
   max_spread_pct: [0.05, 1.5],
 } as const;
 
@@ -78,6 +80,7 @@ export function EntryGateSettings({
       ['max_stop_risk', 'Max StopRisk', draft.max_stop_risk],
       ['max_stop_risk_fast', 'Hızlı StopRisk', draft.max_stop_risk_fast],
       ['min_ml15_pct', 'Min ML15 (%)', draft.min_ml15_pct],
+      ['min_rise15_prob', 'Min Rise15', draft.min_rise15_prob ?? 0],
       ['max_spread_pct', 'Max Spread (%)', draft.max_spread_pct],
     ];
     for (const [, label, val] of rawFields) {
@@ -92,6 +95,7 @@ export function EntryGateSettings({
       max_stop_risk: clamp(draft.max_stop_risk, ...FIELD_BOUNDS.max_stop_risk),
       max_stop_risk_fast: clamp(draft.max_stop_risk_fast, ...FIELD_BOUNDS.max_stop_risk_fast),
       min_ml15_pct: clamp(draft.min_ml15_pct, ...FIELD_BOUNDS.min_ml15_pct),
+      min_rise15_prob: clamp(draft.min_rise15_prob ?? 0, ...FIELD_BOUNDS.min_rise15_prob),
       max_spread_pct: clamp(draft.max_spread_pct, ...FIELD_BOUNDS.max_spread_pct),
       aggressive_alloc_pct: aggressivePct(draft.aggressive_alloc_pct),
       aggressive_hold_sec: holdSec(draft.aggressive_hold_sec),
@@ -192,6 +196,18 @@ export function EntryGateSettings({
             step={0.01}
             value={draft.min_ml15_pct}
             onChange={(e) => setDraft({ ...draft, min_ml15_pct: Number(e.target.value) })}
+            className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 font-mono text-[var(--text)]"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="block text-[10px] text-[var(--muted)]">Min Rise15 (0 = kapalı)</span>
+          <input
+            type="number"
+            min={0}
+            max={1}
+            step={0.01}
+            value={draft.min_rise15_prob ?? 0}
+            onChange={(e) => setDraft({ ...draft, min_rise15_prob: Number(e.target.value) })}
             className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 font-mono text-[var(--text)]"
           />
         </label>

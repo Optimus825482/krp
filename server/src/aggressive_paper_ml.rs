@@ -3,7 +3,7 @@ use crate::v6_gate::V6CompactModel;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
-pub(crate) const SOURCE: &str = "ML 30 SN";
+pub(crate) const SOURCE: &str = "ML 30 SN + 60 SN";
 const FEATURES: [&str; 37] = [
     "m1",
     "m5",
