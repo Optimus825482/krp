@@ -93,7 +93,7 @@ export function OpportunityView() {
         : filter === 'liq'
           ? rows.filter((r) => (r.short_liq_usdt ?? 0) >= 100)
           : filter === 'ml30'
-            ? rows.filter((r) => typeof r.ml30_score === 'number')
+            ? rows.filter((r) => typeof r.ml30_score === 'number' && r.v6_allow)
             : rows;
     const list = base.filter((r) => !q || r.symbol.includes(q));
     list.sort((a, b) => {
