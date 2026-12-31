@@ -477,6 +477,8 @@ pub struct EntryGateConfig {
     pub aggressive_hold_sec: i64,
     /// 30 saniye modelinin normalize skoru (0-100) icin giris alt siniri.
     pub aggressive_min_score: f64,
+    /// Onceki 1 dakikalik degisim (chg_1m) icin alt sinir (%).
+    pub aggressive_m1_min_pct: f64,
 }
 
 impl Default for EntryGateConfig {
@@ -494,6 +496,7 @@ impl Default for EntryGateConfig {
             aggressive_alloc_pct: 100.0,
             aggressive_hold_sec: AGGRESSIVE_HOLD_SEC,
             aggressive_min_score: 30.0,
+            aggressive_m1_min_pct: 0.5,
         }
     }
 }
@@ -522,6 +525,8 @@ impl EntryGateConfig {
         s.aggressive_hold_sec = aggressive_hold_sec(s.aggressive_hold_sec);
         if !s.aggressive_min_score.is_finite() { s.aggressive_min_score = 30.0; }
         s.aggressive_min_score = s.aggressive_min_score.clamp(0.0, 100.0);
+        if !s.aggressive_m1_min_pct.is_finite() { s.aggressive_m1_min_pct = 0.5; }
+        s.aggressive_m1_min_pct = s.aggressive_m1_min_pct.clamp(0.0, 10.0);
         s
     }
 }

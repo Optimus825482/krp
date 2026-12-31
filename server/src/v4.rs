@@ -165,6 +165,51 @@ fn aggressive_paper_pick<'a>(
     })
 }
 
+/// Agresif Paper birlesik secimi: adaylar once 1 dakikalik degisimi (chg_1m)
+/// esigin uzerinde olanlardir; 30 sn modeli normalize skoru (0-100) + M1
+/// PATLAMA (pump) skoru (0-99) toplanir; en yuksek toplam kazanir.
+fn aggressive_combined_pick<'a>(
+    rows: &'a [OpportunityRow],
+    scored: &[(usize, f64)],
+    snapshots: &std::collections::HashMap<String, crate::scanner::TechSnapshot>,
+    config: &EntryGateConfig,
+    open: &[String],
+    fresh: impl Fn(&OpportunityRow) -> bool,
+) -> Option<&'a OpportunityRow> {
+    let mut best: Option<(&OpportunityRow, f64)> = None;
+    for (index, raw) in scored {
+        let ml30 = 100.0 / (1.0 + (-raw).exp());
+        if ml30 < config.aggressive_min_score {
+            continue;
+        }
+        let Some(row) = rows.get(*index) else { continue };
+        if !aggressive_tradable(row, config, open) {
+            continue;
+        }
+        if !row.spread_pct.is_some_and(|spread| spread <= 0.25) {
+            continue;
+        }
+        if !fresh(row) {
+            continue;
+        }
+        if row
+            .chg_1m
+            .is_none_or(|v| !v.is_finite() || v < config.aggressive_m1_min_pct)
+        {
+            continue;
+        }
+        let pump = snapshots
+            .get(&row.symbol)
+            .and_then(crate::pump_model::predict_pump)
+            .unwrap_or(0.0);
+        let combined = ml30 + pump;
+        if best.as_ref().is_none_or(|(_, score)| combined > *score) {
+            best = Some((row, combined));
+        }
+    }
+    best.map(|(row, _)| row)
+}
+
 fn aggressive_pick(
     rows: &[OpportunityRow],
     last_m1: Option<&LastM1Burst>,
@@ -270,8 +315,9 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
             .map(|ts| now - ts)
     };
     let paper_pick = if aggressive && pf.enabled {
-        let ranking = crate::aggressive_paper_ml::rank(rows, start);
-        aggressive_paper_pick(rows, &ranking, &pf.entry_cfg, &open_symbols, |row| {
+        let scored = crate::aggressive_paper_ml::scored(rows, start);
+        let snapshots_map = rt.last_all_snapshots.read().await;
+        aggressive_combined_pick(rows, &scored, &snapshots_map, &pf.entry_cfg, &open_symbols, |row| {
             snapshot_age(row).is_some_and(|age| (0..=180).contains(&age))
         })
     } else {

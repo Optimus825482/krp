@@ -12,6 +12,7 @@ mod live_v4;
 mod ml;
 mod ml_challenger;
 mod aggressive_paper_ml;
+mod pump_model;
 mod aggressive_depth;
 mod opportunity;
 mod paper;
