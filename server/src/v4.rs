@@ -94,6 +94,16 @@ pub fn exit_aggressive(
         None
     }
 }
+/// Agresif geri sayımın başlangıcını günceller: fiyat açılış fiyatının
+/// üstündeyken sayaç durur (başlangıç şimdiki zamana çekilir), altında
+/// ilerler. Altına düşüldüğünde sayaç kaldığı yerden değil baştan başlar.
+pub fn aggressive_hold_anchor(bid: f64, entry_price: f64, anchor_ts: i64, now_sec: i64) -> i64 {
+    if bid.is_finite() && bid > entry_price {
+        now_sec
+    } else {
+        anchor_ts
+    }
+}
 #[derive(Clone)]
 pub struct LastM1Burst {
     pub symbol: String,
@@ -547,10 +557,13 @@ impl PaperPortfolio {
             p.last_exit_label = format!("V4 net {pnl:+.2}%");
             let peak_net = net(p.peak_price);
             // Fiyat açılış fiyatının üstündeyken geri sayım durur; altına
-            // düşünce baştan başlar (her turda sıfırlanır).
-            if b.bid > p.entry_price {
-                p.hold_ts = Some(now);
-            }
+            // düşünce baştan başlar.
+            p.hold_ts = Some(aggressive_hold_anchor(
+                b.bid,
+                p.entry_price,
+                p.hold_anchor_ts(),
+                now,
+            ));
             let reason_opt = if p.entry_reason.starts_with("AGRESİF") {
                 exit_aggressive(
                     pnl,
@@ -1364,6 +1377,24 @@ mod tests {
             Some("Agresif iz süren")
         );
         assert_eq!(exit_aggressive(-2.1, 1.9, 99., 100., 200, 60), Some("V4 stop"));
+    }
+    #[test]
+    fn aggressive_countdown_pauses_above_entry_and_restarts_below() {
+        let entry = 1_700_000_000_i64;
+        // Açılışın altında: sayaç ilerler.
+        assert_eq!(aggressive_hold_anchor(99.0, 100.0, entry, entry + 30), entry);
+        // Açılışın üstünde: başlangıç şimdiki zamana çekilir, sayaç durur.
+        assert_eq!(
+            aggressive_hold_anchor(101.0, 100.0, entry, entry + 30),
+            entry + 30
+        );
+        // Yeniden altına düşünce: başlangıç son durduğu an olur.
+        assert_eq!(
+            aggressive_hold_anchor(99.0, 100.0, entry + 30, entry + 45),
+            entry + 30
+        );
+        // Tam açılış fiyatı (yukarı sayılmaz): sayaç ilerlemeye devam eder.
+        assert_eq!(aggressive_hold_anchor(100.0, 100.0, entry, entry + 30), entry);
     }
     #[test]
     fn sizing_profit_and_exit() {
