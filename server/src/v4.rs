@@ -152,11 +152,12 @@ fn aggressive_tradable(r: &OpportunityRow, c: &EntryGateConfig, open: &[String])
 
 fn aggressive_paper_pick<'a>(
     rows: &'a [OpportunityRow],
+    ranking: &[usize],
     config: &EntryGateConfig,
     open: &[String],
     fresh: impl Fn(&OpportunityRow) -> bool,
 ) -> Option<&'a OpportunityRow> {
-    crate::aggressive_paper_ml::rank(rows).into_iter().map(|i| &rows[i]).find(|row| {
+    ranking.iter().filter_map(|i| rows.get(*i)).find(|row| {
         aggressive_tradable(row, config, open)
             && row.spread_pct.is_some_and(|spread| spread <= 0.25)
             && fresh(row)
@@ -268,7 +269,8 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
             .map(|ts| now - ts)
     };
     let paper_pick = if aggressive && pf.enabled {
-        aggressive_paper_pick(rows, &pf.entry_cfg, &open_symbols, |row| {
+        let ranking = crate::aggressive_paper_ml::rank(rows, start);
+        aggressive_paper_pick(rows, &ranking, &pf.entry_cfg, &open_symbols, |row| {
             snapshot_age(row).is_some_and(|age| (0..=180).contains(&age))
         })
     } else {
@@ -711,6 +713,7 @@ pub async fn quote(client: &reqwest::Client, s: &str) -> Option<Book> {
     (b.ask >= b.bid).then_some(b)
 }
 pub async fn run(rt: Arc<AppRuntime>) {
+    tokio::spawn(crate::aggressive_depth::run(rt.clone()));
     // Slow account requests must never block Paper quotes or its exits.
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let live = rt.clone();
@@ -906,10 +909,14 @@ mod tests {
             r
         }).collect();
         let cfg = EntryGateConfig::v4();
-        assert_eq!(aggressive_paper_pick(&rows, &cfg, &[], |_| true).unwrap().symbol, "AAATRY");
+        let book = [0.1001001, 2.0, 0.0500751, 0.66638866, 0.39917943, 7.60070244, 0.59991994, 3.33500083];
+        let ranking = crate::aggressive_paper_ml::rank_with_quotes(&rows, &[Some(book); 3]);
+        assert_eq!(aggressive_paper_pick(&rows, &ranking, &cfg, &[], |_| true).unwrap().symbol, "AAATRY");
         assert_eq!(aggressive_pick(&rows, None, &cfg, &[]).unwrap().0.symbol, "BBBTRY");
-        assert_eq!(aggressive_paper_pick(&rows, &cfg, &["AAATRY".into()], |_| true).unwrap().symbol, "BBBTRY");
-        assert!(aggressive_paper_pick(&rows, &cfg, &[], |_| false).is_none());
+        assert_eq!(aggressive_paper_pick(&rows, &ranking, &cfg, &["AAATRY".into()], |_| true).unwrap().symbol, "CCCTRY");
+        assert!(aggressive_paper_pick(&rows, &ranking, &cfg, &[], |_| false).is_none());
+        let missing = crate::aggressive_paper_ml::rank_with_quotes(&rows, &[None; 3]);
+        assert!(aggressive_paper_pick(&rows, &missing, &cfg, &[], |_| true).is_none());
     }
 
     fn book(ts: i64, ask: f64) -> Book {
