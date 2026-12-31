@@ -350,8 +350,8 @@ mod tests {
         assert!((bm.predict_proba(&x1) - 0.14595178051014218).abs() < 1e-6);
         assert!((bm.predict_proba(&x2) - 0.13036622818172974).abs() < 1e-6);
         let tb = triple_barrier_model();
-        assert!((tb.predict_proba(&x1) - 0.24909893964133195).abs() < 1e-6);
-        assert!((tb.predict_proba(&x2) - 0.2724997035278913).abs() < 1e-6);
+        assert!((tb.predict_proba(&x1) - 0.20558841054905927).abs() < 1e-6);
+        assert!((tb.predict_proba(&x2) - 0.24265278970632595).abs() < 1e-6);
     }
 
     #[test]

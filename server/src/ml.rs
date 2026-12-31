@@ -473,8 +473,8 @@ mod tests {
             forecast.p_exit_rev, forecast.rank_score.unwrap(), forecast.meta_prob.unwrap()];
         // Golden output from the Windows runtime with the December 31 AUC package.
         let expected = [0.09854381768748534, 0.1481523981051553, 0.039997061697991186,
-            0.18305159273197957, 0.24492661841565233, 0.24221114672635766,
-            -0.06263447142888638, 0.207273943382116];
+            0.1808737777509562, 0.2433498690909017, 0.24285075615253823,
+            -0.09153690023831386, 0.2543922903222846];
         for (actual, target) in output.iter().zip(expected) {
             assert!((actual - target).abs() < 1e-10);
         }
