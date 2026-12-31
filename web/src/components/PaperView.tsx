@@ -339,6 +339,34 @@ export function PaperView() {
                         <button className="touch-target font-medium" type="button" onClick={() => openChart(pos.symbol)}>
                           {pos.symbol.replace(/_?TRY$/, '')}
                         </button>
+                        {(() => {
+                          const marks: string[] = [];
+                          if (pos.entry_reason?.startsWith('AGRESİF')) {
+                            const peakNet =
+                              pos.invested_try > 0
+                                ? (pos.qty * pos.peak_price * 0.999 / pos.invested_try - 1) * 100
+                                : 0;
+                            if (peakNet >= 1.5) marks.push('BE');
+                            if (peakNet >= 1.8) marks.push('TRAIL');
+                          } else {
+                            const peakGross =
+                              pos.entry_price > 0 ? (pos.peak_price / pos.entry_price - 1) * 100 : 0;
+                            if (pos.be_floor_price > 0) marks.push('BE');
+                            if (peakGross >= 2.0) marks.push('TRAIL');
+                          }
+                          return marks.map((mark) => (
+                            <span
+                              key={mark}
+                              className={`ml-1 inline-block rounded px-1.5 py-0.5 text-[9px] font-semibold ${
+                                mark === 'BE'
+                                  ? 'bg-[#0ECB81]/15 text-[var(--green)]'
+                                  : 'bg-[#F0B90B]/15 text-[var(--gold)]'
+                              }`}
+                            >
+                              {mark}
+                            </span>
+                          ));
+                        })()}
                       </td>
                       <td className="py-2.5 px-2 text-right font-mono text-[var(--muted)]">
                         {pos.qty.toFixed(2)}

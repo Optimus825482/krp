@@ -306,6 +306,10 @@ pub fn fractional_kelly_size_try(
     raw.clamp(lo, hi)
 }
 
+/// Agresif olmayan Paper pozisyonlarda breakeven (BE) esigi ve taban katsayisi.
+pub const PAPER_BE_TRIGGER_PCT: f64 = 1.8;
+pub const PAPER_BE_FLOOR_MULT: f64 = 1.0030;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpportunityRow {
     pub symbol: String,
@@ -945,6 +949,10 @@ impl PaperPortfolio {
                 .clamp(0.0, 1.0);
             pos.last_exit_score = 0.0;
             pos.last_exit_label = format!("net {:+.2}%", gross_pnl_pct - 0.20);
+            // Breakeven (BE): tepe kar esigi gecince taban girisin hemen ustune cekilir.
+            if pos.be_floor_price <= 0.0 && peak_pnl_pct >= PAPER_BE_TRIGGER_PCT {
+                pos.be_floor_price = pos.entry_price * PAPER_BE_FLOOR_MULT;
+            }
             if gross_pnl_pct <= -pos.hard_stop_pct {
                 actions.push((
                     idx,
@@ -953,6 +961,11 @@ impl PaperPortfolio {
                         0.0,
                         spread,
                     ),
+                ));
+            } else if pos.be_floor_price > 0.0 && pos.live_price <= pos.be_floor_price {
+                actions.push((
+                    idx,
+                    ExitDecision::Full("Başabaş Kâr Kilidi".to_string(), 0.0, spread),
                 ));
             } else if peak_pnl_pct >= 2.0 && peak_pnl_pct - gross_pnl_pct >= 0.90 {
                 actions.push((
