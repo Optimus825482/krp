@@ -13,6 +13,7 @@ export const DEFAULT_ENTRY_GATE: EntryGateConfig = {
   aggressive_alloc_pct: 100,
   aggressive_hold_sec: 60,
   aggressive_min_score: 30,
+  aggressive_m1_min_pct: 0.5,
 };
 
 /** Agresif kâra geçme süresi seçenekleri (sn). */
@@ -291,6 +292,27 @@ export function EntryGateSettings({
             />
             <span className="text-[10px] text-[var(--muted)]">
               /100 altındaki adaylara agresif giriş açılmaz (0 = kapalı)
+            </span>
+          </div>
+          <div className="flex w-full flex-wrap items-center gap-2 pt-1">
+            <span className="text-[10px] text-[var(--muted)]">M1 mum eşiği:</span>
+            <input
+              type="number"
+              min={0}
+              max={10}
+              step={0.1}
+              value={Number.isFinite(draft.aggressive_m1_min_pct) ? draft.aggressive_m1_min_pct : 0.5}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  aggressive_m1_min_pct: Math.max(0, Math.min(10, Number(e.target.value) || 0)),
+                })
+              }
+              aria-label="M1 mum eşiği yüzdesi"
+              className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-right font-mono text-[11px]"
+            />
+            <span className="text-[10px] text-[var(--muted)]">
+              % ve üzeri artmış semboller; M1 PATLAMA + 30 SN toplamı en yüksek olan seçilir
             </span>
           </div>
         </div>

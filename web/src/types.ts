@@ -88,6 +88,8 @@ export interface EntryGateConfig {
   aggressive_hold_sec?: number;
   /** 30 saniye modelinin normalize skoru (0-100) için giriş alt sınırı. */
   aggressive_min_score?: number;
+  /** Önceki 1 dakikalık değişim (chg_1m) için alt sınır (%). */
+  aggressive_m1_min_pct?: number;
 }
 
 export interface PaperDiagnostics {
