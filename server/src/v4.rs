@@ -436,7 +436,9 @@ impl PaperPortfolio {
             if !crate::paper::is_v4_managed(&p.entry_reason) {
                 continue;
             }
-            let Some(b) = books.get(&p.symbol).filter(|b| b.bid_qty >= p.qty) else {
+            // Çıkış fiyatı teklif edilen alış fiyatıdır; kâr kilidi ve trailing için
+            // kademe miktarının pozisyonun tamamını karşılaması beklenmez.
+            let Some(b) = books.get(&p.symbol) else {
                 "Satış kotasyonu bekleniyor".clone_into(&mut p.last_exit_label);
                 continue;
             };
