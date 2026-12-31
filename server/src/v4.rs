@@ -909,7 +909,8 @@ mod tests {
             r
         }).collect();
         let cfg = EntryGateConfig::v4();
-        let book = [0.1001001, 2.0, 0.0500751, 0.66638866, 0.39917943, 7.60070244, 0.59991994, 3.33500083];
+        let book = [0.1001001, 2.0, 0.0500751, 0.66638866, 0.39917943, 7.60070244, 0.59991994, 3.33500083,
+            1.00060036, 0.0666762, -2.00440729, -0.17750701, 0.32688878];
         let ranking = crate::aggressive_paper_ml::rank_with_quotes(&rows, &[Some(book); 3]);
         assert_eq!(aggressive_paper_pick(&rows, &ranking, &cfg, &[], |_| true).unwrap().symbol, "AAATRY");
         assert_eq!(aggressive_pick(&rows, None, &cfg, &[]).unwrap().0.symbol, "BBBTRY");

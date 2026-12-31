@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) const SOURCE: &str = "ML 30 SN";
-const FEATURES: [&str; 24] = [
+const FEATURES: [&str; 37] = [
     "m1",
     "m5",
     "acceleration",
@@ -29,6 +29,19 @@ const FEATURES: [&str; 24] = [
     "log_depth_5_try",
     "top_depth_share",
     "microprice_offset_bps",
+    "bid_mid_move_20s_bps",
+    "imbalance_5_change",
+    "spread_change_bps",
+    "relative_queue_growth",
+    "mean_imbalance_30s",
+    "short_liq_log",
+    "short_liq_count_log",
+    "liq_to_volume",
+    "row_ch24",
+    "row_stop_risk",
+    "row_pred_pct",
+    "row_pred_fast",
+    "row_v6_allowed",
 ];
 
 const MAX_ENTRY_AGE_MS: i64 = 12_000;
@@ -41,7 +54,9 @@ static QUOTES: OnceLock<Mutex<DepthHistory>> = OnceLock::new();
 pub(crate) struct DepthQuote {
     time_ms: i64,
     bid: f64,
+    mid: f64,
     spread: f64,
+    spread_bps: f64,
     state: [f64; 5],
 }
 
@@ -77,12 +92,16 @@ impl DepthQuote {
             10_000.0 * (microprice / mid - 1.0),
         ];
         let spread = 100.0 * (ask / bid - 1.0);
-        (state.iter().all(|v| v.is_finite()) && spread.is_finite()).then_some(Self {
-            time_ms,
-            bid,
-            spread,
-            state,
-        })
+        let spread_bps = 10_000.0 * (ask / bid - 1.0);
+        (state.iter().all(|v| v.is_finite()) && spread.is_finite() && spread_bps.is_finite())
+            .then_some(Self {
+                time_ms,
+                bid,
+                mid,
+                spread,
+                spread_bps,
+                state,
+            })
     }
 }
 
@@ -108,7 +127,7 @@ pub(crate) fn record_quotes(now_ms: i64, batch: impl IntoIterator<Item = (String
     });
 }
 
-fn quote_features(history: &VecDeque<DepthQuote>, decision_ms: i64) -> Option<[f64; 8]> {
+fn quote_features(history: &VecDeque<DepthQuote>, decision_ms: i64) -> Option<[f64; 13]> {
     let mut samples = history.iter().rev().filter(|q| q.time_ms <= decision_ms);
     let entry = samples.next()?;
     let age = decision_ms.saturating_sub(entry.time_ms);
@@ -120,6 +139,35 @@ fn quote_features(history: &VecDeque<DepthQuote>, decision_ms: i64) -> Option<[f
         .filter(|q| entry.time_ms.saturating_sub(q.time_ms) <= MAX_PREVIOUS_GAP_MS)
         .map_or(f64::NAN, |q| 100.0 * (entry.bid / q.bid - 1.0));
     let [imbalance_1, imbalance_5, depth, concentration, microprice] = entry.state;
+    let window_start = decision_ms.saturating_sub(30_000);
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for quote in history.iter().rev().filter(|q| q.time_ms <= decision_ms) {
+        if quote.time_ms < window_start {
+            break;
+        }
+        sum += quote.state[1];
+        count += 1;
+    }
+    let mean_imbalance_30s = if count > 0 {
+        sum / count as f64
+    } else {
+        f64::NAN
+    };
+    let earlier = history
+        .iter()
+        .rev()
+        .find(|q| q.time_ms <= decision_ms - 15_000)
+        .filter(|q| decision_ms.saturating_sub(q.time_ms) <= 32_000 && q.time_ms != entry.time_ms);
+    let (mid_move, imbalance_change, spread_change, queue_growth) = match earlier {
+        Some(q) => (
+            10_000.0 * (entry.mid / q.mid - 1.0),
+            entry.state[1] - q.state[1],
+            entry.spread_bps - q.spread_bps,
+            entry.state[3] - q.state[3],
+        ),
+        None => (f64::NAN, f64::NAN, f64::NAN, f64::NAN),
+    };
     Some([
         entry.spread,
         age as f64 / 1_000.0,
@@ -129,6 +177,11 @@ fn quote_features(history: &VecDeque<DepthQuote>, decision_ms: i64) -> Option<[f
         depth,
         concentration,
         microprice,
+        mid_move,
+        imbalance_change,
+        spread_change,
+        queue_growth,
+        mean_imbalance_30s,
     ])
 }
 
@@ -175,7 +228,10 @@ pub(crate) fn rank(rows: &[OpportunityRow], decision_ms: i64) -> Vec<usize> {
     rank_with_quotes(rows, &inputs)
 }
 
-pub(crate) fn rank_with_quotes(rows: &[OpportunityRow], inputs: &[Option<[f64; 8]>]) -> Vec<usize> {
+pub(crate) fn rank_with_quotes(
+    rows: &[OpportunityRow],
+    inputs: &[Option<[f64; 13]>],
+) -> Vec<usize> {
     if rows.is_empty() {
         return Vec::new();
     }
@@ -195,7 +251,9 @@ pub(crate) fn rank_with_quotes(rows: &[OpportunityRow], inputs: &[Option<[f64; 8
         .iter()
         .enumerate()
         .filter_map(|(index, r)| {
-            let [spread, age, bid_move, imbalance_1, imbalance_5, depth, concentration, microprice] = inputs.get(index).copied().flatten()?;
+            let [spread, age, bid_move, imbalance_1, imbalance_5, depth, concentration, microprice,
+                mid_move, imbalance_change, spread_change, queue_growth, mean_imbalance] =
+                inputs.get(index).copied().flatten()?;
             let [m1, m3, m5] = [r.chg_1m, r.chg_3m, r.chg_5m].map(momentum);
             let turnover = if r.quote_vol_try.is_finite() && r.quote_vol_try >= 0.0 {
                 r.quote_vol_try.ln_1p()
@@ -229,6 +287,23 @@ pub(crate) fn rank_with_quotes(rows: &[OpportunityRow], inputs: &[Option<[f64; 8
                 depth,
                 concentration,
                 microprice,
+                mid_move,
+                imbalance_change,
+                spread_change,
+                queue_growth,
+                mean_imbalance,
+                r.short_liq_usdt.max(0.0).ln_1p(),
+                (r.short_liq_count as f64).ln_1p(),
+                if r.quote_vol_try > 0.0 {
+                    1e6 * r.short_liq_usdt.max(0.0) / r.quote_vol_try
+                } else {
+                    f64::NAN
+                },
+                r.ch24,
+                r.stop_risk_prob,
+                r.pred_15m_pct,
+                r.pred_15m_fast,
+                if r.v6_allow { 1.0 } else { 0.0 },
             ];
             let score = model.predict_raw(&features);
             score.is_finite().then_some((index, score))
@@ -259,7 +334,8 @@ mod tests {
         let bids = [(99.9, 10.0), (99.8, 4.0)];
         let asks = [(100.0, 2.0), (100.1, 4.0)];
         let history = VecDeque::from([
-            DepthQuote::new(90_000, &[(99.85, 10.0)], &asks).unwrap(),
+            DepthQuote::new(70_000, &[(99.85, 10.0)], &asks).unwrap(),
+            DepthQuote::new(85_000, &[(99.88, 12.0)], &asks).unwrap(),
             DepthQuote::new(98_000, &bids, &asks).unwrap(),
             DepthQuote::new(100_001, &[(99.99, 100.0)], &asks).unwrap(),
         ]);
@@ -291,7 +367,20 @@ mod tests {
             books[5],
             books[6],
             books[7],
+            books[8],
+            books[9],
+            books[10],
+            books[11],
+            books[12],
+            3.0,
+            2.0,
+            0.5,
+            4.2,
+            0.11,
+            0.3,
+            0.2,
+            1.0,
         ];
-        assert!((model().unwrap().predict_raw(&inputs) - (-0.536_406_153_345_775_3)).abs() < 1e-9);
+        assert!((model().unwrap().predict_raw(&inputs) - (-0.581_164_931_782_485_7)).abs() < 1e-9);
     }
 }
