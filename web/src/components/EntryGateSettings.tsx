@@ -14,6 +14,10 @@ export const DEFAULT_ENTRY_GATE: EntryGateConfig = {
   aggressive_hold_sec: 60,
   aggressive_min_score: 30,
   aggressive_m1_min_pct: 0.5,
+  paper_be_trigger_pct: 1.8,
+  paper_be_floor_mult: 1.003,
+  paper_trail_trigger_pct: 1.9,
+  paper_trail_dist_pct: 0.8,
 };
 
 /** Agresif kâra geçme süresi seçenekleri (sn). */
@@ -314,6 +318,77 @@ export function EntryGateSettings({
             <span className="text-[10px] text-[var(--muted)]">
               % ve üzeri artmış semboller; M1 PATLAMA + 30 SN toplamı en yüksek olan seçilir
             </span>
+          </div>
+          <div className="flex w-full flex-wrap items-center gap-2 pt-1">
+            <span className="text-[10px] text-[var(--muted)]">Paper BE eşiği:</span>
+            <input
+              type="number"
+              min={0.2}
+              max={20}
+              step={0.1}
+              value={Number.isFinite(draft.paper_be_trigger_pct) ? draft.paper_be_trigger_pct : 1.8}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  paper_be_trigger_pct: Math.max(0.2, Math.min(20, Number(e.target.value) || 1.8)),
+                })
+              }
+              className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-right font-mono text-[11px]"
+            />
+            <span className="text-[10px] text-[var(--muted)]">% · taban ×</span>
+            <input
+              type="number"
+              min={1.0005}
+              max={1.02}
+              step={0.0005}
+              value={Number.isFinite(draft.paper_be_floor_mult) ? draft.paper_be_floor_mult : 1.003}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  paper_be_floor_mult: Math.max(
+                    1.0005,
+                    Math.min(1.02, Number(e.target.value) || 1.003),
+                  ),
+                })
+              }
+              className="w-20 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-right font-mono text-[11px]"
+            />
+            <span className="text-[10px] text-[var(--muted)]">· Trailing eşiği</span>
+            <input
+              type="number"
+              min={0.2}
+              max={20}
+              step={0.1}
+              value={
+                Number.isFinite(draft.paper_trail_trigger_pct) ? draft.paper_trail_trigger_pct : 1.9
+              }
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  paper_trail_trigger_pct: Math.max(
+                    0.2,
+                    Math.min(20, Number(e.target.value) || 1.9),
+                  ),
+                })
+              }
+              className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-right font-mono text-[11px]"
+            />
+            <span className="text-[10px] text-[var(--muted)]">% · mesafe</span>
+            <input
+              type="number"
+              min={0.1}
+              max={5}
+              step={0.1}
+              value={Number.isFinite(draft.paper_trail_dist_pct) ? draft.paper_trail_dist_pct : 0.8}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  paper_trail_dist_pct: Math.max(0.1, Math.min(5, Number(e.target.value) || 0.8)),
+                })
+              }
+              className="w-16 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-right font-mono text-[11px]"
+            />
+            <span className="text-[10px] text-[var(--muted)]">%</span>
           </div>
         </div>
       )}

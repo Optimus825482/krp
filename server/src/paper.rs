@@ -483,6 +483,14 @@ pub struct EntryGateConfig {
     pub aggressive_min_score: f64,
     /// Onceki 1 dakikalik degisim (chg_1m) icin alt sinir (%).
     pub aggressive_m1_min_pct: f64,
+    /// Paper: tepe kar bu yuzdeye ulasinca breakeven (BE) kurulur.
+    pub paper_be_trigger_pct: f64,
+    /// Paper: BE taban katsayisi (giris fiyati x katsayi).
+    pub paper_be_floor_mult: f64,
+    /// Paper: tepe kar bu yuzdeye ulasinca iz suren stop kurulur.
+    pub paper_trail_trigger_pct: f64,
+    /// Paper: iz suren stopun zirveden geri cekilme mesafesi (%).
+    pub paper_trail_dist_pct: f64,
 }
 
 impl Default for EntryGateConfig {
@@ -501,6 +509,10 @@ impl Default for EntryGateConfig {
             aggressive_hold_sec: AGGRESSIVE_HOLD_SEC,
             aggressive_min_score: 30.0,
             aggressive_m1_min_pct: 0.5,
+            paper_be_trigger_pct: 1.8,
+            paper_be_floor_mult: 1.0030,
+            paper_trail_trigger_pct: 1.9,
+            paper_trail_dist_pct: 0.8,
         }
     }
 }
@@ -531,6 +543,14 @@ impl EntryGateConfig {
         s.aggressive_min_score = s.aggressive_min_score.clamp(0.0, 100.0);
         if !s.aggressive_m1_min_pct.is_finite() { s.aggressive_m1_min_pct = 0.5; }
         s.aggressive_m1_min_pct = s.aggressive_m1_min_pct.clamp(0.0, 10.0);
+        if !s.paper_be_trigger_pct.is_finite() { s.paper_be_trigger_pct = 1.8; }
+        s.paper_be_trigger_pct = s.paper_be_trigger_pct.clamp(0.2, 20.0);
+        if !s.paper_be_floor_mult.is_finite() { s.paper_be_floor_mult = 1.0030; }
+        s.paper_be_floor_mult = s.paper_be_floor_mult.clamp(1.0005, 1.0200);
+        if !s.paper_trail_trigger_pct.is_finite() { s.paper_trail_trigger_pct = 1.9; }
+        s.paper_trail_trigger_pct = s.paper_trail_trigger_pct.clamp(0.2, 20.0);
+        if !s.paper_trail_dist_pct.is_finite() { s.paper_trail_dist_pct = 0.8; }
+        s.paper_trail_dist_pct = s.paper_trail_dist_pct.clamp(0.1, 5.0);
         s
     }
 }
@@ -920,6 +940,12 @@ impl PaperPortfolio {
             .collect();
 
         // 1) Açık pozisyonları güncelle ve çıkış kararlarını uygula
+        let (be_trigger, be_floor_mult, trail_trigger, trail_dist) = (
+            self.entry_cfg.paper_be_trigger_pct,
+            self.entry_cfg.paper_be_floor_mult,
+            self.entry_cfg.paper_trail_trigger_pct,
+            self.entry_cfg.paper_trail_dist_pct,
+        );
         let mut actions: Vec<(usize, ExitDecision)> = Vec::new();
         for (idx, pos) in self.open_positions.iter_mut().enumerate() {
             if is_v4_managed(&pos.entry_reason) { continue; }
@@ -950,8 +976,8 @@ impl PaperPortfolio {
             pos.last_exit_score = 0.0;
             pos.last_exit_label = format!("net {:+.2}%", gross_pnl_pct - 0.20);
             // Breakeven (BE): tepe kar esigi gecince taban girisin hemen ustune cekilir.
-            if pos.be_floor_price <= 0.0 && peak_pnl_pct >= PAPER_BE_TRIGGER_PCT {
-                pos.be_floor_price = pos.entry_price * PAPER_BE_FLOOR_MULT;
+            if pos.be_floor_price <= 0.0 && peak_pnl_pct >= be_trigger {
+                pos.be_floor_price = pos.entry_price * be_floor_mult;
             }
             if gross_pnl_pct <= -pos.hard_stop_pct {
                 actions.push((
@@ -967,7 +993,9 @@ impl PaperPortfolio {
                     idx,
                     ExitDecision::Full("Başabaş Kâr Kilidi".to_string(), 0.0, spread),
                 ));
-            } else if peak_pnl_pct >= 2.0 && peak_pnl_pct - gross_pnl_pct >= 0.90 {
+            } else if peak_pnl_pct >= trail_trigger
+                && peak_pnl_pct - gross_pnl_pct >= trail_dist
+            {
                 actions.push((
                     idx,
                     ExitDecision::Full("İz süren stop".to_string(), 0.0, spread),

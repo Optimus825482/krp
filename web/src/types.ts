@@ -90,6 +90,14 @@ export interface EntryGateConfig {
   aggressive_min_score?: number;
   /** Önceki 1 dakikalık değişim (chg_1m) için alt sınır (%). */
   aggressive_m1_min_pct?: number;
+  /** Paper: tepe kâr bu yüzdeye ulaşınca breakeven (BE) kurulur. */
+  paper_be_trigger_pct?: number;
+  /** Paper: BE taban katsayısı (giriş fiyatı × katsayı). */
+  paper_be_floor_mult?: number;
+  /** Paper: tepe kâr bu yüzdeye ulaşınca iz süren stop kurulur. */
+  paper_trail_trigger_pct?: number;
+  /** Paper: iz süren stopun zirveden geri çekilme mesafesi (%). */
+  paper_trail_dist_pct?: number;
 }
 
 export interface PaperDiagnostics {

@@ -351,8 +351,11 @@ export function PaperView() {
                           } else {
                             const peakGross =
                               pos.entry_price > 0 ? (pos.peak_price / pos.entry_price - 1) * 100 : 0;
-                            if (pos.be_floor_price > 0) marks.push('BE');
-                            if (peakGross >= 2.0) marks.push('TRAIL');
+                            const beTrigger = paper?.entry_cfg?.paper_be_trigger_pct ?? 1.8;
+                            const trailTrigger =
+                              paper?.entry_cfg?.paper_trail_trigger_pct ?? 1.9;
+                            if (pos.be_floor_price > 0 || peakGross >= beTrigger) marks.push('BE');
+                            if (peakGross >= trailTrigger) marks.push('TRAIL');
                           }
                           return marks.map((mark) => (
                             <span
