@@ -546,6 +546,11 @@ impl PaperPortfolio {
             let pnl = net(b.bid);
             p.last_exit_label = format!("V4 net {pnl:+.2}%");
             let peak_net = net(p.peak_price);
+            // Fiyat açılış fiyatının üstündeyken geri sayım durur; altına
+            // düşünce baştan başlar (her turda sıfırlanır).
+            if b.bid > p.entry_price {
+                p.hold_ts = Some(now);
+            }
             let reason_opt = if p.entry_reason.starts_with("AGRESİF") {
                 exit_aggressive(
                     pnl,
