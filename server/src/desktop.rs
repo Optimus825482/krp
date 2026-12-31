@@ -48,6 +48,12 @@ impl ScanState {
         self.manual = false;
         true
     }
+    /// Agresif slot doldurma / işlem kapanışı sonrası taramayı hemen tetikler.
+    pub fn trigger_now(&mut self) {
+        if !self.paused {
+            self.due = Instant::now();
+        }
+    }
     pub fn delay(&self) -> Duration {
         if self.paused {
             Duration::from_secs(3600)

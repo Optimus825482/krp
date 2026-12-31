@@ -94,6 +94,28 @@ pub fn exit_aggressive(
         None
     }
 }
+/// Kârda olan pozisyon bu süre boyunca yatay kalırsa (2 M1 mumu) kapatılır.
+pub const AGGRESSIVE_FLAT_WINDOW_SEC: i64 = 120;
+/// Yataylık eşiği: 120 sn içindeki fiyat aralığı en düşük fiyatın bu yüzdesini aşmazsa sabit sayılır.
+pub const AGGRESSIVE_FLAT_RANGE_PCT: f64 = 0.15;
+/// Son 2 M1 mumu boyunca fiyat aşağı ya da yukarı hareket etmeyip sabit kaldı mı?
+pub fn aggressive_flat(history: &std::collections::VecDeque<(i64, f64)>, now: i64) -> bool {
+    let start = now - AGGRESSIVE_FLAT_WINDOW_SEC;
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let mut oldest = i64::MAX;
+    for &(ts, px) in history.iter() {
+        if ts >= start && px.is_finite() && px > 0.0 {
+            lo = lo.min(px);
+            hi = hi.max(px);
+            oldest = oldest.min(ts);
+        }
+    }
+    if !(lo.is_finite() && lo > 0.0) || oldest > start + 20 {
+        return false;
+    }
+    (hi - lo) / lo * 100.0 <= AGGRESSIVE_FLAT_RANGE_PCT
+}
 /// Agresif geri sayımın başlangıcını günceller: fiyat açılış fiyatının
 /// üstündeyken sayaç durur (başlangıç şimdiki zamana çekilir), altında
 /// ilerler. Altına düşüldüğünde sayaç kaldığı yerden değil baştan başlar.
@@ -534,7 +556,13 @@ fn paper_filter_reason(
 }
 
 impl PaperPortfolio {
-    fn mark_v4(&mut self, books: &Books, now: i64, wall: &str) -> Vec<ClosedOppTrade> {
+    fn mark_v4(
+        &mut self,
+        books: &Books,
+        now: i64,
+        wall: &str,
+        flat: &std::collections::HashSet<String>,
+    ) -> Vec<ClosedOppTrade> {
         let mut closed = vec![];
         for i in (0..self.open_positions.len()).rev() {
             let p = &mut self.open_positions[i];
@@ -573,6 +601,8 @@ impl PaperPortfolio {
                     now - p.hold_anchor_ts(),
                     self.entry_cfg.aggressive_hold_sec,
                 )
+                // Kârda olan pozisyon 2 M1 mumu boyunca yatay kaldıysa kapatılır.
+                .or_else(|| (pnl > 0.0 && flat.contains(&p.symbol)).then_some("Agresif yatay 2 M1"))
             } else {
                 exit(pnl, peak_net)
             };
@@ -880,6 +910,7 @@ pub async fn run(rt: Arc<AppRuntime>) {
             }
         }
         let mut entries = vec![];
+        let mut trigger_scan = false;
         {
             let mut pf = rt.paper.write().await;
             let auto = rt.real_auto.read().await.clone();
@@ -891,7 +922,20 @@ pub async fn run(rt: Arc<AppRuntime>) {
             books.retain(|_, b| (0..=12000).contains(&(now.timestamp_millis() - b.ts)));
             let mut next = pf.clone();
             let mut changed = next.roll_day(now.timestamp());
-            let closed = next.mark_v4(&books, now.timestamp(), &wall);
+            let flat: std::collections::HashSet<String> = {
+                let mh = rt.mom_hist.read().await;
+                next.open_positions
+                    .iter()
+                    .filter(|p| p.entry_reason.starts_with("AGRESİF"))
+                    .filter(|p| {
+                        mh.get(&p.symbol)
+                            .or_else(|| mh.get(&p.symbol.replace('_', "")))
+                            .is_some_and(|q| aggressive_flat(q, now.timestamp()))
+                    })
+                    .map(|p| p.symbol.clone())
+                    .collect()
+            };
+            let closed = next.mark_v4(&books, now.timestamp(), &wall, &flat);
             // Bir islem kapandiysa: %50/%25 dilimlerde karli acik isleme piramit.
             if !closed.is_empty() {
                 changed |= next.pyramid(&books, now.timestamp(), &wall);
@@ -987,6 +1031,13 @@ pub async fn run(rt: Arc<AppRuntime>) {
                     diagnostics.example = Some((symbol, reason.to_owned()));
                 }
             }
+            // Agresif %50/%25: bir işlem açıldıkça slotlar dolana kadar tarama
+            // tetiklenir; hepsi dolduktan sonra her kapanış yeni tarama açar.
+            if next.entry_cfg.aggressive {
+                let slots = crate::paper::aggressive_slots(next.entry_cfg.aggressive_alloc_pct);
+                trigger_scan =
+                    !closed.is_empty() || (slots > 1 && next.open_positions.len() < slots);
+            }
             if changed {
                 match pf
                     .commit_candidate(rt.pool.as_ref(), next, &closed, false)
@@ -1007,6 +1058,10 @@ pub async fn run(rt: Arc<AppRuntime>) {
             } else {
                 pf.diagnostics = next.diagnostics;
             }
+        }
+        if trigger_scan {
+            rt.desk.state.write().await.trigger_now();
+            rt.desk.wake.notify_one();
         }
         let _ = tx.try_send(entries);
     }
@@ -1062,6 +1117,22 @@ mod tests {
             bid_qty: 500.,
         }
     }
+    #[test]
+    fn aggressive_flat_detects_sideways_two_m1() {
+        let now = 1_700_000_000_i64;
+        let flat: std::collections::VecDeque<(i64, f64)> = (0..25)
+            .map(|i| (now - 120 + i * 5, 100.0 + i as f64 * 0.002))
+            .collect();
+        assert!(aggressive_flat(&flat, now));
+        let rising: std::collections::VecDeque<(i64, f64)> = (0..25)
+            .map(|i| (now - 120 + i * 5, 100.0 + i as f64 * 0.05))
+            .collect();
+        assert!(!aggressive_flat(&rising, now));
+        let short: std::collections::VecDeque<(i64, f64)> =
+            (0..5).map(|i| (now - 20 + i * 5, 100.0)).collect();
+        assert!(!aggressive_flat(&short, now));
+    }
+
     #[test]
     fn rising_first_quote_and_support_in_both_modes() {
         let c = EntryGateConfig::v4();
@@ -1417,17 +1488,17 @@ mod tests {
         assert!(pf.open_v4(&r, &book(0, 100.), 1001, ""));
         assert_eq!(pf.cash_try, 2500.);
         let mark = |x| Books::from([(r.symbol.clone(), book(0, x))]);
-        assert!(pf.mark_v4(&Books::new(), 1002, "").is_empty());
+        assert!(pf.mark_v4(&Books::new(), 1002, "", &Default::default()).is_empty());
         assert_eq!(
             pf.open_positions[1].last_exit_label,
             "Satış kotasyonu bekleniyor"
         );
-        assert!(pf.mark_v4(&mark(101.), 1002, "").is_empty());
+        assert!(pf.mark_v4(&mark(101.), 1002, "", &Default::default()).is_empty());
         assert!(pf.open_positions[1].last_exit_label.starts_with("V4 net +"));
-        assert!(pf.mark_v4(&mark(101.5), 1003, "").is_empty());
-        assert!(pf.mark_v4(&mark(102.5), 1004, "").is_empty());
+        assert!(pf.mark_v4(&mark(101.5), 1003, "", &Default::default()).is_empty());
+        assert!(pf.mark_v4(&mark(102.5), 1004, "", &Default::default()).is_empty());
         assert_eq!(
-            pf.mark_v4(&mark(101.4), 1005, "")[0].exit_reason,
+            pf.mark_v4(&mark(101.4), 1005, "", &Default::default())[0].exit_reason,
             "V4 iz süren çıkış"
         );
         assert_eq!(pf.summary().wins, 1);
