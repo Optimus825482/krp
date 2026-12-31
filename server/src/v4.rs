@@ -142,6 +142,14 @@ fn m1_burst(r: &OpportunityRow, c: &EntryGateConfig) -> bool {
         && r.spread_pct
             .is_some_and(|x| (0.0..=c.max_spread_pct).contains(&x))
 }
+fn aggressive_tradable(r: &OpportunityRow, c: &EntryGateConfig, open: &[String]) -> bool {
+    r.symbol.ends_with("TRY")
+        && !crate::scanner::is_banned_symbol(&r.symbol)
+        && r.last_price >= 0.02
+        && !open.iter().any(|s| s == &r.symbol)
+        && r.spread_pct.is_some_and(|x| (0.0..=c.max_spread_pct).contains(&x))
+}
+
 fn aggressive_pick(
     rows: &[OpportunityRow],
     last_m1: Option<&LastM1Burst>,
@@ -149,14 +157,7 @@ fn aggressive_pick(
     open: &[String],
 ) -> Option<(OpportunityRow, &'static str)> {
     // Acik sembol yeniden secilmez: dilim dolarsa siradaki firsata gecilir.
-    let tradable = |r: &OpportunityRow| {
-        r.symbol.ends_with("TRY")
-            && !crate::scanner::is_banned_symbol(&r.symbol)
-            && r.last_price >= 0.02
-            && !open.iter().any(|s| s == &r.symbol)
-            && r.spread_pct
-                .is_some_and(|x| (0.0..=c.max_spread_pct).contains(&x))
-    };
+    let tradable = |r: &OpportunityRow| aggressive_tradable(r, c, open);
     if let Some(last) = last_m1 {
         if let Some(r) = rows.iter().find(|r| r.symbol == last.symbol) {
             if tradable(r) && m1_burst(r, c) && r.last_price > last.price {
@@ -249,6 +250,27 @@ pub async fn arm(rt: &AppRuntime, rows: &[OpportunityRow]) -> MarketRegime {
         None
     };
     if aggressive {
+        if pf.enabled {
+            let shadow = rows.iter().filter(|row| {
+                aggressive_tradable(row, &pf.entry_cfg, &open_symbols)
+                    && row.spread_pct.is_some_and(|spread| spread <= 0.25)
+                    && times.get(&row.symbol)
+                        .or_else(|| times.get(&crate::binance_tr::to_tr_symbol(&row.symbol)))
+                        .is_some_and(|ts| (0..=180).contains(&(now - ts)))
+            }).filter_map(|row| {
+                crate::aggressive_paper_ml::score(
+                    row.chg_1m, row.chg_5m, row.quote_vol_try,
+                    row.pred_15m_up, row.pred_15m_dn, row.final_score,
+                ).map(|score| (row.symbol.as_str(), score))
+            }).max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0)));
+            if let Some((symbol, score)) = shadow {
+                tracing::info!(target: "aggressive_paper_shadow", decision_ms = start,
+                    horizon_sec = 60, configured_hold_sec = pf.entry_cfg.aggressive_hold_sec,
+                    baseline_symbol = pick.as_ref().map_or("", |(row, _)| row.symbol.as_str()),
+                    baseline_source = pick.as_ref().map_or("", |(_, source)| *source),
+                    model_symbol = symbol, model_score = score);
+            }
+        }
         let keep = pick.as_ref().map(|(r, _)| r.symbol.clone());
         watches.retain(|w| w.aggressive && keep.as_deref() == Some(w.row.symbol.as_str()));
     }

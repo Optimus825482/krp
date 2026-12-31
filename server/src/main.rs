@@ -11,6 +11,7 @@ mod v4;
 mod live_v4;
 mod ml;
 mod ml_challenger;
+mod aggressive_paper_ml;
 mod opportunity;
 mod paper;
 mod paper_shadow;
