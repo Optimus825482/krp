@@ -471,10 +471,10 @@ mod tests {
         let forecast = bundle().predict_15m_from_snapshot(&snap, 1.2, 62.);
         let output = [sr, forecast.p_fast_riser, forecast.pred_ret_pct, forecast.p_up, forecast.p_dn,
             forecast.p_exit_rev, forecast.rank_score.unwrap(), forecast.meta_prob.unwrap()];
-        // Golden output from the Windows runtime with the 30 December package.
-        let expected = [0.09854381768748534, 0.1354198828476188, 0.039997061697991186,
-            0.16362399731310104, 0.29214445601047156, 0.2295819825945731,
-            -0.06263447142888638, 0.2870849147119933];
+        // Golden output from the Windows runtime with the December 31 AUC package.
+        let expected = [0.09854381768748534, 0.1481523981051553, 0.039997061697991186,
+            0.18305159273197957, 0.24492661841565233, 0.24221114672635766,
+            -0.06263447142888638, 0.207273943382116];
         for (actual, target) in output.iter().zip(expected) {
             assert!((actual - target).abs() < 1e-10);
         }

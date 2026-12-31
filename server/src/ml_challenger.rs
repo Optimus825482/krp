@@ -61,7 +61,7 @@ fn models() -> Option<&'static [V6CompactModel]> {
 
 pub(crate) fn compare(x: &[f64; 28], master: [f64; 5]) -> Option<Value> {
     let models = models()?;
-    let mut scores = json!({"version":models[0].version,"active_stop_version":v6_gate::stop_risk_model().version});
+    let mut scores = json!({"version":"auc-refresh-20261231","active_stop_version":v6_gate::stop_risk_model().version});
     let active = master.into_iter().chain([
         v6_gate::stop_risk_model().predict_proba(&x[..24]),
         v6_gate::big_move_model().predict_proba(&x[..24]),
@@ -77,7 +77,7 @@ pub(crate) fn compare(x: &[f64; 28], master: [f64; 5]) -> Option<Value> {
         if !new.is_finite() || !current.is_finite() {
             return None;
         }
-        scores[name] = json!({"active":current,"candidate":new});
+        scores[name] = json!({"active":current,"candidate":new,"candidate_version":model.version});
     }
     Some(scores)
 }
